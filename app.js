@@ -949,6 +949,26 @@ const DB_NAME    = 'chor-app';
 const DB_VERSION = 1;
 let dbPromise = null;
 
+/**
+ * true, wenn der Browser IndexedDB gar nicht anbietet oder den Zugriff
+ * grundsätzlich verweigert (z. B. DuckDuckGo, private Fenster mancher
+ * Browser). Dann hilft kein Neuversuch: Statt bei jeder Änderung erneut
+ * „konnte nicht gespeichert werden" zu melden, erklärt ein einziger Hinweis
+ * beim Start die Lage, und Einstellungen gelten still nur bis zum Neuladen.
+ */
+let storageUnavailable = false;
+
+function storageUnavailableError(cause) {
+  const err = new Error('Dieser Browser kann keine Daten dauerhaft speichern.');
+  err.name = 'StorageUnavailableError';
+  if (cause) err.cause = cause;
+  return err;
+}
+
+function isStorageUnavailableError(err) {
+  return err?.name === 'StorageUnavailableError';
+}
+
 function openDB() {
   if (dbPromise) return dbPromise;
 
@@ -958,12 +978,18 @@ function openDB() {
   // die alte, längst abgelöste Verbindung die neue fälschlich mit ungültig
   // machen.
   const thisOpen = new Promise((resolve, reject) => {
-    if (!('indexedDB' in window)) {
-      reject(new Error('Dieser Browser kann keine Daten dauerhaft speichern.'));
+    // `!window.indexedDB` statt `'indexedDB' in window`: manche Browser
+    // lassen die Eigenschaft stehen, setzen sie aber auf null.
+    let req;
+    try {
+      if (!window.indexedDB) throw storageUnavailableError();
+      req = indexedDB.open(DB_NAME, DB_VERSION);
+    } catch (err) {
+      // Ein synchroner SecurityError beim Öffnen heißt ebenfalls: Speichern
+      // ist hier grundsätzlich gesperrt, nicht nur gerade gestört.
+      reject(isStorageUnavailableError(err) ? err : storageUnavailableError(err));
       return;
     }
-
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
 
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -1845,6 +1871,13 @@ function settingsRecovered() {
 }
 
 async function saveSettings(patch) {
+  if (storageUnavailable) {
+    // Speichern ist in diesem Browser unmöglich, das hat der Start-Hinweis
+    // schon gesagt. Die Änderung gilt bis zum Neuladen, ohne neues Banner.
+    settings = { ...settings, ...patch, key: SETTINGS_KEY, type: 'settings' };
+    applySettingsSideEffects(patch);
+    return settings;
+  }
   if (settingsLoadFailed) {
     // Der ursprüngliche Lesezugriff in loadSettings() ist gescheitert;
     // `settings` beruht seitdem auf DEFAULT_SETTINGS. Ein einfaches
@@ -30160,7 +30193,13 @@ async function boot() {
   try {
     await openDB();
   } catch (err) {
-    bannerError(t('msg.dbOpenFailed'), 'DB-OPEN', err);
+    if (isStorageUnavailableError(err)) {
+      storageUnavailable = true;
+      logAppError('DB-UNAVAILABLE', err);
+      banner(t('msg.storageUnavailable'), { kind: 'error', timeout: 0 });
+    } else {
+      bannerError(t('msg.dbOpenFailed'), 'DB-OPEN', err);
+    }
   }
 
   await loadSettings();
@@ -30220,7 +30259,11 @@ async function boot() {
     }
   } catch { /* z.B. privater Modus */ }
 
-  if (settingsLoadFailed) {
+  if (storageUnavailable) {
+    // Der Hinweis von oben genügt. Weder Ersteinrichtung (deren Ergebnis
+    // ginge beim Neuladen verloren) noch Lade-Neuversuche (die nie gelingen)
+    // und auch kein zweites Fehlerbanner zu den Einstellungen.
+  } else if (settingsLoadFailed) {
     // Ob das eine Neuinstallation ist, lässt sich gerade nicht sagen — also
     // weder Ersteinrichtung noch Kompatibilitätshinweis, sondern der Hinweis
     // auf den Lesefehler samt Hintergrund-Neuversuch.
