@@ -99,8 +99,9 @@ Einträge, von oben nach unten — der häufigste Weg steht unten, am Daumen:
 1. **„Platzhalter hinzufügen“** — ein Song ganz ohne Aufnahme
    (`createPlaceholderSong()`).
 2. **„Aufnahmen importieren“** — öffnet `#rec-import-input` (liegt auf
-   oberster Ebene, nicht mehr in den Einstellungen) für exportierte RECs und
-   REC-Pakete, siehe [REC-Pakete](#rec-pakete).
+   oberster Ebene, nicht mehr in den Einstellungen) für eigene REC-Exporte,
+   fremde Mitschnitte (MP3, M4A, AAC, WAV) und REC-Pakete, siehe
+   [Aufnahmen importieren](#aufnahmen-importieren).
 3. **„Songs importieren“** — öffnet die Import-Ansicht (`#import-view`) und
    trägt die Zahl neuer Funde des [Dropbox-Abgleichs](#dropbox-abgleich)
    (`.dropbox-sync-count`).
@@ -615,6 +616,67 @@ Drei Punkte dazu:
   Versatz-Regler nach Gehör ein. Er gilt geräteweit, weil die Latenz am
   Gerät und am Kopfhörer hängt, nicht am Lied.
 
+## Aufnahmen importieren
+
+„Aufnahmen importieren“ im +-Menü der Songs-Seite (`#rec-import-input`,
+`importRecordingFiles()`) nimmt `.mp3`, `.m4a`, `.aac` und `.wav` (Endung,
+ohne Endung der MIME-Typ, `recImportExt()`) sowie `.json`-REC-Pakete (siehe
+[REC-Pakete](#rec-pakete)). Andere Formate werden im Banner genannt und nicht
+importiert. Die Dateien laufen nacheinander; geprüft wird zuerst nur der
+Dateianfang (`inspectRecImportFile()`): Signatur (`looksLikeAudio()`, vor allem
+anderen — sonst zählt die Datei als „nicht als Audio erkannt“), ID3-Tags,
+Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
+(`probeAudioDuration()`).
+
+- **Eigene REC-Exporte** (ID3-Kennung `TXXX:ChorAppREC` oder Dateiname nach
+  `recFileBaseName()`, zerlegt von `parseRecExportName()`) ordnen sich wie
+  bisher selbst zu — fehlt der Song, wird er als Platzhalter angelegt. Name,
+  Stimme und Datum kommen aus Tags bzw. Dateinamen.
+- **Fremde Mitschnitte** (etwa ein Sprachmemo „Neue Aufnahme 12.m4a“) sammelt
+  der Durchlauf und fragt danach **einmal** für die ganze Auswahl „Zu welchem
+  Song gehören diese Aufnahmen?“ (`pickSongForRecordings()`): Dateinamen kurz
+  aufgelistet, Songliste mit Suchfeld, der beste Treffer oben und
+  vorausgewählt (`bestSongMatchForFiles()`: normalisierter Songtitel als ganze
+  Wortfolge im Dateinamen oder Album-Tag, die meisten Treffer gewinnen, bei
+  Gleichstand der längere Titel; ohne Treffer keine Vorauswahl), dazu „Neuer
+  Song …“ (Platzhalter). „Abbrechen“ importiert diese Dateien nicht; sie
+  zählen im Ergebnisbanner als übersprungen, nicht als Fehler. REC-Name ist
+  der Dateiname ohne Endung, Datum `file.lastModified`, keine Stimme;
+  `mimeType` kommt aus der Endung (`AUDIO_MIME`: m4a → `audio/mp4`, wav →
+  `audio/wav`, aac → `audio/aac`, mp3 → `audio/mpeg`).
+- **Komprimieren anbieten** (eigene wie fremde Aufnahmen,
+  `storeImportedRecording()`): wenn die Datei größer als 10 MB ist **und**
+  mehr als 200 kbit/s hat (`shouldOfferRecCompression()` — eine große, aber
+  schon komprimierte AAC/MP3 würde nur schlechter, nicht kleiner). Der Dialog
+  nennt Datei, Größe und die geschätzte Größe als MP3
+  (`estimateMp3Bytes()`, Dauer × 128 kbit/s); „Komprimieren“ ist der
+  Standard, „Original behalten“ speichert unverändert. Ergebnis ist eine
+  MP3 mit 128 kbit/s (`audio/mpeg`, `.mp3`), Mono bleibt Mono, mit
+  Fortschrittsbalken. **WAV** (PCM 16/24 Bit, 32 Bit Float, Mono/Stereo, eine
+  MP3-Abtastrate bis 48 kHz — `wavStreamable()`) läuft stückweise:
+  `readWavLayout()` findet `fmt `/`data`, `encodeWavToMp3()` liest den
+  data-Chunk in Stücken über `blob.slice()` und füttert lamejs blockweise —
+  kein `decodeAudioData`, damit keine Längengrenze. Alles andere (andere
+  WAVs, M4A/AAC, Apple Lossless) geht über `decodeToPcm()` +
+  `encodePcmToMp3()`, aber nur, wenn Dauer × 44 100 × Kanäle × 4 B unter
+  `REC_EXPORT_MAX_PCM_BYTES` bleibt (`recDecodeFits()`); sonst ein Hinweis,
+  und das Original wird gespeichert.
+- **Apple Lossless** (ALAC in `.m4a`, iPhone-Sprachmemos mit Audioqualität
+  „Verlustfrei“; Codec aus `inspectMp4Metadata()`): Kann das Gerät es nicht
+  dekodieren (`alacDecodable()`: `canPlayType('audio/mp4; codecs="alac"')`,
+  sonst ein echter Dekodierversuch — in Chrome/Android scheitert beides),
+  wird die Datei nicht importiert; die Meldung nennt den Tipp, in Sprachmemos
+  „Komprimiert“ zu wählen oder auf dem iPhone zu importieren. Kann es
+  dekodieren (Safari), kommt der Komprimier-Dialog unabhängig von der Größe,
+  mit dem Hinweis, dass das Original sonst nur auf Apple-Geräten spielt.
+
+Dateiendungen beim REC-Export (Originalformat bei zu langen RECs), beim
+Wiederherstellen aus einer Sicherung und beim Speichern eines Takes leitet
+`audioExtForMime()` aus dem MIME-Typ ab (mp4 → m4a, mpeg → mp3, wav → wav,
+aac → aac, ogg → ogg, webm → webm) — eine WAV-Aufnahme bekam vorher
+fälschlich `.webm`. Der normale REC-Export kodiert weiterhin jede Aufnahme,
+auch eine behaltene WAV, als MP3.
+
 ## REC-Pakete
 
 Wer einen Song in Teilen aufnimmt (Intro, Strophe, Refrain …), kann die RECs zu
@@ -645,7 +707,8 @@ kann.
 - **Export/Import:** „Exportieren“ im Paketmenü schreibt eine `.json` im Format
   der Sicherung (`BACKUP_FORMAT`, mit `"package":"recChain"`): die RECs mit
   Audio, Zuschnitt und Anker plus `recChains` mit der Reihenfolge. Importiert
-  wird über „REC importieren“ (akzeptiert `.mp3` und `.json`) oder „Sicherung
+  wird über „Aufnahmen importieren“ (`.json` neben einzelnen Aufnahmen, siehe
+  [Aufnahmen importieren](#aufnahmen-importieren)) oder „Sicherung
   einspielen“ — beides läuft durch `restoreBackup()`, ein fehlender Song wird beim
   Paketimport als Platzhalter angelegt, schon vorhandene RECs (Name + Song) nicht
   doppelt. Vollsicherungen enthalten die Pakete ebenfalls (`recChains`, RECs

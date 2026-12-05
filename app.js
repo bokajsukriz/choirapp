@@ -13848,7 +13848,7 @@ async function autoSaveTake(take, { song, name, voice }) {
   try {
     const { blob, mimeType, duration, anchor, trimStart, trimEnd } = take;
     const fileKey = newFileKey();
-    const ext = mimeType.includes('mp4') ? 'm4a' : 'webm';
+    const ext = audioExtForMime(mimeType);
     const fileRec = await fileRecord(fileKey, blob, `${name}.${ext}`);
     if (savingDataGeneration !== dataGeneration) return;
     const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -14354,7 +14354,7 @@ async function onTakeSaveClick() {
     // anderen Song gespeichert, passt er nicht (kein Mitlauf).
     const anchor = savingHost === 'player' && playerSong?.id !== song.id ? null : take.anchor;
     const fileKey = newFileKey();
-    const ext = mimeType.includes('mp4') ? 'm4a' : 'webm';
+    const ext = audioExtForMime(mimeType);
     const fileRec = await fileRecord(fileKey, blob, `${name}.${ext}`);
     if (savingDataGeneration !== dataGeneration) return;
 
@@ -15409,7 +15409,7 @@ const REC_EXPORT_DOWNLOAD_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="c
  * Exportiert einen REC als eigenständige MP3-Datei — abspielbar und
  * verschickbar überall, ganz ohne diese App. Songtitel, Stimme und Name
  * stehen im Dateinamen (für Menschen); Songtitel, Stimme, Name und Datum
- * zusätzlich als ID3-Tags (überlebt ein Umbenennen) — importRecordingFile
+ * zusätzlich als ID3-Tags (überlebt ein Umbenennen) — inspectRecImportFile()
  * liest zuerst die Tags, fällt sonst auf den Dateinamen zurück.
  *
  * Fragt zuerst per Fab-Menü (floatingMenu(), wächst aus dem Export-Knopf
@@ -15442,7 +15442,7 @@ async function exportRecording(recording, anchorBtn) {
     if (estPcmBytes > REC_EXPORT_MAX_PCM_BYTES) {
       progress.close();
       const mime = sourceBlob.type || recording.mimeType || 'audio/webm';
-      const ext = mime.includes('mp4') ? 'm4a' : (mime.includes('mpeg') ? 'mp3' : 'webm');
+      const ext = audioExtForMime(mime);
       banner(t('msg.recExportTooLong').replace('{ext}', ext.toUpperCase()), { timeout: 8000 });
       const fileName = `${recFileBaseName({
         songTitle: playerSong?.title || recording.songTitle || '', voice: recording.voice, name: recording.name,
@@ -15556,76 +15556,520 @@ async function exportRecChain(chain, anchorBtn) {
   }
 }
 
+/* ---------- „Aufnahmen importieren": eigene REC-Exporte und fremde Mitschnitte ----------
+   Eigene Exporte (ID3-Kennung oder Dateiname nach REC_NAME_MARKER-Schema)
+   ordnen sich wie bisher selbst zu. Alles andere — etwa ein Sprachmemo
+   „Neue Aufnahme 12.m4a" — sammelt importRecordingFiles() und fragt einmal
+   für die ganze Auswahl, zu welchem Song es gehört. Große, kaum komprimierte
+   Dateien (WAV, Apple Lossless) bekommen vor dem Speichern das Angebot, sie
+   als MP3 zu verkleinern. */
+
+/** Endungen, die „Aufnahmen importieren" als einzelne Aufnahme annimmt (dazu .json-REC-Pakete). */
+const REC_IMPORT_EXTS = ['mp3', 'm4a', 'aac', 'wav'];
+const REC_IMPORT_EXT_RE = /\.(mp3|m4a|aac|wav)$/i;
+// Für Dateien ohne Endung (manche Teilen-Ziele liefern nur einen MIME-Typ).
+const REC_IMPORT_MIME_EXT = {
+  'audio/mpeg': 'mp3', 'audio/mp3': 'mp3',
+  'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/m4a': 'm4a',
+  'audio/aac': 'aac', 'audio/x-aac': 'aac',
+  'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/vnd.wave': 'wav',
+};
+/** Komprimieren wird angeboten ab: Datei größer als 10 MB _und_ mehr als 200 kbit/s. */
+const REC_COMPRESS_MIN_BYTES = 10 * 1024 * 1024;
+const REC_COMPRESS_MIN_KBPS = 200;
+/** Datenrate beim Komprimieren — dieselbe wie beim MP3-Export. */
+const REC_COMPRESS_KBPS = 128;
+/** Abtastraten, die der MP3-Encoder ohne Umrechnen annimmt — nur solche WAVs laufen stückweise durch. */
+const MP3_SAMPLE_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+/** So viel liest die Prüfung je Datei vom Anfang — reicht für die ID3-Tags eines REC-Exports. */
+const REC_IMPORT_HEAD_BYTES = 256 * 1024;
+/** Frames je gelesenem Stück beim WAV-Kodieren (≈ 1,7 s bei 44,1 kHz). */
+const WAV_STREAM_FRAMES = 1152 * 64;
+
 /**
- * Importiert eine mit exportRecording() erzeugte MP3-Datei — auch aus einer
- * anderen App-Instanz. Findet sich der Song (per Titel) nicht in der
- * Bibliothek, legt createPlaceholderSong() ihn als Platzhalter an, damit der
- * REC sofort zugeordnet ist. Nur wenn der Titel selbst unbekannt bleibt (kein
- * ID3-Tag, alter Dateiname ohne auswertbaren Titel), bleibt der REC ohne
- * songId liegen und verbindet sich automatisch, sobald der Song doch noch
- * importiert wird (reconnectPendingRecordings) — genau wie bei Loops und Notizen.
+ * Dateiendung zu einem MIME-Typ — für Dateinamen beim Export und beim
+ * Wiederherstellen. Reine Funktion; Unbekanntes bleibt beim früheren
+ * Standard `webm` (so zeichnet die App selbst auf).
  */
-async function importRecordingFile(file) {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  // Signaturprüfung vor allem anderen: eine beliebig umbenannte Datei mit der
-  // Endung „.mp3" soll nicht als Audiodatei gespeichert werden, nur weil ihr
-  // Dateiname oder ein ID3-Tag wie ein REC-Export aussieht.
-  if (!looksLikeAudio(bytes.subarray(0, MEDIA_SNIFF_BYTES))) {
-    throw new Error('Diese Datei wurde nicht als REC-Export erkannt.');
+function audioExtForMime(mime) {
+  const m = String(mime || '').toLowerCase();
+  if (m.includes('webm')) return 'webm';
+  if (m.includes('ogg') || m.includes('opus')) return 'ogg';
+  if (m.includes('mp4') || m.includes('m4a')) return 'm4a';
+  if (m.includes('mpeg') || m.includes('mp3')) return 'mp3';
+  if (m.includes('wav')) return 'wav';
+  if (m.includes('aac')) return 'aac';
+  if (m.includes('flac')) return 'flac';
+  return 'webm';
+}
+
+/** Endung einer Datei für „Aufnahmen importieren" (mp3/m4a/aac/wav) — null, wenn sie nicht dazugehört. Reine Funktion. */
+function recImportExt(file) {
+  const m = /\.([^./]+)$/.exec(String(file?.name || ''));
+  if (m) {
+    const ext = m[1].toLowerCase();
+    return REC_IMPORT_EXTS.includes(ext) ? ext : null;
   }
-  const tags = readId3Tags(bytes) || {};
-  const isOurs = tags[`TXXX:${ID3_MARKER_KEY}`] === '1';
+  const type = String(file?.type || '').toLowerCase().split(';')[0].trim();
+  return REC_IMPORT_MIME_EXT[type] || null;
+}
 
-  let songTitle = tags.TALB || '';
-  let name = tags.TIT2 || '';
-  let voice = tags['TXXX:Stimme'] || '';
-  let dateIso = tags['TXXX:Datum'] || '';
+/** Geschätzte Größe als MP3 mit `kbps` (Dauer × Datenrate). */
+function estimateMp3Bytes(durationSec, kbps = REC_COMPRESS_KBPS) {
+  return Math.round(Math.max(0, Number(durationSec) || 0) * kbps * 1000 / 8);
+}
 
-  if (!isOurs) {
-    // Kein (oder ein fremder) ID3-Tag — vermutlich umbenannt oder von einer
-    // älteren Version. Letzter Versuch: den Dateinamen selbst auswerten.
-    const base = file.name.replace(/\.mp3$/i, '');
-    // Ältere Exporte trennten mit „ · " und hängten ein Datum an — beides
-    // wird hier noch verstanden, falls so eine Datei importiert wird.
-    const legacyParts = base.split(' · ');
-    const parts = legacyParts.length >= 4 ? legacyParts : base.split('_');
-    if (parts[0] === REC_NAME_MARKER && (parts.length === 4 || parts.length === 5)) {
-      songTitle = songTitle || parts[1];
-      voice = voice || (parts[2] === 'Ohne Stimme' ? '' : (voiceCodeFromLabel(parts[2]) || ''));
-      name = name || parts[3];
-      dateIso = dateIso || parts[4] || '';
-    } else if (!songTitle) {
-      throw new Error('Diese Datei wurde nicht als REC-Export erkannt.');
+/**
+ * Komprimieren anbieten? Nur bei großen Dateien mit hoher Datenrate — eine
+ * große, aber schon komprimierte Datei (AAC/MP3) würde durchs Umwandeln nicht
+ * kleiner, nur schlechter. Ohne bekannte Dauer: nein.
+ */
+function shouldOfferRecCompression({ size, durationSec }) {
+  if (!(size > REC_COMPRESS_MIN_BYTES) || !(durationSec > 0)) return false;
+  return (size * 8) / durationSec / 1000 > REC_COMPRESS_MIN_KBPS;
+}
+
+/** Passt die Aufnahme dekodiert in den Speicher? Dieselbe Grenze wie beim MP3-Export (REC_EXPORT_MAX_PCM_BYTES). */
+function recDecodeFits(durationSec, channels) {
+  if (!(durationSec > 0)) return false;
+  return durationSec * REC_DECODE_RATE * (channels > 0 ? channels : 2) * 4 <= REC_EXPORT_MAX_PCM_BYTES;
+}
+
+/** Lässt sich diese WAV stückweise, ohne decodeAudioData, zu MP3 kodieren (siehe encodeWavToMp3())? */
+function wavStreamable(fmt) {
+  if (!fmt || !(fmt.channels === 1 || fmt.channels === 2)) return false;
+  if (!MP3_SAMPLE_RATES.includes(fmt.sampleRate)) return false;
+  const known = (fmt.sampleFormat === 'int' && (fmt.bitsPerSample === 16 || fmt.bitsPerSample === 24))
+    || (fmt.sampleFormat === 'float' && fmt.bitsPerSample === 32);
+  return known && fmt.blockAlign === fmt.channels * (fmt.bitsPerSample / 8);
+}
+
+/**
+ * Dateiname (ohne Endung) eines REC-Exports zerlegen (siehe recFileBaseName()).
+ * Ältere Exporte trennten mit „ · " und hängten ein Datum an — beides wird
+ * noch verstanden. → `{ songTitle, voice, name, dateIso }` oder null.
+ */
+function parseRecExportName(base) {
+  const legacyParts = String(base).split(' · ');
+  const parts = legacyParts.length >= 4 ? legacyParts : String(base).split('_');
+  if (parts[0] !== REC_NAME_MARKER || (parts.length !== 4 && parts.length !== 5)) return null;
+  return {
+    songTitle: parts[1],
+    voice: parts[2] === 'Ohne Stimme' ? '' : (voiceCodeFromLabel(parts[2]) || ''),
+    name: parts[3],
+    dateIso: parts[4] || '',
+  };
+}
+
+/**
+ * Bester Song für eine Auswahl fremder Dateien: der Songtitel (normalisiert)
+ * muss als ganze Wortfolge in einem Dateinamen (bzw. Hinweis wie dem
+ * Album-Tag) stehen. Gewinnt, wer in den meisten Namen vorkommt, bei
+ * Gleichstand der längere Titel. Kein Treffer → null (keine Vorauswahl).
+ */
+function bestSongMatchForFiles(names, songs) {
+  const hay = names
+    .map((n) => normalizeTitle(String(n || '').replace(REC_IMPORT_EXT_RE, '')))
+    .filter(Boolean)
+    .map((n) => ` ${n} `);
+  let best = null, bestScore = 0;
+  for (const song of songs) {
+    const norm = song.normTitle || normalizeTitle(song.title || '');
+    if (norm.length < 3) continue;
+    const hits = hay.filter((h) => h.includes(` ${norm} `)).length;
+    const score = hits ? hits * 1000 + norm.length : 0;
+    if (score > bestScore) { best = song; bestScore = score; }
+  }
+  return best;
+}
+
+/** Ein Sample (16/24 Bit Ganzzahl oder 32 Bit Float, little-endian) als Int16 für lamejs. */
+function wavSampleReader(fmt) {
+  if (fmt.sampleFormat === 'float') {
+    return (view, p) => {
+      const s = view.getFloat32(p, true);
+      if (!(s === s)) return 0; // NaN
+      const c = s > 1 ? 1 : (s < -1 ? -1 : s);
+      return c < 0 ? c * 0x8000 : c * 0x7FFF;
+    };
+  }
+  if (fmt.bitsPerSample === 24) return (view, p) => (view.getInt8(p + 2) << 8) | view.getUint8(p + 1);
+  return (view, p) => view.getInt16(p, true);
+}
+
+/**
+ * WAV stückweise zu MP3: liest den data-Chunk über blob.slice() in Stücken
+ * von WAV_STREAM_FRAMES und füttert lamejs blockweise — kein
+ * decodeAudioData, deshalb keine Längengrenze und kein Speicherbedarf für
+ * die ganze Datei. Mono bleibt Mono. → MP3-Blob.
+ */
+async function encodeWavToMp3(blob, { fmt, dataOffset, dataSize }, kbps = REC_COMPRESS_KBPS, onProgress) {
+  const channels = fmt.channels;
+  const frameBytes = fmt.blockAlign;
+  const sampleBytes = fmt.bitsPerSample / 8;
+  const totalFrames = Math.floor(dataSize / frameBytes);
+  if (!totalFrames) throw new Error('Die WAV-Datei enthält keine Audiodaten.');
+  const read = wavSampleReader(fmt);
+  const encoder = new lamejs.Mp3Encoder(channels, fmt.sampleRate, kbps);
+  const left = new Int16Array(1152);
+  const right = channels === 2 ? new Int16Array(1152) : null;
+  const chunks = [];
+  for (let frame = 0; frame < totalFrames; frame += WAV_STREAM_FRAMES) {
+    const want = Math.min(WAV_STREAM_FRAMES, totalFrames - frame);
+    const start = dataOffset + frame * frameBytes;
+    const buf = await blob.slice(start, start + want * frameBytes).arrayBuffer();
+    const view = new DataView(buf);
+    const got = Math.floor(buf.byteLength / frameBytes);
+    for (let i = 0; i < got; i += 1152) {
+      const n = Math.min(1152, got - i);
+      for (let j = 0; j < n; j++) {
+        const p = (i + j) * frameBytes;
+        left[j] = read(view, p);
+        if (right) right[j] = read(view, p + sampleBytes);
+      }
+      const out = right
+        ? encoder.encodeBuffer(left.subarray(0, n), right.subarray(0, n))
+        : encoder.encodeBuffer(left.subarray(0, n));
+      if (out.length) chunks.push(out);
+    }
+    onProgress?.(Math.min(1, (frame + got) / totalFrames));
+    await new Promise((r) => setTimeout(r, 0));
+    if (got < want) break; // Datei kürzer als angegeben
+  }
+  const end = encoder.flush();
+  if (end.length) chunks.push(end);
+  onProgress?.(1);
+  return new Blob(chunks, { type: 'audio/mpeg' });
+}
+
+/**
+ * Aufnahme als MP3 mit REC_COMPRESS_KBPS: passende WAVs stückweise
+ * (encodeWavToMp3), alles andere über decodeToPcm() + encodePcmToMp3() —
+ * vorher mit recDecodeFits() geprüft. → MP3-Blob.
+ */
+async function compressRecordingBlob(blob, { wavLayout }, onProgress) {
+  await ensureLameLoaded();
+  if (wavLayout && wavStreamable(wavLayout.fmt)) return encodeWavToMp3(blob, wavLayout, REC_COMPRESS_KBPS, onProgress);
+  let audioBuffer = await decodeToPcm(blob);
+  const bytes = await encodePcmToMp3(audioBuffer, REC_COMPRESS_KBPS, onProgress);
+  audioBuffer = null;
+  return new Blob([bytes], { type: 'audio/mpeg' });
+}
+
+/**
+ * Lässt sich Apple Lossless hier dekodieren? Ein klares Ja von canPlayType()
+ * genügt; sonst ein echter Versuch — der scheitert in Chrome/Android sofort.
+ * Ohne Dauer (das <audio>-Element konnte nicht einmal die Kopfdaten lesen)
+ * oder zu lang zum Dekodieren: nein.
+ */
+async function alacDecodable(blob, durationSec, channels) {
+  let can = '';
+  try { can = document.createElement('audio').canPlayType('audio/mp4; codecs="alac"'); } catch { /* alter Browser */ }
+  if (can) return true;
+  if (!recDecodeFits(durationSec, channels)) return false;
+  try { return (await decodeToPcm(blob)).length > 0; } catch { return false; }
+}
+
+/**
+ * Prüft eine Datei für „Aufnahmen importieren", ohne sie ganz zu lesen:
+ * Signatur, ID3-Tags (eigener REC-Export?), Codec, Kanäle, Dauer.
+ * → `{ kind: 'audio', … }`, `{ kind: 'notAudio' }` oder `{ kind: 'alac' }`
+ * (Apple Lossless, das dieses Gerät nicht dekodieren kann).
+ */
+async function inspectRecImportFile(file, ext) {
+  const head = new Uint8Array(await file.slice(0, REC_IMPORT_HEAD_BYTES).arrayBuffer());
+  // Signaturprüfung vor allem anderen: eine beliebig umbenannte Datei mit
+  // passender Endung soll nicht als Audiodatei gespeichert werden, nur weil
+  // ihr Dateiname oder ein ID3-Tag wie ein REC-Export aussieht.
+  if (!looksLikeAudio(head.subarray(0, MEDIA_SNIFF_BYTES))) return { kind: 'notAudio' };
+
+  const base = file.name.replace(REC_IMPORT_EXT_RE, '');
+  const tags = readId3Tags(head) || {};
+  const fromName = parseRecExportName(base);
+  let own = null;
+  if (tags[`TXXX:${ID3_MARKER_KEY}`] === '1') {
+    own = {
+      songTitle: tags.TALB || fromName?.songTitle || '',
+      name: tags.TIT2 || fromName?.name || '',
+      voice: tags['TXXX:Stimme'] || fromName?.voice || '',
+      dateIso: tags['TXXX:Datum'] || fromName?.dateIso || '',
+    };
+  } else if (fromName) {
+    own = fromName;
+  }
+  if (own && !/^\d{4}-\d{2}-\d{2}$/.test(own.dateIso)) own.dateIso = '';
+  if (own && !VOICE_ORDER.includes(own.voice)) own.voice = '';
+
+  const wavLayout = bytesStartWith(head, 'RIFF') ? await readWavLayout(file).catch(() => null) : null;
+  const meta = wavLayout ? null : await inspectNormalizationMetadata(file).catch(() => null);
+  const channels = wavLayout?.fmt.channels || meta?.channelCount || 0;
+  let durationSec = await probeAudioDuration(file);
+  if (!(durationSec > 0) && wavLayout?.fmt.byteRate > 0) durationSec = wavLayout.dataSize / wavLayout.fmt.byteRate;
+
+  const alac = meta?.codec === 'alac';
+  if (alac && !(await alacDecodable(file, durationSec, channels))) return { kind: 'alac' };
+  return {
+    kind: 'audio', file, ext, base, own,
+    // Fremder Mitschnitt mit Album-Tag: hilft nur bei der Vorauswahl des Songs.
+    hint: own ? '' : (tags.TALB || ''),
+    alac, channels, durationSec, wavLayout,
+  };
+}
+
+/**
+ * „Zu welchem Song gehören diese Aufnahmen?" — ein Dialog für alle fremden
+ * Dateien einer Auswahl. Songliste mit Suchfeld (Overlay + mountModal wie
+ * lrclibPickDialog()); der beste Treffer (bestSongMatchForFiles) steht oben
+ * und ist vorausgewählt, ohne Treffer ist nichts gewählt. „Neuer Song …"
+ * legt einen Platzhalter an (createPlaceholderSong()).
+ * → der gewählte Song oder null bei Abbruch.
+ */
+function pickSongForRecordings(fileNames, songs, hints = []) {
+  return new Promise((resolve) => {
+    const sorted = [...songs].sort((a, b) => collator.compare(a.title || '', b.title || ''));
+    const best = bestSongMatchForFiles([...fileNames, ...hints], sorted);
+    let selected = best;
+    let creating = false;
+    const done = (song) => { layer.remove(); resolve(song); };
+
+    const search = el('input', {
+      type: 'text', placeholder: t('rec.assignSearch'), 'aria-label': t('rec.assignSearch'),
+      autocomplete: 'off', enterkeyhint: 'search',
+    });
+    const list = el('div', { class: 'song-pick-list rc-song-list rec-assign-list', role: 'group', 'aria-label': t('rec.assignListAria') });
+    const okBtn = el('button', { class: 'btn btn--primary', type: 'button', text: t('rec.assignOk'), onclick: () => { if (selected) done(selected); } });
+    const buttons = new Map();
+
+    const select = (song) => {
+      selected = song;
+      for (const [s, btn] of buttons) {
+        btn.classList.toggle('is-picked', s === song);
+        btn.setAttribute('aria-pressed', s === song ? 'true' : 'false');
+      }
+      okBtn.disabled = !selected;
+    };
+    const render = () => {
+      // Der gewählte Song bleibt sichtbar (oben), auch wenn die Suche ihn
+      // gerade ausblenden würde — „Zuordnen" soll nie etwas Unsichtbares nehmen.
+      let visible = filterSongsByQuery(sorted, search.value);
+      const pinned = selected || best;
+      if (pinned) visible = [pinned, ...visible.filter((s) => s !== pinned)];
+      buttons.clear();
+      list.replaceChildren(...visible.map((song) => {
+        const btn = el('button', {
+          class: 'list-item', type: 'button', 'aria-pressed': 'false', onclick: () => select(song),
+        }, el('div', { style: 'flex:1; min-width:0' }, el('strong', { text: songLabel(song) })));
+        buttons.set(song, btn);
+        return btn;
+      }));
+      if (!visible.length) {
+        list.append(el('p', { class: 'small muted', style: 'margin:0', text: t(songs.length ? 'rec.assignNoMatch' : 'rec.assignNoSongs') }));
+      }
+      select(selected);
+    };
+    search.addEventListener('input', render);
+    search.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
+
+    const newBtn = el('button', {
+      class: 'btn btn--block', type: 'button', text: t('rec.assignNewSong'),
+      onclick: async () => {
+        if (creating) return;
+        const title = await promptDialog({
+          title: t('rec.assignNewTitle'),
+          text: t('rec.connectsOnImport'),
+          value: search.value.trim() || suggestSongTitleFromFiles(fileNames),
+          placeholder: t('songs.titlePlaceholder'),
+          okLabel: t('common.create'),
+        });
+        if (!title || !normalizeTitle(title)) return;
+        creating = true;
+        try {
+          done(findSongByTitle(songs, title) || await createPlaceholderSong(title));
+        } catch (err) {
+          creating = false;
+          bannerError(t('rec.assignNewFailed'), 'REC-IMPORT', err);
+        }
+      },
+    });
+
+    const many = fileNames.length > 1;
+    const box = el('div', { class: 'dialog' },
+      el('h2', { text: t(many ? 'rec.assignTitleMany' : 'rec.assignTitleOne') }),
+      el('p', { class: 'small rec-assign-files', text: fileNamesPreview(fileNames) }),
+      search,
+      list,
+      newBtn,
+      el('div', { class: 'dialog-actions' },
+        el('button', { class: 'btn', type: 'button', text: t('common.cancel'), onclick: () => done(null) }),
+        okBtn));
+    render();
+    const layer = el('div', { class: 'overlay overlay--top' }, box);
+    layer.addEventListener('click', (e) => { if (e.target === layer) done(null); });
+    // Fokus nicht ins Suchfeld — auf dem Handy würde die Tastatur die Liste verdecken.
+    mountModal(layer, { onEscape: () => done(null), initialFocus: (selected && buttons.get(selected)) || list.querySelector('button') || newBtn });
+  });
+}
+
+/**
+ * Speichert eine geprüfte Aufnahme beim Song — vorher, falls sinnvoll, mit
+ * dem Angebot, sie als MP3 zu verkleinern (shouldOfferRecCompression();
+ * Apple Lossless immer). Zählt in `report` mit.
+ */
+async function storeImportedRecording(item, song, report) {
+  const { file, own } = item;
+  let mimeType = AUDIO_MIME[item.ext] || 'audio/mpeg';
+  let ext = item.ext;
+  let source = file;
+  let duration = item.durationSec || 0;
+
+  if (item.alac || shouldOfferRecCompression({ size: file.size, durationSec: duration })) {
+    const streamable = !!item.wavLayout && wavStreamable(item.wavLayout.fmt);
+    if (!streamable && !recDecodeFits(duration, item.channels)) {
+      report.tooLong.push(file.name);
+    } else {
+      const text = t('rec.compressText')
+        .replace('{file}', file.name)
+        .replace('{size}', fmtBytes(file.size))
+        .replace('{newSize}', fmtBytes(estimateMp3Bytes(duration)));
+      const compress = await confirmDialog({
+        title: t('rec.compressTitle'),
+        text: item.alac ? `${text} ${t('rec.compressAlacHint')}` : text,
+        okLabel: t('rec.compressOk'),
+        cancelLabel: t('rec.compressKeep'),
+      });
+      if (compress) {
+        const progress = showRecExportProgressDialog('rec.compressProgressTitle', 'rec.compressProgressText');
+        try {
+          source = await compressRecordingBlob(file, item, (fraction) => progress.update(fraction));
+          mimeType = 'audio/mpeg';
+          ext = 'mp3';
+          const mp3Duration = await probeAudioDuration(source);
+          if (mp3Duration > 0) duration = mp3Duration;
+          report.compressed++;
+        } catch (err) {
+          logAppError('REC-COMPRESS', err);
+          report.compressFailed.push(file.name);
+        } finally {
+          progress.close();
+        }
+      }
     }
   }
 
-  const blob = new Blob([bytes], { type: 'audio/mpeg' });
-  const duration = await probeAudioDuration(blob);
-
-  const songs = await DB.metaByType('song').catch(() => []);
-  // Anders als bei Loops/Notizen bleibt der REC hier nicht auf einen später
-  // importierten Song wartend liegen — Titel ist ja schon bekannt, also legt
-  // createPlaceholderSong() ihn gleich als Platzhalter an (dedupliziert über
-  // dieselbe hashId(normTitle) wie ein echter Import).
-  const song = findSongByTitle(songs, songTitle) || (songTitle ? await createPlaceholderSong(songTitle) : null);
-
+  const name = String((own?.name || item.base || 'REC').trim() || 'REC').slice(0, BACKUP_MAX_TITLE_LEN);
+  const createdAt = own?.dateIso
+    ? `${own.dateIso}T00:00:00.000Z`
+    : new Date(file.lastModified || Date.now()).toISOString();
+  // Blob mit dem passenden Typ — verweist nur auf die Daten, kopiert nichts.
+  const blob = new Blob([source], { type: mimeType });
   const fileKey = newFileKey();
-  const fileRec = await fileRecord(fileKey, blob, file.name);
-
+  const fileRec = await fileRecord(fileKey, blob, `${name}.${ext}`);
   const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const recording = {
     key: `recording:${id}`, type: 'recording', id,
-    songId: song ? song.id : null,
-    songTitle,
-    name: name || 'REC',
-    voice: voice || null,
-    fileKey, mimeType: 'audio/mpeg', duration,
+    songId: song.id,
+    songTitle: song.title,
+    name,
+    voice: own?.voice || null,
+    fileKey, mimeType, duration,
     size: blob.size,
-    createdAt: dateIso ? `${dateIso}T00:00:00.000Z` : new Date().toISOString(),
+    createdAt,
   };
   await DB.putFileAndMeta(fileRec, recording);
-  if (playerSong && song && playerSong.id === song.id) await loadSongRecordings();
-  return { song, recording };
+  report.linked++;
+  report.songIds.add(song.id);
+  return recording;
+}
+
+/**
+ * „Aufnahmen importieren": REC-Pakete (.json) über den Sicherungs-Import,
+ * MP3/M4A/AAC/WAV als einzelne Aufnahmen — eigene Exporte automatisch beim
+ * Song (fehlt er, als Platzhalter), alle übrigen nach einer gemeinsamen
+ * Songwahl. Dateien laufen nacheinander durch; am Ende ein Ergebnisbanner
+ * und eigene Meldungen für nicht unterstützte Formate, Apple Lossless und
+ * nicht komprimierbare Aufnahmen.
+ */
+async function importRecordingFiles(allFiles) {
+  const packages = allFiles.filter((f) => JSON_FILE_RE.test(f.name) || (!/\.[^./]+$/.test(f.name) && f.type === 'application/json'));
+  for (const file of packages) await importRecChainPackage(file);
+
+  const report = {
+    linked: 0, skipped: 0, failed: 0, compressed: 0, songIds: new Set(),
+    unsupported: [], alac: [], tooLong: [], compressFailed: [], saveFailed: [],
+  };
+  const audio = [];
+  for (const file of allFiles) {
+    if (packages.includes(file)) continue;
+    const ext = recImportExt(file);
+    if (ext) audio.push({ file, ext }); else report.unsupported.push(file.name);
+  }
+  dlog('rec:import', { packages: packages.length, audio: audio.length, unsupported: report.unsupported.length });
+
+  const ownItems = [];
+  const foreign = [];
+  for (const { file, ext } of audio) {
+    try {
+      const item = await inspectRecImportFile(file, ext);
+      if (item.kind === 'notAudio') { report.failed++; continue; }
+      if (item.kind === 'alac') { report.alac.push(file.name); continue; }
+      if (item.own?.songTitle) ownItems.push(item); else foreign.push(item);
+    } catch (err) {
+      report.failed++;
+      console.warn('[rec-import]', file.name, err);
+    }
+  }
+
+  const store = async (item, song) => {
+    try {
+      await storeImportedRecording(item, song, report);
+    } catch (err) {
+      report.saveFailed.push(item.file.name);
+      logAppError('REC-IMPORT', err);
+    }
+  };
+
+  // Eigene Exporte: Song per Titel, sonst als Platzhalter (dedupliziert über
+  // dieselbe hashId(normTitle) wie ein echter Import).
+  let songs = await DB.metaByType('song').catch(() => []);
+  for (const item of ownItems) {
+    let song = findSongByTitle(songs, item.own.songTitle);
+    if (!song) {
+      song = await createPlaceholderSong(item.own.songTitle);
+      songs.push(song);
+    }
+    await store(item, song);
+  }
+
+  if (foreign.length) {
+    songs = await DB.metaByType('song').catch(() => songs);
+    const song = await pickSongForRecordings(foreign.map((i) => i.file.name), songs, foreign.map((i) => i.hint).filter(Boolean));
+    if (!song) {
+      report.skipped += foreign.length;
+    } else {
+      for (const item of foreign) await store(item, song);
+    }
+  }
+
+  if (playerSong && report.songIds.has(playerSong.id)) await loadSongRecordings();
+  await renderImportStats();
+  if (currentView === 'songs') await renderSongs();
+
+  const parts = [];
+  if (report.linked) parts.push(tPlural(report.linked, 'rec.importLinkedOne', 'rec.importLinkedMany'));
+  if (report.skipped) parts.push(tPlural(report.skipped, 'rec.importSkippedOne', 'rec.importSkippedMany'));
+  if (report.failed) parts.push(tPlural(report.failed, 'rec.importFailedOne', 'rec.importFailedMany'));
+  if (parts.length) {
+    banner(parts.join(', ') + '.', { kind: report.linked ? 'ok' : (report.failed ? 'error' : 'info') });
+  }
+  const listBanner = (names, key) => {
+    if (names.length) banner(t(key).replace('{files}', fileNamesPreview(names)), { kind: 'error' });
+  };
+  listBanner(report.unsupported, 'rec.unsupportedFormat');
+  listBanner(report.alac, 'rec.alacUnsupported');
+  if (report.tooLong.length) banner(t('rec.compressTooLong').replace('{files}', fileNamesPreview(report.tooLong)), { kind: 'info', timeout: 12000 });
+  listBanner(report.compressFailed, 'rec.compressFailed');
+  listBanner(report.saveFailed, 'rec.importSaveFailed');
+  return report;
 }
 
 /** RECs ohne songId nachträglich verbinden, nachdem ein Song importiert wurde. */
@@ -20007,31 +20451,11 @@ $('#rec-import-input').addEventListener('change', async (e) => {
   const allFiles = [...e.target.files];
   e.target.value = '';
   if (!allFiles.length) return;
-
-  // Paketdateien (.json, Export eines REC-Pakets) laufen über den
-  // Sicherungs-Import; nur MP3s gehen den Weg einzelner RECs.
-  const packages = allFiles.filter((f) => /\.json$/i.test(f.name) || f.type === 'application/json');
-  const files = allFiles.filter((f) => !packages.includes(f));
-  for (const file of packages) await importRecChainPackage(file);
-  if (!files.length) return;
-
-  let linked = 0, pending = 0, failed = 0;
-  for (const file of files) {
-    try {
-      const { song } = await importRecordingFile(file);
-      if (song) linked++; else pending++;
-    } catch (err) {
-      failed++;
-      console.warn('[rec-import]', file.name, err);
-    }
+  try {
+    await importRecordingFiles(allFiles);
+  } catch (err) {
+    bannerError(t('rec.importError'), 'REC-IMPORT', err);
   }
-
-  await renderImportStats();
-  const parts = [];
-  if (linked) parts.push(tPlural(linked, 'rec.importLinkedOne', 'rec.importLinkedMany'));
-  if (pending) parts.push(tPlural(pending, 'rec.importPendingOne', 'rec.importPendingMany'));
-  if (failed) parts.push(tPlural(failed, 'rec.importFailedOne', 'rec.importFailedMany'));
-  banner(parts.join(', ') + '.', { kind: linked || pending ? 'ok' : 'error' });
 });
 
 /** Spielt eine Paketdatei ein (siehe buildRecChainPackageParts). */
@@ -20607,7 +21031,7 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
       const blob = base64ToBlob(base64, mimeType);
       if (!(await validateImportedMediaBlob(blob, 'audio'))) { discardedRecordings++; continue; }
       const fileKey = newFileKey();
-      const ext = mimeType.includes('mp4') ? 'm4a' : (mimeType.includes('mpeg') ? 'mp3' : 'webm');
+      const ext = audioExtForMime(mimeType);
       const fileRec = await fileRecord(fileKey, blob, `${r.name || 'REC'}.${ext}`);
 
       const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
@@ -22201,6 +22625,107 @@ function runSelfTests() {
     }
   }
 
+  // „Aufnahmen importieren" (Teil B der Import-Neuordnung): Endungen,
+  // Komprimier-Auslöser, WAV-Formate, REC-Dateinamen, Songvorschlag.
+  {
+    const extCases = [
+      ['audio/mp4', 'm4a'], ['audio/mp4;codecs=mp4a.40.2', 'm4a'], ['audio/x-m4a', 'm4a'],
+      ['audio/mpeg', 'mp3'], ['audio/wav', 'wav'], ['audio/x-wav', 'wav'], ['audio/wave', 'wav'],
+      ['audio/aac', 'aac'], ['audio/ogg;codecs=opus', 'ogg'], ['audio/webm;codecs=opus', 'webm'],
+      ['audio/flac', 'flac'], ['', 'webm'], [undefined, 'webm'],
+    ];
+    for (const [mime, want] of extCases) {
+      checks++;
+      if (audioExtForMime(mime) !== want) failed.push(`audioExtForMime(${JSON.stringify(mime)}) = "${audioExtForMime(mime)}", erwartet "${want}"`);
+    }
+    const importExtCases = [
+      [{ name: 'Probe.MP3' }, 'mp3'], [{ name: 'Neue Aufnahme 12.m4a' }, 'm4a'], [{ name: 'x.aac' }, 'aac'],
+      [{ name: 'Gross.WAV' }, 'wav'], [{ name: 'x.ogg' }, null], [{ name: 'x.webm' }, null], [{ name: 'Paket.json' }, null],
+      [{ name: 'ohne', type: 'audio/x-m4a' }, 'm4a'], [{ name: 'ohne', type: 'audio/wav' }, 'wav'], [{ name: 'ohne', type: 'audio/ogg' }, null],
+      [{ name: 'x.flac', type: 'audio/mpeg' }, null],
+    ];
+    for (const [file, want] of importExtCases) {
+      checks++;
+      if (recImportExt(file) !== want) failed.push(`recImportExt(${JSON.stringify(file)}) = ${JSON.stringify(recImportExt(file))}, erwartet ${JSON.stringify(want)}`);
+    }
+
+    const MB = 1024 * 1024;
+    const offerCases = [
+      [{ size: 26460078, durationSec: 150 }, true],          // WAV 16 Bit Stereo, 2:30
+      [{ size: 9.5 * MB, durationSec: 50 }, false],           // hohe Rate, aber unter 10 MB
+      [{ size: 12 * MB, durationSec: 750 }, false],           // groß, aber schon AAC (~134 kbit/s)
+      [{ size: 12 * MB, durationSec: 0 }, false],             // Dauer unbekannt
+      [{ size: 13000000, durationSec: 520 }, false],          // genau 200 kbit/s
+      [{ size: 13000000, durationSec: 515 }, true],           // knapp darüber
+    ];
+    for (const [input, want] of offerCases) {
+      checks++;
+      if (shouldOfferRecCompression(input) !== want) failed.push(`shouldOfferRecCompression(${JSON.stringify(input)}) müsste ${want} sein`);
+    }
+    checks++;
+    if (estimateMp3Bytes(150) !== 2400000 || estimateMp3Bytes(0) !== 0 || estimateMp3Bytes(NaN) !== 0 || estimateMp3Bytes(10, 64) !== 80000) {
+      failed.push('estimateMp3Bytes: Dauer × kbit/s stimmt nicht');
+    }
+    checks++;
+    if (!recDecodeFits(60, 2) || recDecodeFits(3600, 2) || recDecodeFits(0, 1) || !recDecodeFits(3000, 1)
+        || recDecodeFits(3100, 1) || recDecodeFits(1600, 0) !== recDecodeFits(1600, 2)) {
+      failed.push('recDecodeFits: Grenze REC_EXPORT_MAX_PCM_BYTES falsch angewandt');
+    }
+
+    const fmt = (sampleFormat, bits, channels, sampleRate = 44100, blockAlign = channels * bits / 8) =>
+      ({ sampleFormat, bitsPerSample: bits, channels, sampleRate, blockAlign });
+    const streamCases = [
+      [fmt('int', 16, 2), true], [fmt('int', 24, 2, 48000), true], [fmt('float', 32, 1), true], [fmt('int', 16, 1, 8000), true],
+      [fmt('int', 8, 1), false], [fmt('int', 32, 2), false], [fmt('float', 64, 1), false], [fmt(null, 16, 2), false],
+      [fmt('int', 16, 2, 96000), false], [fmt('int', 16, 2, 37800), false], [fmt('int', 16, 6), false],
+      [fmt('int', 24, 2, 48000, 8), false], [null, false],
+    ];
+    for (const [input, want] of streamCases) {
+      checks++;
+      if (wavStreamable(input) !== want) failed.push(`wavStreamable(${JSON.stringify(input)}) müsste ${want} sein`);
+    }
+    checks++;
+    {
+      const view = new DataView(new Uint8Array([0x00, 0x00, 0x80, 0xFF, 0xFF, 0x7F, 0x00, 0x34, 0x12]).buffer);
+      const r24 = wavSampleReader(fmt('int', 24, 1));
+      const fview = new DataView(new Float32Array([1.5, -1, 0.5, NaN]).buffer);
+      const rf = wavSampleReader(fmt('float', 32, 1));
+      const got = [r24(view, 0), r24(view, 3), r24(view, 6), rf(fview, 0), rf(fview, 4), Math.round(rf(fview, 8)), rf(fview, 12)];
+      if (JSON.stringify(got) !== JSON.stringify([-32768, 32767, 0x1234, 32767, -32768, 16384, 0])) {
+        failed.push(`wavSampleReader: ${JSON.stringify(got)}`);
+      }
+    }
+
+    checks++;
+    {
+      const base = recFileBaseName({ songTitle: 'Blaue Augen', voice: 'SOP', name: 'Probe 1' });
+      const parsed = parseRecExportName(base);
+      const noVoice = parseRecExportName(recFileBaseName({ songTitle: 'Blaue Augen', voice: null, name: 'Take' }));
+      const legacy = parseRecExportName('REC · Blaue Augen · Alt · Take · 2024-05-01');
+      if (parsed?.songTitle !== 'Blaue Augen' || parsed.voice !== 'SOP' || parsed.name !== 'Probe 1'
+          || noVoice?.voice !== '' || legacy?.voice !== 'ALT' || legacy.dateIso !== '2024-05-01'
+          || parseRecExportName('Neue Aufnahme 12') !== null || parseRecExportName('REC_nur_drei') !== null) {
+        failed.push(`parseRecExportName: ${JSON.stringify({ parsed, noVoice, legacy })}`);
+      }
+    }
+
+    const songs = [{ title: 'Blaue Augen' }, { title: 'Augen' }, { title: 'Testlied' }, { title: 'Ja' }, { title: 'Ärger' }];
+    const matchCases = [
+      [['Blaue_Augen_Probe.m4a'], 'Blaue Augen'],
+      [['Neue Aufnahme 12.m4a'], null],
+      [['Testlied Probe.m4a', 'Blaue Augen.wav', 'Testlied 2.m4a'], 'Testlied'],
+      [['Ja.m4a'], null],
+      [['Testliedchen.m4a'], null],
+      [['Neue Aufnahme 3.m4a', 'Testlied'], 'Testlied'],
+      [['aerger alt.mp3'], 'Ärger'],
+    ];
+    for (const [names, want] of matchCases) {
+      checks++;
+      const got = bestSongMatchForFiles(names, songs)?.title ?? null;
+      if (got !== want) failed.push(`bestSongMatchForFiles(${JSON.stringify(names)}) = ${JSON.stringify(got)}, erwartet ${JSON.stringify(want)}`);
+    }
+  }
+
   // Signaturprüfung importierter Medien (Punkt 3): Endung sagt nichts über
   // den Inhalt — looksLikeAudio()/looksLikePdf() prüfen echte Signaturen.
   const pdfBytes = new TextEncoder().encode('%PDF-1.4\n%âãÏÓ\n1 0 obj');
@@ -23389,6 +23914,59 @@ async function runAsyncSelfTests({ mutateSettings = true } = {}) {
     if ('codec' in trackMeta || trackMeta.sampleRate !== 44100 || trackMeta.channelCount !== 1) {
       failed.push(`normalizationTrackMetadata: ${JSON.stringify(trackMeta)}`);
     }
+  }
+
+  // „Aufnahmen importieren": WAV stückweise zu MP3 — 16/24 Bit Ganzzahl und
+  // 32 Bit Float, Mono bleibt Mono, Rate bleibt erhalten (kein decodeAudioData).
+  try {
+    await ensureLameLoaded();
+    const makeWav = ({ format, bits, channels, sampleRate, seconds = 0.5 }) => {
+      const frames = Math.round(sampleRate * seconds);
+      const blockAlign = channels * bits / 8;
+      const dataSize = frames * blockAlign;
+      const view = new DataView(new ArrayBuffer(44 + dataSize));
+      const str = (o, x) => { for (let i = 0; i < x.length; i++) view.setUint8(o + i, x.charCodeAt(i)); };
+      str(0, 'RIFF'); view.setUint32(4, 36 + dataSize, true); str(8, 'WAVE');
+      str(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, format, true);
+      view.setUint16(22, channels, true); view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * blockAlign, true); view.setUint16(32, blockAlign, true); view.setUint16(34, bits, true);
+      str(36, 'data'); view.setUint32(40, dataSize, true);
+      let p = 44;
+      for (let i = 0; i < frames; i++) {
+        const v = Math.sin(i / 10) * 0.3;
+        for (let c = 0; c < channels; c++) {
+          if (format === 3) view.setFloat32(p, v, true);
+          else if (bits === 24) { const x = Math.round(v * 8388607); view.setUint8(p, x & 0xFF); view.setUint8(p + 1, (x >> 8) & 0xFF); view.setInt8(p + 2, x >> 16); }
+          else view.setInt16(p, Math.round(v * 32767), true);
+          p += bits / 8;
+        }
+      }
+      return new Blob([view.buffer], { type: 'audio/wav' });
+    };
+    const wavCases = [
+      { label: '16 Bit Stereo 44,1 kHz', format: 1, bits: 16, channels: 2, sampleRate: 44100 },
+      { label: '24 Bit Stereo 48 kHz', format: 1, bits: 24, channels: 2, sampleRate: 48000 },
+      { label: '32 Bit Float Mono 22,05 kHz', format: 3, bits: 32, channels: 1, sampleRate: 22050 },
+    ];
+    for (const c of wavCases) {
+      const wav = makeWav(c);
+      const layout = await readWavLayout(wav);
+      if (!layout || !wavStreamable(layout.fmt)) { failed.push(`WAV→MP3 ${c.label}: nicht als stückweise kodierbar erkannt`); continue; }
+      let lastProgress = 0;
+      const mp3 = await encodeWavToMp3(wav, layout, REC_COMPRESS_KBPS, (f) => { lastProgress = f; });
+      const meta = await inspectNormalizationMetadata(mp3);
+      // 0,5 s bei 128 kbit/s ≈ 8 KB (plus Encoder-Vor-/Nachlauf).
+      if (mp3.type !== 'audio/mpeg' || meta?.codec !== 'mp3' || meta.sampleRate !== c.sampleRate
+          || meta.channelCount !== c.channels || mp3.size < 4000 || mp3.size > 16000 || lastProgress !== 1) {
+        failed.push(`WAV→MP3 ${c.label}: ${JSON.stringify({ type: mp3.type, size: mp3.size, meta, lastProgress })}`);
+      }
+    }
+    let emptyThrew = false;
+    try { await encodeWavToMp3(makeWav({ format: 1, bits: 16, channels: 1, sampleRate: 8000, seconds: 0 }), { fmt: { sampleFormat: 'int', bitsPerSample: 16, channels: 1, sampleRate: 8000, blockAlign: 2 }, dataOffset: 44, dataSize: 0 }); }
+    catch { emptyThrew = true; }
+    if (!emptyThrew) failed.push('WAV→MP3: eine WAV ohne Audiodaten müsste abgelehnt werden');
+  } catch (err) {
+    failed.push(`WAV→MP3: unerwarteter Fehler ${err?.message}`);
   }
 
   if (mutateSettings) {

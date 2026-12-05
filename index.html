@@ -832,6 +832,12 @@ button.card-row:focus-visible {
 .song-pick-list .list-item.is-picked { border-color: var(--accent); background: rgba(var(--accent-rgb),.09); padding-right: 4px; }
 .song-pick-list .pick-clear { flex: 0 0 auto; color: var(--accent-foreground); }
 
+/* „Zu welchem Song gehören diese Aufnahmen?" (pickSongForRecordings in
+   app.js): die Liste scrollt in sich, Suchfeld und Knöpfe bleiben sichtbar. */
+.dialog .rec-assign-files { margin-bottom: 12px; overflow-wrap: anywhere; }
+.rec-assign-list { max-height: min(40vh, 340px); overflow-y: auto; margin-bottom: 12px; padding: 2px; }
+.rec-assign-list + .btn { margin-bottom: 16px; }
+
 /* Titel und Stimm-Kürzel laufen als ein Textfluss: die Badges hängen sich
    direkt an den Titel und brechen nur um, wenn die Zeile voll ist. */
 /* Titel und Stimm-Pillen als ein Block: die Pillen hängen sich direkt an
@@ -6341,7 +6347,7 @@ input[type="checkbox"] {
      #rec-import-input in app.js): auf oberster Ebene, damit der Menüeintrag
      nicht erst in die Einstellungen springen muss. Nimmt eigene REC-Exporte,
      fremde Mitschnitte und REC-Pakete (.json). -->
-<input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".mp3,audio/mpeg,.json,application/json" multiple>
+<input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".mp3,.m4a,.aac,.wav,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,.json,application/json" multiple>
 
 <!-- Dasselbe für die Setlisten (siehe btn-playlist-add-fab, unten rechts wie
      bei den Songs). „Eigene erstellen" steht unten, also am dichtesten am
