@@ -905,14 +905,13 @@ window.addEventListener('resize', () => {
   if (openFabMenu) placeFabMenu(openFabMenu.btn, openFabMenu.backdrop);
 });
 
-/* Bibliothek: gleichrangige Wege, an Songs zu kommen — ZIP aus der Dropbox
-   (#import-view), einzelne Recordings (#rec-import-input), ein exportierter
-   Song (#song-import-input) und ein Platzhalter ganz ohne Aufnahme. */
+/* Bibliothek: drei Wege, an Songs zu kommen — ein Platzhalter ganz ohne
+   Aufnahme, eigene Aufnahmen (#rec-import-input, liegt auf oberster Ebene)
+   und „Songs importieren" (#import-view: ZIP, Audiodateien eines Songs,
+   Song-Paket, Dropbox-Abgleich). Der letzte trägt die Zahl des Abgleichs. */
 wireFabMenu('#btn-songs-import-fab', '#songs-fab-backdrop', async (action) => {
-  if (action === 'dropbox') { navigate('#import'); return; }
-  if (action === 'dropbox-sync') { startDropboxSync(); return; }
-  if (action === 'recordings') { navigate('#settings'); $('#rec-import-input').click(); return; }
-  if (action === 'package') { $('#song-import-input').click(); return; }
+  if (action === 'songs') { navigate('#import'); return; }
+  if (action === 'recordings') { $('#rec-import-input').click(); return; }
   if (action === 'placeholder') {
     const title = await promptDialog({
       title: t('songs.placeholderTitle'),
@@ -1906,7 +1905,9 @@ async function storageInfo() {
 
 const AUDIO_RE = /\.(mp3|m4a|aac|wav|ogg|opus|flac)$/i;
 const PDF_RE   = /\.pdf$/i;
-const TXT_RE   = /\.txt$/i;
+// Liedtext eines Songs: .txt (reiner Text, wird beim Import maskiert) oder
+// .md (schon im Liedtext-Format, siehe parseMarkdown).
+const TXT_RE   = /\.(txt|md)$/i;
 
 /** ä→ae usw., danach alle übrigen Akzente auflösen. Reihenfolge ist wichtig. */
 function foldUmlauts(s) {
@@ -2457,6 +2458,8 @@ window.addEventListener('popstate', () => {
   // Eigener Rücksprung beim Schließen eines Tools bzw. beim Abgleich der
   // Tool-Ebenen (siehe popToolHistory/syncToolHistory).
   if (skipPops) { skipPops--; if (!skipPops) clearTimeout(skipPopsTimer); syncToolHistory(); return; }
+  // Zurück-Geste bei offenem Text-Editor: wie ✕ (Rückfrage bei Änderungen).
+  if (closeMarkdownEditorFromHistory()) return;
   // Zurück-Geste/-Taste bei offenem Tool: nur das Tool schließen.
   if (closeToolOverlayFromHistory()) return;
   applyRoute({ fromPop: true });
@@ -4068,26 +4071,14 @@ function lrclibPickDialog(song, candidates, { broad }) {
   });
 }
 
-/** Text als eigenen Liedtext übernehmen und zum Prüfen in der Bearbeitung öffnen. */
+/**
+ * LRCLIB-Treffer zum Prüfen im Editor öffnen. Der Text wird maskiert (z. B.
+ * zensierte „f***“ bleiben Sternchen statt Kursivschrift); eigener Liedtext
+ * wird er erst mit ✓ — ✕ lässt einen vorhandenen eigenen Text unberührt.
+ */
 async function applyLrclibLyrics(song, text) {
-  const current = (lyricsNoteEditing ? $('#lyrics-note-text').value : playerLyricsNote?.text) || '';
-  if (current.trim() && current.trim() !== text.trim()) {
-    const ok = await confirmDialog({
-      title: t('lyrics.lrclib.replaceTitle'),
-      text: t('lyrics.lrclib.replaceText'),
-      okLabel: t('lyrics.lrclib.replaceOk'),
-      danger: true,
-    });
-    if (!ok) return;
-  }
   if (playerSong !== song) return;
-  lyricsSource = 'private';
-  startLyricsNoteEditing();
-  if (!lyricsNoteEditing) return;
-  $('#lyrics-note-text').value = text;
-  await saveLyricsNote();
-  renderLyricsBlock();
-  banner(t('lyrics.lrclib.applied'), { kind: 'ok' });
+  await editPlayerLyrics({ text: escapeMarkdown(text), ignoreDraft: true });
 }
 
 let lrclibRunning = false; // läuft gerade eine Suche (siehe loadLyricsFromLrclib)
@@ -5008,9 +4999,9 @@ function renderDropboxSyncUi() {
   const worker = dropboxSyncWorker();
   $('#dropbox-worker-sub').textContent = worker ? worker.replace(/^https:\/\//, '') : t('dropbox.linkNone');
   // Ein Hauptknopf je Karte: mit eingetragenem Server ist das der Abgleich,
-  // sonst bleibt es die ZIP-Auswahl.
+  // sonst bleibt es die Dateiauswahl.
   $('#btn-dropbox-sync').classList.toggle('btn--primary', !!worker);
-  $('#btn-zip').classList.toggle('btn--primary', !worker);
+  $('#btn-import-files').classList.toggle('btn--primary', !worker);
   $('#btn-dropbox-sync-start').setAttribute('aria-checked', settings.dropboxCheckOnStart ? 'true' : 'false');
   renderDropboxSyncBadge(worker ? settings.dropboxNewsCount : 0);
 }
@@ -5193,10 +5184,6 @@ $('#btn-wipe').addEventListener('click', async () => {
     // Ab jetzt darf kein bereits eingeplanter Callback mehr Daten anlegen.
     dataGeneration++;
     recStartGeneration++;
-    clearTimeout(noteSaveTimer);
-    clearTimeout(lyricsNoteSaveTimer);
-    noteSaveTimer = null;
-    lyricsNoteSaveTimer = null;
     await Promise.allSettled([notePending, lyricsNotePending]);
     discardActiveRecording();
     pendingTake = null;
@@ -5305,6 +5292,7 @@ const isWebKitBrowser = isIOSDevice || isDesktopSafari;
 const AUDIO_MIME = {
   mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac',
   wav: 'audio/wav', ogg: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
+  webm: 'audio/webm',
 };
 function mimeForTrack(track) {
   const ext = (track.fileName || '').split('.').pop()?.toLowerCase();
@@ -6345,22 +6333,348 @@ function inspectMp3Header(bytes) {
   return null;
 }
 
-/** Bounded source-header inspection; never reads the complete compressed file. */
-async function inspectNormalizationMetadata(blob) {
-  const bytes = new Uint8Array(await blob.slice(0, 64 * 1024).arrayBuffer());
-  if (bytes.length >= 28 && String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF'
-      && String.fromCharCode(...bytes.slice(8, 12)) === 'WAVE') {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    for (let p = 12; p + 8 <= bytes.length;) {
-      const name = String.fromCharCode(...bytes.slice(p, p + 4));
-      const size = view.getUint32(p + 4, true);
-      if (name === 'fmt ' && size >= 16 && p + 24 <= bytes.length) {
-        return { channelCount: view.getUint16(p + 10, true), sampleRate: view.getUint32(p + 12, true) };
+/* ---------- Kopfdaten anderer Container (MP4, WAV, FLAC, Ogg, ADTS) ----------
+   Früher kannte inspectNormalizationMetadata() nur WAV und suchte sonst mit
+   inspectMp3Header() nach einem MPEG-Frame-Sync — in einer m4a-Datei fand das
+   Zufallstreffer in den Audiodaten (AAC 44,1 kHz Mono wurde als 32 kHz
+   gespeichert). Jetzt liest jeder erkannte Container seine eigenen Felder;
+   ein erkannter Nicht-MP3-Container fällt nie auf die MP3-Suche zurück,
+   lieber null. Alles hier wirft nie und läuft nie endlos: jede Schleife ist
+   begrenzt, jede Größe wird gegen das Ende der Elternbox geprüft. */
+
+function readU16BE(bytes, p) { return (bytes[p] << 8) | bytes[p + 1]; }
+function readU32BE(bytes, p) { return ((bytes[p] << 24) >>> 0) + ((bytes[p + 1] << 16) | (bytes[p + 2] << 8) | bytes[p + 3]); }
+function fourCC(bytes, p) { return String.fromCharCode(bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]); }
+
+const MP4_MAX_CHILD_BOXES = 512;      // je Ebene
+const MP4_MAX_TOP_LEVEL_BOXES = 1024; // fragmentierte Dateien haben viele moof/mdat-Paare
+// Obergrenze für die eingelesene moov-Box. Sie enthält die Tabellen aller
+// Samples (bei AAC rund 170 B je Sekunde) — eine Stunde liegt unter 1 MB.
+// Steht stsd (vorne in stbl) im gelesenen Teil, reicht auch ein Anschnitt.
+const MP4_MOOV_MAX_BYTES = 8 * 1024 * 1024;
+const AAC_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+const AAC_CHANNEL_CONFIGS = [0, 1, 2, 3, 4, 5, 6, 8];
+
+/**
+ * Kind-Boxen im Bereich [start, end) eines MP4/ISO-BMFF-Puffers, je
+ * `{ type, start (Inhalt), end, truncated }`. Größe 0 = bis zum Ende der
+ * Elternbox, 1 = 64-Bit-Größe dahinter. Eine Box, die über das Ende
+ * hinausreicht (abgeschnittene Datei, gekappter Lesepuffer), wird gekürzt
+ * und als `truncated` markiert; eine unmögliche Größe beendet die Liste.
+ */
+function mp4ChildBoxes(bytes, start, end) {
+  const boxes = [];
+  end = Math.min(end, bytes.length);
+  let p = start;
+  while (p + 8 <= end && boxes.length < MP4_MAX_CHILD_BOXES) {
+    let size = readU32BE(bytes, p);
+    let header = 8;
+    if (size === 1) {
+      if (p + 16 > end) break;
+      size = readU32BE(bytes, p + 8) * 2 ** 32 + readU32BE(bytes, p + 12);
+      header = 16;
+    } else if (size === 0) {
+      size = end - p;
+    }
+    if (!Number.isSafeInteger(size) || size < header) break;
+    const boxEnd = p + size;
+    boxes.push({ type: fourCC(bytes, p + 4), start: p + header, end: Math.min(boxEnd, end), truncated: boxEnd > end });
+    if (boxEnd >= end) break;
+    p = boxEnd;
+  }
+  return boxes;
+}
+
+function mp4Child(bytes, box, type) {
+  return box ? mp4ChildBoxes(bytes, box.start, box.end).find((b) => b.type === type) || null : null;
+}
+
+/** MPEG-4-Deskriptor ab `p`: Tag (1 Byte), Länge in 1–4 Bytes zu je 7 Bit. */
+function mp4DescriptorAt(bytes, p, end) {
+  if (p >= end) return null;
+  const tag = bytes[p++];
+  let len = 0;
+  for (let i = 0; i < 4; i++) {
+    if (p >= end) return null;
+    const b = bytes[p++];
+    len = len * 128 + (b & 0x7f);
+    if (!(b & 0x80)) break;
+  }
+  return { tag, start: p, end: Math.min(p + len, end) };
+}
+
+/** AudioSpecificConfig-Bytes aus dem Inhalt einer esds-Box (nach Version/Flags). */
+function mp4EsdsAudioConfig(bytes) {
+  const es = mp4DescriptorAt(bytes, 0, bytes.length);
+  if (!es || es.tag !== 0x03) return null;
+  let p = es.start + 2; // ES_ID
+  if (p >= es.end) return null;
+  const flags = bytes[p++];
+  if (flags & 0x80) p += 2;                                   // streamDependenceFlag
+  if (flags & 0x40) { if (p >= es.end) return null; p += 1 + bytes[p]; } // URL_Flag
+  if (flags & 0x20) p += 2;                                   // OCRstreamFlag
+  for (let i = 0; i < 16 && p < es.end; i++) {
+    const d = mp4DescriptorAt(bytes, p, es.end);
+    if (!d) return null;
+    if (d.tag === 0x04) {
+      // DecoderConfigDescriptor: 13 feste Bytes, danach DecoderSpecificInfo (Tag 5).
+      let q = d.start + 13;
+      for (let j = 0; j < 16 && q < d.end; j++) {
+        const s = mp4DescriptorAt(bytes, q, d.end);
+        if (!s) return null;
+        if (s.tag === 0x05) return s.end > s.start ? bytes.subarray(s.start, s.end) : null;
+        q = s.end;
       }
-      p += 8 + size + (size & 1);
+      return null;
+    }
+    p = d.end;
+  }
+  return null;
+}
+
+/**
+ * AudioSpecificConfig (ISO 14496-3) → `{ objectType, sampleRate, channelCount }`
+ * oder null. Bei SBR (Objekttyp 5, HE-AAC) und PS (29, HE-AAC v2) gilt die
+ * Ausgaberate — die Erweiterungsrate, falls angegeben, sonst die doppelte
+ * Grundrate; PS gibt immer Stereo aus. channelCount 0 = in einer PCE
+ * festgelegt (dann gilt die Angabe des Sample-Entrys).
+ */
+function parseAudioSpecificConfig(bytes) {
+  let bit = 0;
+  const read = (n) => {
+    let v = 0;
+    for (let i = 0; i < n; i++, bit++) {
+      if ((bit >> 3) >= bytes.length) throw new RangeError('ASC zu kurz');
+      v = v * 2 + ((bytes[bit >> 3] >> (7 - (bit & 7))) & 1);
+    }
+    return v;
+  };
+  try {
+    const objectType = () => { const t = read(5); return t === 31 ? 32 + read(6) : t; };
+    const frequency = () => { const i = read(4); return i === 15 ? read(24) : (AAC_SAMPLE_RATES[i] || 0); };
+    const aot = objectType();
+    let sampleRate = frequency();
+    let channelCount = AAC_CHANNEL_CONFIGS[read(4)] || 0;
+    if (aot === 5 || aot === 29) {
+      let ext = 0;
+      try { ext = frequency(); } catch { /* Erweiterungsrate fehlt — dann verdoppeln */ }
+      sampleRate = ext > 0 ? ext : sampleRate * 2;
+      if (aot === 29) channelCount = 2;
+    }
+    return sampleRate > 0 ? { objectType: aot, sampleRate, channelCount } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Erster Audio-Sample-Entry einer stsd-Box → `{ sampleRate, channelCount, codec }` oder null. */
+function parseMp4AudioSampleEntry(bytes, entry) {
+  const c = entry.start;
+  if (entry.end - c < 28) return null;
+  const codec = entry.type;
+  // AudioSampleEntry: 6 reserviert, 2 data_reference_index, 2 Version
+  // (QuickTime), 6 reserviert, 2 Kanäle, 2 Samplegröße, 4, 4 Rate (16.16).
+  const version = readU16BE(bytes, c + 8);
+  let channelCount = readU16BE(bytes, c + 16);
+  let sampleRate = Math.floor(readU32BE(bytes, c + 24) / 65536);
+  let childStart = c + 28;
+  if (version === 1) {
+    childStart += 16;
+  } else if (version === 2) {
+    if (entry.end - c < 64) return null;
+    sampleRate = Math.round(new DataView(bytes.buffer, bytes.byteOffset + c + 32, 8).getFloat64(0));
+    channelCount = readU32BE(bytes, c + 40);
+    childStart = c + 64;
+  }
+  const children = childStart < entry.end ? mp4ChildBoxes(bytes, childStart, entry.end) : [];
+  // QuickTime-Dateien legen die Codec-Angaben teils in eine wave-Box.
+  const childBox = (type) => children.find((b) => b.type === type)
+    || mp4Child(bytes, children.find((b) => b.type === 'wave'), type);
+  // Ohne Codec-Box gelten die Felder des Sample-Entrys; eine vorhandene, aber
+  // abgeschnittene oder unlesbare Codec-Box heißt dagegen: defekt → null.
+  if (codec === 'mp4a') {
+    const esds = childBox('esds');
+    if (esds) {
+      const asc = !esds.truncated && esds.end - esds.start > 4
+        ? mp4EsdsAudioConfig(bytes.subarray(esds.start + 4, esds.end)) : null;
+      const cfg = asc ? parseAudioSpecificConfig(asc) : null;
+      if (!cfg) return null;
+      sampleRate = cfg.sampleRate;
+      if (cfg.channelCount) channelCount = cfg.channelCount;
+    }
+  } else if (codec === 'alac') {
+    // ALACSpecificConfig nach Version/Flags: frameLength(4), compatibleVersion,
+    // bitDepth, pb, mb, kb, numChannels(1), maxRun(2), maxFrameBytes(4),
+    // avgBitRate(4), sampleRate(4).
+    const cfg = childBox('alac');
+    if (cfg) {
+      if (cfg.truncated || cfg.end - cfg.start < 28) return null;
+      channelCount = bytes[cfg.start + 13];
+      sampleRate = readU32BE(bytes, cfg.start + 24);
     }
   }
-  return inspectMp3Header(bytes);
+  if (!Number.isInteger(sampleRate) || sampleRate < 1000 || sampleRate > 768000
+      || !Number.isInteger(channelCount) || channelCount < 1 || channelCount > 32) return null;
+  return { sampleRate, channelCount, codec };
+}
+
+/** Inhalt einer moov-Box → Angaben der ersten Tonspur (hdlr = soun) oder null. */
+function parseMp4MoovAudio(bytes) {
+  for (const trak of mp4ChildBoxes(bytes, 0, bytes.length).filter((b) => b.type === 'trak')) {
+    const mdia = mp4Child(bytes, trak, 'mdia');
+    const hdlr = mp4Child(bytes, mdia, 'hdlr');
+    // hdlr: Version/Flags (4), pre_defined (4), handler_type (4).
+    if (!hdlr || hdlr.end - hdlr.start < 12 || fourCC(bytes, hdlr.start + 8) !== 'soun') continue;
+    const stsd = mp4Child(bytes, mp4Child(bytes, mp4Child(bytes, mdia, 'minf'), 'stbl'), 'stsd');
+    if (!stsd || stsd.end - stsd.start < 16) return null;
+    const entry = mp4ChildBoxes(bytes, stsd.start + 8, stsd.end)[0]; // nach Version/Flags + entry_count
+    return entry ? parseMp4AudioSampleEntry(bytes, entry) : null;
+  }
+  return null;
+}
+
+/** MP4/M4A: Top-Level-Boxen über blob.slice() ablaufen (je nur den Kopf
+ *  lesen) — moov steht ohne „faststart" erst hinter den Audiodaten. */
+async function inspectMp4Metadata(blob) {
+  let pos = 0;
+  for (let i = 0; i < MP4_MAX_TOP_LEVEL_BOXES && pos + 8 <= blob.size; i++) {
+    const head = new Uint8Array(await blob.slice(pos, pos + 16).arrayBuffer());
+    if (head.length < 8) return null;
+    let size = readU32BE(head, 0);
+    let header = 8;
+    if (size === 1) {
+      if (head.length < 16) return null;
+      size = readU32BE(head, 8) * 2 ** 32 + readU32BE(head, 12);
+      header = 16;
+    } else if (size === 0) {
+      size = blob.size - pos;
+    }
+    if (!Number.isSafeInteger(size) || size < header) return null;
+    if (fourCC(head, 4) === 'moov') {
+      const start = pos + header;
+      const end = Math.min(pos + size, blob.size, start + MP4_MOOV_MAX_BYTES);
+      return parseMp4MoovAudio(new Uint8Array(await blob.slice(start, end).arrayBuffer()));
+    }
+    pos += size;
+  }
+  return null;
+}
+
+/**
+ * fmt-Chunk eines WAV (Inhalt ab `p`, Länge `size`) → Format oder null.
+ * `sampleFormat`: 'int' (PCM), 'float' (IEEE) oder null für alles andere —
+ * WAVE_FORMAT_EXTENSIBLE (0xFFFE) wird über die ersten zwei Bytes seiner
+ * SubFormat-GUID aufgelöst.
+ */
+function parseWavFmt(bytes, p, size) {
+  if (size < 16 || p + 16 > bytes.length) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let tag = view.getUint16(p, true);
+  if (tag === 0xfffe && size >= 40 && p + 26 <= bytes.length) tag = view.getUint16(p + 24, true);
+  return {
+    sampleFormat: tag === 1 ? 'int' : tag === 3 ? 'float' : null,
+    channels: view.getUint16(p + 2, true),
+    sampleRate: view.getUint32(p + 4, true),
+    byteRate: view.getUint32(p + 8, true),
+    blockAlign: view.getUint16(p + 12, true),
+    bitsPerSample: view.getUint16(p + 14, true),
+  };
+}
+
+/**
+ * Lage eines WAV: fmt und Beginn/Länge des data-Chunks. Läuft die Chunks
+ * über blob.slice() ab (je 8 Byte Kopf), damit ein großer Chunk vor den
+ * Daten (LIST, bext, JUNK) nichts verdeckt. Eine Datenlänge von 0 oder über
+ * das Dateiende hinaus (gestreamt geschriebene WAVs) gilt bis zum Dateiende.
+ * → `{ fmt, dataOffset, dataSize }` oder null.
+ */
+async function readWavLayout(blob) {
+  const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+  if (head.length < 12 || !bytesStartWith(head, 'RIFF') || !bytesStartWith(head, 'WAVE', 8)) return null;
+  let fmt = null;
+  let pos = 12;
+  for (let i = 0; i < 256 && pos + 8 <= blob.size; i++) {
+    const hdr = new Uint8Array(await blob.slice(pos, pos + 8).arrayBuffer());
+    if (hdr.length < 8) return null;
+    const id = fourCC(hdr, 0);
+    const size = new DataView(hdr.buffer).getUint32(4, true);
+    if (id === 'fmt ') {
+      if (size > 4096) return null;
+      fmt = parseWavFmt(new Uint8Array(await blob.slice(pos + 8, pos + 8 + size).arrayBuffer()), 0, size);
+      if (!fmt) return null;
+    } else if (id === 'data') {
+      if (!fmt) return null;
+      const dataOffset = pos + 8;
+      const available = blob.size - dataOffset;
+      const dataSize = size === 0 || size > available ? available : size;
+      return { fmt, dataOffset, dataSize };
+    }
+    pos += 8 + size + (size & 1);
+  }
+  return null;
+}
+
+/** FLAC: STREAMINFO steht als erster Metadatenblock direkt hinter „fLaC". */
+function inspectFlacHeader(bytes) {
+  if (bytes.length < 22 || (bytes[4] & 0x7f) !== 0) return null;
+  const sampleRate = (bytes[18] << 12) | (bytes[19] << 4) | (bytes[20] >> 4);
+  const channelCount = ((bytes[20] >> 1) & 0x07) + 1;
+  return sampleRate > 0 ? { sampleRate, channelCount, codec: 'flac' } : null;
+}
+
+/** Ogg: Kennungs-Paket der ersten Seite (Vorbis bzw. Opus — Opus dekodiert immer mit 48 kHz). */
+function inspectOggHeader(bytes) {
+  if (bytes.length < 28) return null;
+  const p = 27 + bytes[26]; // hinter der Segmenttabelle
+  if (p + 19 > bytes.length) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes[p] === 0x01 && bytesStartWith(bytes, 'vorbis', p + 1)) {
+    const channelCount = bytes[p + 11];
+    const sampleRate = view.getUint32(p + 12, true);
+    return sampleRate > 0 && channelCount > 0 ? { sampleRate, channelCount, codec: 'vorbis' } : null;
+  }
+  if (bytesStartWith(bytes, 'OpusHead', p)) {
+    const channelCount = bytes[p + 9];
+    return channelCount > 0 ? { sampleRate: 48000, channelCount, codec: 'opus' } : null;
+  }
+  return null;
+}
+
+/** Rohes AAC (ADTS). Implizit signalisiertes HE-AAC zeigt hier nur die Grundrate. */
+function inspectAdtsHeader(bytes) {
+  if (bytes.length < 7) return null;
+  const rate = AAC_SAMPLE_RATES[(bytes[2] >> 2) & 0x0f];
+  const channelCount = AAC_CHANNEL_CONFIGS[((bytes[2] & 0x01) << 2) | (bytes[3] >> 6)];
+  return rate && channelCount ? { sampleRate: rate, channelCount, codec: 'aac' } : null;
+}
+
+/**
+ * Bounded source-header inspection; never reads the complete compressed file.
+ * → `{ sampleRate, channelCount, codec }` oder null. `codec` ist nur für die
+ * Importlogik (z. B. Apple Lossless erkennen) — nicht in einen Track
+ * schreiben, siehe normalizationTrackMetadata().
+ */
+async function inspectNormalizationMetadata(blob) {
+  const bytes = new Uint8Array(await blob.slice(0, 64 * 1024).arrayBuffer());
+  if (bytes.length >= 8 && bytesStartWith(bytes, 'ftyp', 4)) return inspectMp4Metadata(blob);
+  if (bytes.length >= 12 && bytesStartWith(bytes, 'RIFF') && bytesStartWith(bytes, 'WAVE', 8)) {
+    const layout = await readWavLayout(blob);
+    const fmt = layout?.fmt;
+    return fmt && fmt.sampleRate > 0 && fmt.channels > 0
+      ? { sampleRate: fmt.sampleRate, channelCount: fmt.channels, codec: 'wav' } : null;
+  }
+  if (bytesStartWith(bytes, 'fLaC')) return inspectFlacHeader(bytes);
+  if (bytesStartWith(bytes, 'OggS')) return inspectOggHeader(bytes);
+  if (bytesStartWith(bytes, '\x1A\x45\xDF\xA3')) return null; // EBML/WebM: hier nicht ausgewertet
+  if (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0) return inspectAdtsHeader(bytes);
+  const mp3 = inspectMp3Header(bytes);
+  return mp3 ? { ...mp3, codec: 'mp3' } : null;
+}
+
+/** Nur die Felder, die in einen Track gehören — rememberDuration() übernimmt
+ *  jeden Schlüssel seines Arguments in den Datensatz. */
+function normalizationTrackMetadata(meta) {
+  return meta ? { sampleRate: meta.sampleRate, channelCount: meta.channelCount } : null;
 }
 
 /**
@@ -7470,7 +7784,7 @@ async function audioLoadTrackNow(track) {
     // Die Dauer wird bei jedem Laden aktualisiert. Nur so lässt sich später
     // erkennen, dass eine ersetzte Aufnahme anders lang ist und gespeicherte
     // Loops verschoben sein könnten.
-    const sourceMetadata = await inspectNormalizationMetadata(blob).catch(() => null);
+    const sourceMetadata = normalizationTrackMetadata(await inspectNormalizationMetadata(blob).catch(() => null));
     await rememberDuration(track, el.duration, sourceMetadata);
     scheduleTrackNormalization(track.fileKey, track);
   } finally {
@@ -9206,7 +9520,15 @@ async function startZipImport(file) {
  * @returns {string|null} Fehlermeldung oder null, wenn die Auswahl unbedenklich ist.
  */
 function validateFolderImportSelection(fileList) {
-  if (fileList.length > IMPORT_MAX_ENTRIES) {
+  return validateImportSelection(fileList.map((f) => ({ path: f.webkitRelativePath || f.name || '', size: f.size })));
+}
+
+/**
+ * Gemeinsamer Kern für Ordner und lose Dateien (startLooseAudioImport): je
+ * Eintrag `{ path, size }`, der Pfad so, wie er später in scanFiles() landet.
+ */
+function validateImportSelection(entries) {
+  if (entries.length > IMPORT_MAX_ENTRIES) {
     return t('import.folderTooManyFiles');
   }
 
@@ -9215,8 +9537,8 @@ function validateFolderImportSelection(fileList) {
   // Objekt) als auch einen Überlauf oberhalb von Number.MAX_SAFE_INTEGER ab,
   // bevor die Summe selbst unplausibel würde.
   let totalBytes = 0;
-  for (const f of fileList) {
-    const path = f.webkitRelativePath || f.name || '';
+  for (const f of entries) {
+    const path = f.path || '';
     if (path.length > IMPORT_MAX_PATH_LENGTH) {
       return t('import.folderPathTooLong').replace('{path}', path.slice(0, 60));
     }
@@ -9277,6 +9599,137 @@ async function startFolderImport(fileList) {
   } catch (err) {
     close();
     bannerError(t('import.folderReadFailed'), 'IMPORT-FOLDER', err);
+  }
+}
+
+/* ---------- „Dateien auswählen": ZIP, Song-Pakete oder lose Audiodateien ---------- */
+
+const ZIP_FILE_RE = /\.zip$/i;
+const JSON_FILE_RE = /\.json$/i;
+
+/**
+ * Sortiert eine Auswahl aus „Dateien auswählen" nach Art — über die Endung,
+ * ohne Endung über den MIME-Typ. Reine Funktion (Objekte mit `name`/`type`).
+ * → `{ zips, packages, audio, unknown }`, je in der Reihenfolge der Auswahl.
+ */
+function classifyImportFiles(files) {
+  const out = { zips: [], packages: [], audio: [], unknown: [] };
+  for (const f of files) {
+    const name = String(f?.name || '');
+    const type = String(f?.type || '').toLowerCase();
+    const hasExt = /\.[^./]+$/.test(name);
+    if (ZIP_FILE_RE.test(name) || (!hasExt && /zip/.test(type))) out.zips.push(f);
+    else if (JSON_FILE_RE.test(name) || (!hasExt && type === 'application/json')) out.packages.push(f);
+    else if (AUDIO_RE.test(name) || (!hasExt && type.startsWith('audio/'))) out.audio.push(f);
+    else out.unknown.push(f);
+  }
+  return out;
+}
+
+/** Kurze Dateiliste für Meldungen: die ersten `max` Namen, dann „und N weitere". */
+function fileNamesPreview(names, max = 4) {
+  const list = names.slice(0, max).join(', ');
+  return names.length > max
+    ? t('import.moreFiles').replace('{list}', list).replace('{n}', String(names.length - max))
+    : list;
+}
+
+/**
+ * Titelvorschlag für eine Datei: Endung und Stimmkürzel weg (dieselben
+ * Regeln wie detectVoice(), nur die Ränder), Groß-/Kleinschreibung und
+ * Satzzeichen des Originals bleiben. „Blaue_Augen_Full_Mix.mp3" → „Blaue Augen".
+ */
+function looseAudioTitle(fileName) {
+  const base = String(fileName).replace(/\.[^.]+$/, '');
+  const tidy = (s) => cleanFolderTitle(s.replace(/_+/g, ' ').replace(/[\s.\-]+$/, '').replace(/\s+/g, ' ').trim());
+  const { voice, rest } = detectVoice(String(fileName), '');
+  if (!voice) return tidy(base);
+  const keep = rest ? rest.split(' ').length : 0;
+  if (!keep) return '';
+  // Dieselbe Wortgrenze wie tokenizeName(): Trenner sind Leerraum, _, - und .;
+  // Wörter, die normalisiert leer wären („&", „–"), zählen nicht mit.
+  const wordRe = /[^\s_.\-]+/g;
+  let count = 0, cut = base.length, m;
+  while ((m = wordRe.exec(base))) {
+    if (!normalizeTitle(m[0])) continue;
+    if (count === keep) { cut = m.index; break; }
+    count++;
+  }
+  return tidy(base.slice(0, cut));
+}
+
+/** Häufigster Titelvorschlag über alle Dateien einer Auswahl; sonst der erste Dateiname. */
+function suggestSongTitleFromFiles(fileNames) {
+  const groups = new Map();
+  for (const name of fileNames) {
+    const title = looseAudioTitle(name);
+    const norm = normalizeTitle(title);
+    if (!norm) continue;
+    if (!groups.has(norm)) groups.set(norm, { title, count: 0 });
+    groups.get(norm).count++;
+  }
+  let best = null;
+  for (const g of groups.values()) if (!best || g.count > best.count) best = g;
+  if (best) return best.title;
+  const first = String(fileNames[0] || '').replace(/\.[^.]+$/, '');
+  return cleanFolderTitle(first.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim());
+}
+
+/**
+ * „Dateien auswählen" in der Import-Ansicht: sortiert selbst. Genau eine ZIP
+ * → ZIP-Import; .json → Song-Paket je Datei; Audiodateien → ein Song aus
+ * losen Dateien. ZIP zusammen mit anderem (oder mehrere ZIPs) wird nicht
+ * geraten, sondern abgelehnt; Unbekanntes wird genannt und übersprungen.
+ */
+async function startFilesImport(files) {
+  const { zips, packages, audio, unknown } = classifyImportFiles(files);
+  dlog('import:files', { zips: zips.length, packages: packages.length, audio: audio.length, unknown: unknown.length });
+  if (zips.length > 1) { banner(t('import.multipleZips'), { kind: 'error' }); return; }
+  if (zips.length && (packages.length || audio.length)) { banner(t('import.zipNotAlone'), { kind: 'error' }); return; }
+  if (unknown.length) {
+    const usable = zips.length + packages.length + audio.length;
+    banner(t('import.unknownFiles').replace('{files}', fileNamesPreview(unknown.map((f) => f.name))),
+      usable ? { kind: 'info', timeout: 12000 } : { kind: 'error' });
+  }
+  if (zips.length) { await startZipImport(zips[0]); return; }
+  for (const file of packages) await importSongPackage(file);
+  if (audio.length) await startLooseAudioImport(audio);
+}
+
+/**
+ * Die Audiodateien eines Songs, ohne Ordner: Titel erfragen (vorbelegt aus
+ * den Dateinamen), dann dieselbe Kette wie der Ordner-Import. Die Dateien
+ * liegen dabei im Wurzelverzeichnis, der Titel kommt als Wurzeltitel in
+ * scanFiles() — wie bei einem ZIP mit losen Dateien. So kann auch ein „/" im
+ * Titel keinen Sammelordner vortäuschen. Gibt es den Song schon (auch als
+ * Platzhalter), ergänzt bzw. ersetzt die Auswahlmaske wie gewohnt.
+ */
+async function startLooseAudioImport(files) {
+  files = files.filter((f) => !isJunkPath(f.name));
+  if (!files.length) { banner(t('import.noSongsInFiles'), { kind: 'error' }); return; }
+  const names = files.map((f) => f.name);
+  const title = await promptDialog({
+    title: t('import.looseTitle'),
+    text: t('import.looseText').replace('{files}', fileNamesPreview(names)),
+    value: suggestSongTitleFromFiles(names),
+    placeholder: t('songs.titlePlaceholder'),
+    okLabel: t('common.next'),
+  });
+  if (!title || !title.trim()) return;
+  const items = files.map((f) => ({ path: f.name, size: f.size, blob: f }));
+  const selectionError = validateImportSelection(items);
+  if (selectionError) { banner(selectionError, { kind: 'error' }); return; }
+  dlog('import:loose:begin', { files: items.length });
+  try {
+    const { songs, notes } = scanFiles(items, title.trim().replace(/\s+/g, ' '));
+    if (!songs.length) { banner(t('import.noSongsInFiles'), { kind: 'error' }); return; }
+    await ensureMyVoice();
+    await analyzeAgainstLibrary(songs);
+    const foundFiles = songs.reduce((n, s) => n + s.tracks.length, 0);
+    const foundBytes = songs.reduce((n, s) => n + s.tracks.reduce((m, tr) => m + tr.size, 0), 0);
+    await openPicker({ songs, notes, skipped: [], source: { kind: 'files' }, foundFiles, foundBytes });
+  } catch (err) {
+    bannerError(t('import.folderReadFailed'), 'IMPORT-FILES', err);
   }
 }
 
@@ -9575,7 +10028,10 @@ async function runImport() {
         try {
           const raw = await readTextBlob(await entryBlob(scan.lyricsEntry));
           const { artist, text } = splitLyricsHeader(raw);
-          song.lyrics = text;
+          // Gespeichert wird immer im Liedtext-Format: eine .txt ist reiner
+          // Text und wird maskiert („5 * 3“, „1. Strophe“ bleiben so stehen).
+          const lyrics = mdTrimTrailingLines(text);
+          song.lyrics = /\.md$/i.test(scan.lyricsEntry.name) ? lyrics : escapeMarkdown(lyrics);
           songGotContent = true;
           if (artist) song.artist = artist;
           if (scan.lyricsEntry.remoteVersion) song.lyricsRemoteVersion = scan.lyricsEntry.remoteVersion;
@@ -10551,12 +11007,12 @@ function renderImportReport() {
 
 /* ---------- Bedienelemente des Imports ---------------------------------- */
 
-$('#btn-zip').addEventListener('click', () => $('#zip-input').click());
+$('#btn-import-files').addEventListener('click', () => $('#import-files-input').click());
 
-$('#zip-input').addEventListener('change', async (e) => {
-  const file = e.target.files[0];
+$('#import-files-input').addEventListener('change', async (e) => {
+  const files = [...e.target.files];
   e.target.value = '';   // damit dieselbe Datei erneut gewählt werden kann
-  if (file) await startZipImport(file);
+  if (files.length) await startFilesImport(files);
 });
 
 $('#btn-folder').addEventListener('click', () => $('#folder-input').click());
@@ -11202,14 +11658,6 @@ async function openPlayer(songId) {
     return;
   }
 
-  // Ebenso: ein Songwechsel lief bisher nicht über closePlayer(), das
-  // Notiz/Liedtext vorm Schließen sichert (siehe dort) — ohne diesen Aufruf
-  // hier ging eine noch nicht gespeicherte Änderung aus dem Debounce-Fenster
-  // beim schnellen Songwechsel (z.B. „Nächstes Lied" kurz nach dem Tippen)
-  // stillschweigend verloren.
-  flushNote();
-  flushLyricsNote();
-
   // Der Player ist ein dauerhafter Reiter — ein Songwechsel läuft nie über
   // closePlayer(), sondern direkt über einen erneuten openPlayer()-Aufruf.
   // Ohne diesen Abbruch würde eine laufende Aufnahme oder ein noch nicht
@@ -11732,9 +12180,6 @@ function closePlayer() {
   // überlebt das absichtlich, denn es begleitet ja gerade den Songwechsel.
   if (routine && routine.scope !== 'setlist') routineStop();
   if (recHost === 'player') recStartGeneration++;
-  // Zuerst sichern: gleich ist der Player zu und der Text nicht mehr erreichbar.
-  flushNote();
-  flushLyricsNote();
   audioReset();
   releaseScoreURLs();
   // Nur eine hier (im Player) laufende Aufnahme betrifft das Schließen des
@@ -13384,7 +13829,7 @@ async function autoSaveTake(take, { song, name, voice }) {
   try {
     const { blob, mimeType, duration, anchor, trimStart, trimEnd } = take;
     const fileKey = newFileKey();
-    const ext = mimeType.includes('mp4') ? 'm4a' : 'webm';
+    const ext = audioExtForMime(mimeType);
     const fileRec = await fileRecord(fileKey, blob, `${name}.${ext}`);
     if (savingDataGeneration !== dataGeneration) return;
     const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -13890,7 +14335,7 @@ async function onTakeSaveClick() {
     // anderen Song gespeichert, passt er nicht (kein Mitlauf).
     const anchor = savingHost === 'player' && playerSong?.id !== song.id ? null : take.anchor;
     const fileKey = newFileKey();
-    const ext = mimeType.includes('mp4') ? 'm4a' : 'webm';
+    const ext = audioExtForMime(mimeType);
     const fileRec = await fileRecord(fileKey, blob, `${name}.${ext}`);
     if (savingDataGeneration !== dataGeneration) return;
 
@@ -14909,9 +15354,32 @@ function probeAudioDuration(blob) {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('audio');
-    const cleanup = () => { URL.revokeObjectURL(url); a.remove(); };
-    a.addEventListener('loadedmetadata', () => { const d = a.duration; cleanup(); resolve(Number.isFinite(d) ? d : 0); });
-    a.addEventListener('error', () => { cleanup(); resolve(0); });
+    a.preload = 'metadata';
+    a.muted = true;
+    let settled = false;
+    let timer = 0;
+    const finish = (d) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      URL.revokeObjectURL(url);
+      a.removeAttribute('src');
+      a.remove();
+      resolve(Number.isFinite(d) && d > 0 ? d : 0);
+    };
+    const checkFinite = () => { if (Number.isFinite(a.duration)) finish(a.duration); };
+    a.addEventListener('loadedmetadata', () => {
+      if (Number.isFinite(a.duration)) { finish(a.duration); return; }
+      // WebM vom MediaRecorder (Chrome/Android) trägt keine Länge im Kopf —
+      // duration bleibt Infinity, bis der Browser einmal ans Ende gesprungen ist.
+      a.addEventListener('durationchange', checkFinite);
+      a.addEventListener('timeupdate', checkFinite);
+      a.addEventListener('seeked', checkFinite);
+      a.currentTime = 1e101;
+    });
+    a.addEventListener('error', () => finish(0));
+    // Bleibt jede Antwort aus, nicht ewig hängen (früher hing der Import dann).
+    timer = setTimeout(() => finish(a.duration), 15000);
     a.src = url;
     a.load();
   });
@@ -14945,7 +15413,7 @@ const REC_EXPORT_DOWNLOAD_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="c
  * Exportiert einen REC als eigenständige MP3-Datei — abspielbar und
  * verschickbar überall, ganz ohne diese App. Songtitel, Stimme und Name
  * stehen im Dateinamen (für Menschen); Songtitel, Stimme, Name und Datum
- * zusätzlich als ID3-Tags (überlebt ein Umbenennen) — importRecordingFile
+ * zusätzlich als ID3-Tags (überlebt ein Umbenennen) — inspectRecImportFile()
  * liest zuerst die Tags, fällt sonst auf den Dateinamen zurück.
  *
  * Fragt zuerst per Fab-Menü (floatingMenu(), wächst aus dem Export-Knopf
@@ -14978,7 +15446,7 @@ async function exportRecording(recording, anchorBtn) {
     if (estPcmBytes > REC_EXPORT_MAX_PCM_BYTES) {
       progress.close();
       const mime = sourceBlob.type || recording.mimeType || 'audio/webm';
-      const ext = mime.includes('mp4') ? 'm4a' : (mime.includes('mpeg') ? 'mp3' : 'webm');
+      const ext = audioExtForMime(mime);
       banner(t('msg.recExportTooLong').replace('{ext}', ext.toUpperCase()), { timeout: 8000 });
       const fileName = `${recFileBaseName({
         songTitle: playerSong?.title || recording.songTitle || '', voice: recording.voice, name: recording.name,
@@ -15092,76 +15560,523 @@ async function exportRecChain(chain, anchorBtn) {
   }
 }
 
+/* ---------- „Aufnahmen importieren": eigene REC-Exporte und fremde Mitschnitte ----------
+   Eigene Exporte (ID3-Kennung oder Dateiname nach REC_NAME_MARKER-Schema)
+   ordnen sich wie bisher selbst zu. Alles andere — etwa ein Sprachmemo
+   „Neue Aufnahme 12.m4a" — sammelt importRecordingFiles() und fragt einmal
+   für die ganze Auswahl, zu welchem Song es gehört. Große, kaum komprimierte
+   Dateien (WAV, Apple Lossless) bekommen vor dem Speichern das Angebot, sie
+   als MP3 zu verkleinern. */
+
+/** Endungen, die „Aufnahmen importieren" als einzelne Aufnahme annimmt (dazu .json-REC-Pakete). */
+// WebM: das Aufnahmeformat der App in Chrome/Android. Zu lange RECs gehen beim
+// Export im Originalformat raus (siehe exportRecording) und müssen zurückkommen.
+const REC_IMPORT_EXTS = ['mp3', 'm4a', 'aac', 'wav', 'webm'];
+const REC_IMPORT_EXT_RE = /\.(mp3|m4a|aac|wav|webm)$/i;
+// Für Dateien ohne Endung (manche Teilen-Ziele liefern nur einen MIME-Typ).
+const REC_IMPORT_MIME_EXT = {
+  'audio/mpeg': 'mp3', 'audio/mp3': 'mp3',
+  'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/m4a': 'm4a',
+  'audio/aac': 'aac', 'audio/x-aac': 'aac',
+  'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/vnd.wave': 'wav',
+  'audio/webm': 'webm',
+};
+/** Komprimieren wird angeboten ab: Datei größer als 10 MB _und_ mehr als 200 kbit/s. */
+const REC_COMPRESS_MIN_BYTES = 10 * 1024 * 1024;
+const REC_COMPRESS_MIN_KBPS = 200;
+/** Datenrate beim Komprimieren — dieselbe wie beim MP3-Export. */
+const REC_COMPRESS_KBPS = 128;
+/** Abtastraten, die der MP3-Encoder ohne Umrechnen annimmt — nur solche WAVs laufen stückweise durch. */
+const MP3_SAMPLE_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+/** So viel liest die Prüfung je Datei vom Anfang — reicht für die ID3-Tags eines REC-Exports. */
+const REC_IMPORT_HEAD_BYTES = 256 * 1024;
+/** Frames je gelesenem Stück beim WAV-Kodieren (≈ 1,7 s bei 44,1 kHz). */
+const WAV_STREAM_FRAMES = 1152 * 64;
+
 /**
- * Importiert eine mit exportRecording() erzeugte MP3-Datei — auch aus einer
- * anderen App-Instanz. Findet sich der Song (per Titel) nicht in der
- * Bibliothek, legt createPlaceholderSong() ihn als Platzhalter an, damit der
- * REC sofort zugeordnet ist. Nur wenn der Titel selbst unbekannt bleibt (kein
- * ID3-Tag, alter Dateiname ohne auswertbaren Titel), bleibt der REC ohne
- * songId liegen und verbindet sich automatisch, sobald der Song doch noch
- * importiert wird (reconnectPendingRecordings) — genau wie bei Loops und Notizen.
+ * Dateiendung zu einem MIME-Typ — für Dateinamen beim Export und beim
+ * Wiederherstellen. Reine Funktion; Unbekanntes bleibt beim früheren
+ * Standard `webm` (so zeichnet die App selbst auf).
  */
-async function importRecordingFile(file) {
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  // Signaturprüfung vor allem anderen: eine beliebig umbenannte Datei mit der
-  // Endung „.mp3" soll nicht als Audiodatei gespeichert werden, nur weil ihr
-  // Dateiname oder ein ID3-Tag wie ein REC-Export aussieht.
-  if (!looksLikeAudio(bytes.subarray(0, MEDIA_SNIFF_BYTES))) {
-    throw new Error('Diese Datei wurde nicht als REC-Export erkannt.');
+function audioExtForMime(mime) {
+  const m = String(mime || '').toLowerCase();
+  if (m.includes('webm')) return 'webm';
+  if (m.includes('ogg') || m.includes('opus')) return 'ogg';
+  if (m.includes('mp4') || m.includes('m4a')) return 'm4a';
+  if (m.includes('mpeg') || m.includes('mp3')) return 'mp3';
+  if (m.includes('wav')) return 'wav';
+  if (m.includes('aac')) return 'aac';
+  if (m.includes('flac')) return 'flac';
+  return 'webm';
+}
+
+/** Endung einer Datei für „Aufnahmen importieren" (mp3/m4a/aac/wav) — null, wenn sie nicht dazugehört. Reine Funktion. */
+function recImportExt(file) {
+  const m = /\.([^./]+)$/.exec(String(file?.name || ''));
+  if (m) {
+    const ext = m[1].toLowerCase();
+    return REC_IMPORT_EXTS.includes(ext) ? ext : null;
   }
-  const tags = readId3Tags(bytes) || {};
-  const isOurs = tags[`TXXX:${ID3_MARKER_KEY}`] === '1';
+  const type = String(file?.type || '').toLowerCase().split(';')[0].trim();
+  return REC_IMPORT_MIME_EXT[type] || null;
+}
 
-  let songTitle = tags.TALB || '';
-  let name = tags.TIT2 || '';
-  let voice = tags['TXXX:Stimme'] || '';
-  let dateIso = tags['TXXX:Datum'] || '';
+/** Geschätzte Größe als MP3 mit `kbps` (Dauer × Datenrate). */
+function estimateMp3Bytes(durationSec, kbps = REC_COMPRESS_KBPS) {
+  return Math.round(Math.max(0, Number(durationSec) || 0) * kbps * 1000 / 8);
+}
 
-  if (!isOurs) {
-    // Kein (oder ein fremder) ID3-Tag — vermutlich umbenannt oder von einer
-    // älteren Version. Letzter Versuch: den Dateinamen selbst auswerten.
-    const base = file.name.replace(/\.mp3$/i, '');
-    // Ältere Exporte trennten mit „ · " und hängten ein Datum an — beides
-    // wird hier noch verstanden, falls so eine Datei importiert wird.
-    const legacyParts = base.split(' · ');
-    const parts = legacyParts.length >= 4 ? legacyParts : base.split('_');
-    if (parts[0] === REC_NAME_MARKER && (parts.length === 4 || parts.length === 5)) {
-      songTitle = songTitle || parts[1];
-      voice = voice || (parts[2] === 'Ohne Stimme' ? '' : (voiceCodeFromLabel(parts[2]) || ''));
-      name = name || parts[3];
-      dateIso = dateIso || parts[4] || '';
-    } else if (!songTitle) {
-      throw new Error('Diese Datei wurde nicht als REC-Export erkannt.');
+/**
+ * Komprimieren anbieten? Nur bei großen Dateien mit hoher Datenrate — eine
+ * große, aber schon komprimierte Datei (AAC/MP3) würde durchs Umwandeln nicht
+ * kleiner, nur schlechter. Ohne bekannte Dauer: nein.
+ */
+function shouldOfferRecCompression({ size, durationSec }) {
+  if (!(size > REC_COMPRESS_MIN_BYTES) || !(durationSec > 0)) return false;
+  return (size * 8) / durationSec / 1000 > REC_COMPRESS_MIN_KBPS;
+}
+
+/** Passt die Aufnahme dekodiert in den Speicher? Dieselbe Grenze wie beim MP3-Export (REC_EXPORT_MAX_PCM_BYTES). */
+function recDecodeFits(durationSec, channels) {
+  if (!(durationSec > 0)) return false;
+  return durationSec * REC_DECODE_RATE * (channels > 0 ? channels : 2) * 4 <= REC_EXPORT_MAX_PCM_BYTES;
+}
+
+/** Lässt sich diese WAV stückweise, ohne decodeAudioData, zu MP3 kodieren (siehe encodeWavToMp3())? */
+function wavStreamable(fmt) {
+  if (!fmt || !(fmt.channels === 1 || fmt.channels === 2)) return false;
+  if (!MP3_SAMPLE_RATES.includes(fmt.sampleRate)) return false;
+  const known = (fmt.sampleFormat === 'int' && (fmt.bitsPerSample === 16 || fmt.bitsPerSample === 24))
+    || (fmt.sampleFormat === 'float' && fmt.bitsPerSample === 32);
+  return known && fmt.blockAlign === fmt.channels * (fmt.bitsPerSample / 8);
+}
+
+/**
+ * Dateiname (ohne Endung) eines REC-Exports zerlegen (siehe recFileBaseName()).
+ * Ältere Exporte trennten mit „ · " und hängten ein Datum an — beides wird
+ * noch verstanden. → `{ songTitle, voice, name, dateIso }` oder null.
+ */
+function parseRecExportName(base) {
+  const legacyParts = String(base).split(' · ');
+  const parts = legacyParts.length >= 4 ? legacyParts : String(base).split('_');
+  if (parts[0] !== REC_NAME_MARKER || (parts.length !== 4 && parts.length !== 5)) return null;
+  return {
+    songTitle: parts[1],
+    voice: parts[2] === 'Ohne Stimme' ? '' : (voiceCodeFromLabel(parts[2]) || ''),
+    name: parts[3],
+    dateIso: parts[4] || '',
+  };
+}
+
+/**
+ * Bester Song für eine Auswahl fremder Dateien: der Songtitel (normalisiert)
+ * muss als ganze Wortfolge in einem Dateinamen (bzw. Hinweis wie dem
+ * Album-Tag) stehen. Gewinnt, wer in den meisten Namen vorkommt, bei
+ * Gleichstand der längere Titel. Kein Treffer → null (keine Vorauswahl).
+ */
+function bestSongMatchForFiles(names, songs) {
+  const hay = names
+    .map((n) => normalizeTitle(String(n || '').replace(REC_IMPORT_EXT_RE, '')))
+    .filter(Boolean)
+    .map((n) => ` ${n} `);
+  let best = null, bestScore = 0;
+  for (const song of songs) {
+    const norm = song.normTitle || normalizeTitle(song.title || '');
+    if (norm.length < 3) continue;
+    const hits = hay.filter((h) => h.includes(` ${norm} `)).length;
+    const score = hits ? hits * 1000 + norm.length : 0;
+    if (score > bestScore) { best = song; bestScore = score; }
+  }
+  return best;
+}
+
+/** Ein Sample (16/24 Bit Ganzzahl oder 32 Bit Float, little-endian) als Int16 für lamejs. */
+function wavSampleReader(fmt) {
+  if (fmt.sampleFormat === 'float') {
+    return (view, p) => {
+      const s = view.getFloat32(p, true);
+      if (!(s === s)) return 0; // NaN
+      const c = s > 1 ? 1 : (s < -1 ? -1 : s);
+      return c < 0 ? c * 0x8000 : c * 0x7FFF;
+    };
+  }
+  if (fmt.bitsPerSample === 24) return (view, p) => (view.getInt8(p + 2) << 8) | view.getUint8(p + 1);
+  return (view, p) => view.getInt16(p, true);
+}
+
+/**
+ * WAV stückweise zu MP3: liest den data-Chunk über blob.slice() in Stücken
+ * von WAV_STREAM_FRAMES und füttert lamejs blockweise — kein
+ * decodeAudioData, deshalb keine Längengrenze und kein Speicherbedarf für
+ * die ganze Datei. Mono bleibt Mono. → MP3-Blob.
+ */
+async function encodeWavToMp3(blob, { fmt, dataOffset, dataSize }, kbps = REC_COMPRESS_KBPS, onProgress) {
+  const channels = fmt.channels;
+  const frameBytes = fmt.blockAlign;
+  const sampleBytes = fmt.bitsPerSample / 8;
+  const totalFrames = Math.floor(dataSize / frameBytes);
+  if (!totalFrames) throw new Error('Die WAV-Datei enthält keine Audiodaten.');
+  const read = wavSampleReader(fmt);
+  const encoder = new lamejs.Mp3Encoder(channels, fmt.sampleRate, kbps);
+  const left = new Int16Array(1152);
+  const right = channels === 2 ? new Int16Array(1152) : null;
+  const chunks = [];
+  for (let frame = 0; frame < totalFrames; frame += WAV_STREAM_FRAMES) {
+    const want = Math.min(WAV_STREAM_FRAMES, totalFrames - frame);
+    const start = dataOffset + frame * frameBytes;
+    const buf = await blob.slice(start, start + want * frameBytes).arrayBuffer();
+    const view = new DataView(buf);
+    const got = Math.floor(buf.byteLength / frameBytes);
+    for (let i = 0; i < got; i += 1152) {
+      const n = Math.min(1152, got - i);
+      for (let j = 0; j < n; j++) {
+        const p = (i + j) * frameBytes;
+        left[j] = read(view, p);
+        if (right) right[j] = read(view, p + sampleBytes);
+      }
+      const out = right
+        ? encoder.encodeBuffer(left.subarray(0, n), right.subarray(0, n))
+        : encoder.encodeBuffer(left.subarray(0, n));
+      if (out.length) chunks.push(out);
+    }
+    onProgress?.(Math.min(1, (frame + got) / totalFrames));
+    await new Promise((r) => setTimeout(r, 0));
+    if (got < want) break; // Datei kürzer als angegeben
+  }
+  const end = encoder.flush();
+  if (end.length) chunks.push(end);
+  onProgress?.(1);
+  return new Blob(chunks, { type: 'audio/mpeg' });
+}
+
+/**
+ * Aufnahme als MP3 mit REC_COMPRESS_KBPS: passende WAVs stückweise
+ * (encodeWavToMp3), alles andere über decodeToPcm() + encodePcmToMp3() —
+ * vorher mit recDecodeFits() geprüft. → MP3-Blob.
+ */
+async function compressRecordingBlob(blob, { wavLayout }, onProgress) {
+  await ensureLameLoaded();
+  if (wavLayout && wavStreamable(wavLayout.fmt)) return encodeWavToMp3(blob, wavLayout, REC_COMPRESS_KBPS, onProgress);
+  let audioBuffer = await decodeToPcm(blob);
+  const bytes = await encodePcmToMp3(audioBuffer, REC_COMPRESS_KBPS, onProgress);
+  audioBuffer = null;
+  return new Blob([bytes], { type: 'audio/mpeg' });
+}
+
+/**
+ * Lässt sich Apple Lossless hier dekodieren? Ein klares Ja von canPlayType()
+ * genügt; sonst ein echter Versuch — der scheitert in Chrome/Android sofort.
+ * Ohne Dauer (das <audio>-Element konnte nicht einmal die Kopfdaten lesen)
+ * oder zu lang zum Dekodieren: nein.
+ */
+async function alacDecodable(blob, durationSec, channels) {
+  let can = '';
+  try { can = document.createElement('audio').canPlayType('audio/mp4; codecs="alac"'); } catch { /* alter Browser */ }
+  if (can) return true;
+  if (!recDecodeFits(durationSec, channels)) return false;
+  try { return (await decodeToPcm(blob)).length > 0; } catch { return false; }
+}
+
+/**
+ * Prüft eine Datei für „Aufnahmen importieren", ohne sie ganz zu lesen:
+ * Signatur, ID3-Tags (eigener REC-Export?), Codec, Kanäle, Dauer.
+ * → `{ kind: 'audio', … }`, `{ kind: 'notAudio' }` oder `{ kind: 'alac' }`
+ * (Apple Lossless, das dieses Gerät nicht dekodieren kann).
+ */
+async function inspectRecImportFile(file, ext) {
+  const head = new Uint8Array(await file.slice(0, REC_IMPORT_HEAD_BYTES).arrayBuffer());
+  // Signaturprüfung vor allem anderen: eine beliebig umbenannte Datei mit
+  // passender Endung soll nicht als Audiodatei gespeichert werden, nur weil
+  // ihr Dateiname oder ein ID3-Tag wie ein REC-Export aussieht.
+  if (!looksLikeAudio(head.subarray(0, MEDIA_SNIFF_BYTES))) return { kind: 'notAudio' };
+
+  const base = file.name.replace(REC_IMPORT_EXT_RE, '');
+  const tags = readId3Tags(head) || {};
+  const fromName = parseRecExportName(base);
+  let own = null;
+  if (tags[`TXXX:${ID3_MARKER_KEY}`] === '1') {
+    own = {
+      songTitle: tags.TALB || fromName?.songTitle || '',
+      name: tags.TIT2 || fromName?.name || '',
+      voice: tags['TXXX:Stimme'] || fromName?.voice || '',
+      dateIso: tags['TXXX:Datum'] || fromName?.dateIso || '',
+    };
+  } else if (fromName) {
+    own = fromName;
+  }
+  if (own && !/^\d{4}-\d{2}-\d{2}$/.test(own.dateIso)) own.dateIso = '';
+  if (own && !VOICE_ORDER.includes(own.voice)) own.voice = '';
+
+  const wavLayout = bytesStartWith(head, 'RIFF') ? await readWavLayout(file).catch(() => null) : null;
+  const meta = wavLayout ? null : await inspectNormalizationMetadata(file).catch(() => null);
+  const channels = wavLayout?.fmt.channels || meta?.channelCount || 0;
+  let durationSec = await probeAudioDuration(file);
+  if (!(durationSec > 0) && wavLayout?.fmt.byteRate > 0) durationSec = wavLayout.dataSize / wavLayout.fmt.byteRate;
+
+  const alac = meta?.codec === 'alac';
+  if (alac && !(await alacDecodable(file, durationSec, channels))) return { kind: 'alac' };
+  return {
+    kind: 'audio', file, ext, base, own,
+    // Fremder Mitschnitt mit Album-Tag: hilft nur bei der Vorauswahl des Songs.
+    hint: own ? '' : (tags.TALB || ''),
+    alac, channels, durationSec, wavLayout,
+  };
+}
+
+/**
+ * „Zu welchem Song gehören diese Aufnahmen?" — ein Dialog für alle fremden
+ * Dateien einer Auswahl. Songliste mit Suchfeld (Overlay + mountModal wie
+ * lrclibPickDialog()); der beste Treffer (bestSongMatchForFiles) steht oben
+ * und ist vorausgewählt, ohne Treffer ist nichts gewählt. „Neuer Song …"
+ * legt einen Platzhalter an (createPlaceholderSong()).
+ * → der gewählte Song oder null bei Abbruch.
+ */
+function pickSongForRecordings(fileNames, songs, hints = []) {
+  return new Promise((resolve) => {
+    const sorted = [...songs].sort((a, b) => collator.compare(a.title || '', b.title || ''));
+    const best = bestSongMatchForFiles([...fileNames, ...hints], sorted);
+    let selected = best;
+    let creating = false;
+    const done = (song) => { layer.remove(); resolve(song); };
+
+    const search = el('input', {
+      type: 'text', placeholder: t('rec.assignSearch'), 'aria-label': t('rec.assignSearch'),
+      autocomplete: 'off', enterkeyhint: 'search',
+    });
+    const list = el('div', { class: 'song-pick-list rc-song-list rec-assign-list', role: 'group', 'aria-label': t('rec.assignListAria') });
+    const okBtn = el('button', { class: 'btn btn--primary', type: 'button', text: t('rec.assignOk'), onclick: () => { if (selected) done(selected); } });
+    const buttons = new Map();
+
+    const select = (song) => {
+      selected = song;
+      for (const [s, btn] of buttons) {
+        btn.classList.toggle('is-picked', s === song);
+        btn.setAttribute('aria-pressed', s === song ? 'true' : 'false');
+      }
+      okBtn.disabled = !selected;
+    };
+    const render = () => {
+      // Der gewählte Song bleibt sichtbar (oben), auch wenn die Suche ihn
+      // gerade ausblenden würde — „Zuordnen" soll nie etwas Unsichtbares nehmen.
+      let visible = filterSongsByQuery(sorted, search.value);
+      const pinned = selected || best;
+      if (pinned) visible = [pinned, ...visible.filter((s) => s !== pinned)];
+      buttons.clear();
+      list.replaceChildren(...visible.map((song) => {
+        const btn = el('button', {
+          class: 'list-item', type: 'button', 'aria-pressed': 'false', onclick: () => select(song),
+        }, el('div', { style: 'flex:1; min-width:0' }, el('strong', { text: songLabel(song) })));
+        buttons.set(song, btn);
+        return btn;
+      }));
+      if (!visible.length) {
+        list.append(el('p', { class: 'small muted', style: 'margin:0', text: t(songs.length ? 'rec.assignNoMatch' : 'rec.assignNoSongs') }));
+      }
+      select(selected);
+    };
+    search.addEventListener('input', render);
+    search.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
+
+    const newBtn = el('button', {
+      class: 'btn btn--block', type: 'button', text: t('rec.assignNewSong'),
+      onclick: async () => {
+        if (creating) return;
+        const title = await promptDialog({
+          title: t('rec.assignNewTitle'),
+          text: t('rec.connectsOnImport'),
+          value: search.value.trim() || suggestSongTitleFromFiles(fileNames),
+          placeholder: t('songs.titlePlaceholder'),
+          okLabel: t('common.create'),
+        });
+        if (!title || !normalizeTitle(title)) return;
+        creating = true;
+        try {
+          done(findSongByTitle(songs, title) || await createPlaceholderSong(title));
+        } catch (err) {
+          creating = false;
+          bannerError(t('rec.assignNewFailed'), 'REC-IMPORT', err);
+        }
+      },
+    });
+
+    const many = fileNames.length > 1;
+    const box = el('div', { class: 'dialog' },
+      el('h2', { text: t(many ? 'rec.assignTitleMany' : 'rec.assignTitleOne') }),
+      el('p', { class: 'small rec-assign-files', text: fileNamesPreview(fileNames) }),
+      search,
+      list,
+      newBtn,
+      el('div', { class: 'dialog-actions' },
+        el('button', { class: 'btn', type: 'button', text: t('common.cancel'), onclick: () => done(null) }),
+        okBtn));
+    render();
+    const layer = el('div', { class: 'overlay overlay--top' }, box);
+    layer.addEventListener('click', (e) => { if (e.target === layer) done(null); });
+    // Fokus nicht ins Suchfeld — auf dem Handy würde die Tastatur die Liste verdecken.
+    mountModal(layer, { onEscape: () => done(null), initialFocus: (selected && buttons.get(selected)) || list.querySelector('button') || newBtn });
+  });
+}
+
+/**
+ * Speichert eine geprüfte Aufnahme beim Song — vorher, falls sinnvoll, mit
+ * dem Angebot, sie als MP3 zu verkleinern (shouldOfferRecCompression();
+ * Apple Lossless immer). Zählt in `report` mit.
+ */
+async function storeImportedRecording(item, song, report) {
+  const { file, own } = item;
+  let mimeType = AUDIO_MIME[item.ext] || 'audio/mpeg';
+  let ext = item.ext;
+  let source = file;
+  let duration = item.durationSec || 0;
+
+  if (item.alac || shouldOfferRecCompression({ size: file.size, durationSec: duration })) {
+    const streamable = !!item.wavLayout && wavStreamable(item.wavLayout.fmt);
+    if (!streamable && !recDecodeFits(duration, item.channels)) {
+      report.tooLong.push(file.name);
+    } else {
+      const text = t('rec.compressText')
+        .replace('{file}', file.name)
+        .replace('{size}', fmtBytes(file.size))
+        .replace('{newSize}', fmtBytes(estimateMp3Bytes(duration)));
+      const compress = await confirmDialog({
+        title: t('rec.compressTitle'),
+        text: item.alac ? `${text} ${t('rec.compressAlacHint')}` : text,
+        okLabel: t('rec.compressOk'),
+        cancelLabel: t('rec.compressKeep'),
+      });
+      if (compress) {
+        const progress = showRecExportProgressDialog('rec.compressProgressTitle', 'rec.compressProgressText');
+        try {
+          source = await compressRecordingBlob(file, item, (fraction) => progress.update(fraction));
+          mimeType = 'audio/mpeg';
+          ext = 'mp3';
+          const mp3Duration = await probeAudioDuration(source);
+          if (mp3Duration > 0) duration = mp3Duration;
+          report.compressed++;
+        } catch (err) {
+          logAppError('REC-COMPRESS', err);
+          report.compressFailed.push(file.name);
+        } finally {
+          progress.close();
+        }
+      }
     }
   }
 
-  const blob = new Blob([bytes], { type: 'audio/mpeg' });
-  const duration = await probeAudioDuration(blob);
-
-  const songs = await DB.metaByType('song').catch(() => []);
-  // Anders als bei Loops/Notizen bleibt der REC hier nicht auf einen später
-  // importierten Song wartend liegen — Titel ist ja schon bekannt, also legt
-  // createPlaceholderSong() ihn gleich als Platzhalter an (dedupliziert über
-  // dieselbe hashId(normTitle) wie ein echter Import).
-  const song = findSongByTitle(songs, songTitle) || (songTitle ? await createPlaceholderSong(songTitle) : null);
-
+  const name = String((own?.name || item.base || 'REC').trim() || 'REC').slice(0, BACKUP_MAX_TITLE_LEN);
+  const createdAt = own?.dateIso
+    ? `${own.dateIso}T00:00:00.000Z`
+    : new Date(file.lastModified || Date.now()).toISOString();
+  // Blob mit dem passenden Typ — verweist nur auf die Daten, kopiert nichts.
+  const blob = new Blob([source], { type: mimeType });
   const fileKey = newFileKey();
-  const fileRec = await fileRecord(fileKey, blob, file.name);
-
+  const fileRec = await fileRecord(fileKey, blob, `${name}.${ext}`);
   const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const recording = {
     key: `recording:${id}`, type: 'recording', id,
-    songId: song ? song.id : null,
-    songTitle,
-    name: name || 'REC',
-    voice: voice || null,
-    fileKey, mimeType: 'audio/mpeg', duration,
+    songId: song.id,
+    songTitle: song.title,
+    name,
+    voice: own?.voice || null,
+    fileKey, mimeType, duration,
     size: blob.size,
-    createdAt: dateIso ? `${dateIso}T00:00:00.000Z` : new Date().toISOString(),
+    createdAt,
   };
   await DB.putFileAndMeta(fileRec, recording);
-  if (playerSong && song && playerSong.id === song.id) await loadSongRecordings();
-  return { song, recording };
+  report.linked++;
+  report.songIds.add(song.id);
+  return recording;
+}
+
+/**
+ * „Aufnahmen importieren": REC-Pakete (.json) über den Sicherungs-Import,
+ * MP3/M4A/AAC/WAV als einzelne Aufnahmen — eigene Exporte automatisch beim
+ * Song (fehlt er, als Platzhalter), alle übrigen nach einer gemeinsamen
+ * Songwahl. Dateien laufen nacheinander durch; am Ende ein Ergebnisbanner
+ * und eigene Meldungen für nicht unterstützte Formate, Apple Lossless und
+ * nicht komprimierbare Aufnahmen.
+ */
+async function importRecordingFiles(allFiles) {
+  const packages = allFiles.filter((f) => JSON_FILE_RE.test(f.name) || (!/\.[^./]+$/.test(f.name) && f.type === 'application/json'));
+  for (const file of packages) await importRecChainPackage(file);
+
+  const report = {
+    linked: 0, skipped: 0, failed: 0, compressed: 0, songIds: new Set(),
+    unsupported: [], alac: [], tooLong: [], compressFailed: [], saveFailed: [],
+  };
+  const audio = [];
+  for (const file of allFiles) {
+    if (packages.includes(file)) continue;
+    const ext = recImportExt(file);
+    if (ext) audio.push({ file, ext }); else report.unsupported.push(file.name);
+  }
+  dlog('rec:import', { packages: packages.length, audio: audio.length, unsupported: report.unsupported.length });
+
+  const ownItems = [];
+  const foreign = [];
+  for (const { file, ext } of audio) {
+    try {
+      const item = await inspectRecImportFile(file, ext);
+      if (item.kind === 'notAudio') { report.failed++; continue; }
+      if (item.kind === 'alac') { report.alac.push(file.name); continue; }
+      if (item.own?.songTitle) ownItems.push(item); else foreign.push(item);
+    } catch (err) {
+      report.failed++;
+      console.warn('[rec-import]', file.name, err);
+    }
+  }
+
+  const store = async (item, song) => {
+    try {
+      await storeImportedRecording(item, song, report);
+    } catch (err) {
+      report.saveFailed.push(item.file.name);
+      logAppError('REC-IMPORT', err);
+    }
+  };
+
+  // Eigene Exporte: Song per Titel, sonst als Platzhalter (dedupliziert über
+  // dieselbe hashId(normTitle) wie ein echter Import).
+  let songs = await DB.metaByType('song').catch(() => []);
+  for (const item of ownItems) {
+    let song = findSongByTitle(songs, item.own.songTitle);
+    if (!song) {
+      song = await createPlaceholderSong(item.own.songTitle);
+      songs.push(song);
+    }
+    await store(item, song);
+  }
+
+  if (foreign.length) {
+    songs = await DB.metaByType('song').catch(() => songs);
+    const song = await pickSongForRecordings(foreign.map((i) => i.file.name), songs, foreign.map((i) => i.hint).filter(Boolean));
+    if (!song) {
+      report.skipped += foreign.length;
+    } else {
+      for (const item of foreign) await store(item, song);
+    }
+  }
+
+  if (playerSong && report.songIds.has(playerSong.id)) await loadSongRecordings();
+  await renderImportStats();
+  if (currentView === 'songs') await renderSongs();
+
+  const parts = [];
+  if (report.linked) parts.push(tPlural(report.linked, 'rec.importLinkedOne', 'rec.importLinkedMany'));
+  if (report.skipped) parts.push(tPlural(report.skipped, 'rec.importSkippedOne', 'rec.importSkippedMany'));
+  if (report.failed) parts.push(tPlural(report.failed, 'rec.importFailedOne', 'rec.importFailedMany'));
+  if (parts.length) {
+    banner(parts.join(', ') + '.', { kind: report.linked ? 'ok' : (report.failed ? 'error' : 'info') });
+  }
+  const listBanner = (names, key) => {
+    if (names.length) banner(t(key).replace('{files}', fileNamesPreview(names)), { kind: 'error' });
+  };
+  listBanner(report.unsupported, 'rec.unsupportedFormat');
+  listBanner(report.alac, 'rec.alacUnsupported');
+  if (report.tooLong.length) banner(t('rec.compressTooLong').replace('{files}', fileNamesPreview(report.tooLong)), { kind: 'info', timeout: 12000 });
+  listBanner(report.compressFailed, 'rec.compressFailed');
+  listBanner(report.saveFailed, 'rec.importSaveFailed');
+  return report;
 }
 
 /** RECs ohne songId nachträglich verbinden, nachdem ein Song importiert wurde. */
@@ -15614,6 +16529,633 @@ function releaseScoreURLs() {
   scoreURLs = [];
 }
 
+/* ==========================================================================
+   LIEDTEXT-/NOTIZFORMAT — eine kleine Markdown-Teilmenge im Feld `text`
+   (ARBEITSANWEISUNG-IMPORT-UND-EDITOR.md, Teil D)
+
+   Inline: **fett**, *kursiv* (lesend auch _kursiv_), <u>unterstrichen</u>.
+   Blöcke: „- Text“ (lesend auch „* Text“, „• Text“) als Aufzählung,
+   „N. Text“ als nummerierte Liste mit Startzahl. Jede Zeile bleibt eine
+   Zeile, Leerzeilen bleiben stehen (Strophen) — bewusst keine
+   CommonMark-Absätze. Markierungen gelten nur innerhalb einer Zeile; ein
+   Öffner muss vor, ein Schließer nach einem Nicht-Leerzeichen stehen
+   („5 * 3“ bleibt Text), Unpaariges bleibt Text. Ein Text ohne Auszeichnung
+   sieht exakt aus wie früher.
+
+   Reine Funktionen (Selbsttests in runSelfTests()):
+   - parseMarkdown(text)       Text → Blöcke mit Läufen { text, f } (f = MD_B|MD_I|MD_U)
+   - renderMarkdown(text)      Text → DocumentFragment, nur createElement/Textknoten
+   - serializeMdEditor(root)   Editor-DOM (was Chrome/Safari/Firefox auch
+                               immer erzeugen) → Text
+   - escapeMarkdown(plain)     Fremdtext (LRCLIB, .txt) so maskieren, dass er
+                               als genau dieser Text gelesen wird
+   ========================================================================== */
+
+const MD_B = 1;
+const MD_I = 2;
+const MD_U = 4;
+/* Nach einem Backslash gilt jedes ASCII-Satzzeichen (und •) als maskiert,
+   wie in CommonMark. Der Serializer erzeugt selbst nur \\ \* \_ \< \- \# \• \. */
+const MD_ESCAPABLE_RE = /[!-/:-@[-`{-~•]/;
+const MD_UL_RE = /^[-*•] (.*)$/;
+const MD_OL_RE = /^(\d{1,9})\. (.*)$/;
+const MD_WS_RE = /\s/;
+const mdIsWs = (c) => c === undefined || MD_WS_RE.test(c);
+
+/** Eine Zeile → Läufe [{ text, f }]; benachbarte Läufe mit gleichen Flags verschmolzen. */
+function parseMdInline(src) {
+  const tokens = [];
+  let text = '';
+  const flush = () => { if (text) { tokens.push({ t: 'text', s: text }); text = ''; } };
+  for (let i = 0; i < src.length;) {
+    const c = src[i];
+    if (c === '\\' && i + 1 < src.length && MD_ESCAPABLE_RE.test(src[i + 1])) {
+      text += src[i + 1];
+      i += 2;
+      continue;
+    }
+    if (c === '*' || c === '_') {
+      let j = i;
+      while (src[j] === c) j++;
+      flush();
+      tokens.push({ t: 'delim', ch: c, len: j - i, rem: j - i, canOpen: !mdIsWs(src[j]), canClose: !mdIsWs(src[i - 1]), opens: [], closes: [] });
+      i = j;
+      continue;
+    }
+    if (c === '<') {
+      const m = /^<(\/?)u>/i.exec(src.slice(i, i + 4));
+      if (m) {
+        flush();
+        const len = m[0].length;
+        tokens.push(m[1]
+          ? { t: 'uc', raw: m[0], ok: !mdIsWs(src[i - 1]) }
+          : { t: 'uo', raw: m[0], ok: !mdIsWs(src[i + len]) });
+        i += len;
+        continue;
+      }
+    }
+    text += c;
+    i++;
+  }
+  flush();
+
+  // Paare finden: wie CommonMark der nächstgelegene passende Öffner; zwei
+  // Sternchen auf beiden Seiten = fett, sonst kursiv. „_“ ist immer kursiv.
+  const stack = [];
+  const uStack = [];
+  for (const tok of tokens) {
+    if (tok.t === 'delim') {
+      if (tok.canClose) {
+        while (tok.rem > 0) {
+          // „Dreierregel“ aus CommonMark: kann einer der beiden auch die
+          // andere Rolle spielen, passen sie nur, wenn die Längen zusammen
+          // kein Vielfaches von 3 sind — sonst schlösse in „**a*b***“ das
+          // innere „*“ das äußere „**“.
+          const fits = (op) => op.ch === tok.ch
+            && !((op.canClose || tok.canOpen) && (op.len + tok.len) % 3 === 0 && (op.len % 3 || tok.len % 3));
+          let j = stack.length - 1;
+          while (j >= 0 && !fits(stack[j])) j--;
+          if (j < 0) break;
+          const op = stack[j];
+          const use = tok.ch === '*' && op.rem >= 2 && tok.rem >= 2 ? 2 : 1;
+          const flag = use === 2 ? MD_B : MD_I;
+          op.rem -= use;
+          tok.rem -= use;
+          op.opens.push(flag);
+          tok.closes.push(flag);
+          // Öffner dazwischen bleiben unpaarig (also Text).
+          stack.length = op.rem > 0 ? j + 1 : j;
+        }
+      }
+      if (tok.rem > 0 && tok.canOpen) stack.push(tok);
+    } else if (tok.t === 'uo') {
+      if (tok.ok) uStack.push(tok);
+    } else if (tok.t === 'uc') {
+      if (tok.ok && uStack.length) { uStack.pop().matched = true; tok.matched = true; }
+    }
+  }
+
+  const runs = [];
+  const count = { [MD_B]: 0, [MD_I]: 0, [MD_U]: 0 };
+  const add = (s) => {
+    if (!s) return;
+    const f = (count[MD_B] ? MD_B : 0) | (count[MD_I] ? MD_I : 0) | (count[MD_U] ? MD_U : 0);
+    const last = runs[runs.length - 1];
+    if (last && last.f === f) last.text += s;
+    else runs.push({ text: s, f });
+  };
+  for (const tok of tokens) {
+    if (tok.t === 'text') add(tok.s);
+    else if (tok.t === 'delim') {
+      // Übrig gebliebene Zeichen stehen außerhalb der Formatierung.
+      for (const f of tok.closes) count[f]--;
+      add(tok.ch.repeat(tok.rem));
+      for (const f of tok.opens) count[f]++;
+    } else if (tok.matched) count[MD_U] += tok.t === 'uo' ? 1 : -1;
+    else add(tok.raw);
+  }
+  return runs;
+}
+
+/** Text → [{ type: 'p', runs } | { type: 'ul', items } | { type: 'ol', start, items }]. */
+function parseMarkdown(text) {
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const blocks = [];
+  for (const line of lines) {
+    const last = blocks[blocks.length - 1];
+    let m;
+    if ((m = MD_UL_RE.exec(line))) {
+      const runs = parseMdInline(m[1]);
+      if (last?.type === 'ul') last.items.push(runs);
+      else blocks.push({ type: 'ul', items: [runs] });
+    } else if ((m = MD_OL_RE.exec(line))) {
+      const runs = parseMdInline(m[2]);
+      if (last?.type === 'ol') last.items.push(runs);
+      else blocks.push({ type: 'ol', start: Number(m[1]), items: [runs] });
+    } else {
+      blocks.push({ type: 'p', runs: parseMdInline(line) });
+    }
+  }
+  return blocks;
+}
+
+function renderMdRuns(parent, runs) {
+  if (!runs.length) { parent.append(document.createElement('br')); return; }
+  for (const run of runs) {
+    let node = document.createTextNode(run.text);
+    // Feste Verschachtelung u > b > i — dieselbe Reihenfolge wie beim Schreiben.
+    for (const [flag, tag] of [[MD_I, 'i'], [MD_B, 'b'], [MD_U, 'u']]) {
+      if (!(run.f & flag)) continue;
+      const wrap = document.createElement(tag);
+      wrap.append(node);
+      node = wrap;
+    }
+    parent.append(node);
+  }
+}
+
+/**
+ * Text → DocumentFragment: je Zeile ein <div> (leere Zeile mit <br>, wie es
+ * auch contenteditable erzeugt), Listen als <ul>/<ol start>. Nur
+ * createElement/Textknoten — `<script>` im Text bleibt Text.
+ */
+function renderMarkdown(text) {
+  const frag = document.createDocumentFragment();
+  for (const block of parseMarkdown(text)) {
+    if (block.type === 'p') {
+      const line = document.createElement('div');
+      renderMdRuns(line, block.runs);
+      frag.append(line);
+      continue;
+    }
+    const list = document.createElement(block.type);
+    if (block.type === 'ol' && block.start !== 1) list.setAttribute('start', String(block.start));
+    for (const runs of block.items) {
+      const li = document.createElement('li');
+      renderMdRuns(li, runs);
+      list.append(li);
+    }
+    frag.append(list);
+  }
+  return frag;
+}
+
+/** Zeichen mit Flags → eine Zeile Markdown (ohne Zeilenanfangs-Maskierung). */
+function mdSerializeChars(chars) {
+  const n = chars.length;
+  const flags = chars.map(([, f]) => f);
+  // Markierungen dürfen nicht an Leerraum grenzen (sonst läsen sie sich als
+  // Text): Leerraum an den Rändern einer Spanne verliert die Formatierung.
+  // Außen (u) zuerst, damit die inneren Spannen innerhalb der äußeren liegen.
+  const levels = [MD_U, MD_B, MD_I];
+  let outer = 0;
+  for (const flag of levels) {
+    for (let i = 0; i < n;) {
+      if (!(flags[i] & flag)) { i++; continue; }
+      const scope = flags[i] & outer;
+      let end = i;
+      while (end < n && (flags[end] & flag) && (flags[end] & outer) === scope) end++;
+      let a = i;
+      let b = end;
+      while (a < b && mdIsWs(chars[a][0])) flags[a++] &= ~flag;
+      while (b > a && mdIsWs(chars[b - 1][0])) flags[--b] &= ~flag;
+      i = end;
+    }
+    outer |= flag;
+  }
+
+  // Erst die Folge aus Text und Markierungen (feste Verschachtelung u > b > i),
+  // dann je Kursiv-Stück das Zeichen: „*“, außer eine seiner Markierungen
+  // stößt direkt an ein „**“ — dann „_“, sonst entstünden mehrdeutige
+  // Sternchen-Folgen wie „***“ oder „****“.
+  const parts = [];
+  let cur = 0;
+  let segment = null;
+  const transition = (target) => {
+    if (target === cur) return;
+    const level = levels.findIndex((flag) => (cur & flag) !== (target & flag));
+    for (let k = levels.length - 1; k >= level; k--) {
+      if (cur & levels[k]) parts.push({ flag: levels[k], open: false, seg: levels[k] === MD_I ? segment : null });
+    }
+    for (let k = level; k < levels.length; k++) {
+      if (!(target & levels[k])) continue;
+      if (levels[k] === MD_I) segment = { ch: '*' };
+      parts.push({ flag: levels[k], open: true, seg: levels[k] === MD_I ? segment : null });
+    }
+    cur = target;
+  };
+  for (let i = 0; i < n; i++) {
+    transition(flags[i]);
+    const c = chars[i][0];
+    let s;
+    if (c === '\\' || c === '*' || c === '_') s = '\\' + c;
+    else if (c === '<' && /^\/?u>/i.test(chars.slice(i + 1, i + 4).map(([ch]) => ch).join(''))) s = '\\<';
+    else s = c;
+    parts.push({ text: s });
+  }
+  transition(0);
+  parts.forEach((part, k) => {
+    if (part.flag !== MD_I) return;
+    if (parts[k - 1]?.flag === MD_B || parts[k + 1]?.flag === MD_B) part.seg.ch = '_';
+  });
+  return parts.map((part) => {
+    if (part.text !== undefined) return part.text;
+    if (part.flag === MD_I) return part.seg.ch;
+    if (part.flag === MD_B) return '**';
+    return part.open ? '<u>' : '</u>';
+  }).join('');
+}
+
+/** Was am Zeilenanfang als Liste/Überschrift gelesen würde, maskieren. */
+function mdEscapeLineStart(line) {
+  if (/^[-•#]/.test(line)) return '\\' + line;
+  return line.replace(/^(\d{1,9})\. /, '$1\\. ');
+}
+
+/** Fremdtext (LRCLIB, .txt-Liedtext, alte Exporte) → Markdown, das genau diesen Text zeigt. */
+function escapeMarkdown(plain) {
+  return String(plain ?? '').replace(/\r\n?/g, '\n').split('\n')
+    .map((line) => mdEscapeLineStart(mdSerializeChars([...line].map((c) => [c, 0]))))
+    .join('\n');
+}
+
+const MD_BLOCK_TAGS = new Set(['div', 'p', 'li', 'ul', 'ol', 'blockquote', 'pre', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'section', 'article', 'header', 'footer', 'table', 'tr', 'dl', 'dt', 'dd', 'figure', 'hr']);
+
+/**
+ * Editor-DOM → Text. Versteht b/strong, i/em, u, span mit
+ * font-weight/font-style/text-decoration, div/p/br, ul/ol/li — Chrome,
+ * Safari und Firefox erzeugen beim Bearbeiten jeweils anderes. Alles Übrige
+ * zählt nur mit seinem Text.
+ */
+function serializeMdEditor(root) {
+  const lines = [];
+  let cur = null;
+  let list = null;   // { tag, el, start }
+  const open = () => {
+    if (!cur) { cur = { list, chars: [] }; lines.push(cur); }
+  };
+  const lineBreak = () => { open(); cur = null; };
+  const endBlock = () => { cur = null; };
+
+  const walk = (node, f) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      for (const c of node.data) {
+        if (c === '\n') lineBreak();
+        else if (c !== '\r') { open(); cur.chars.push([c, f]); }
+      }
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'br') { lineBreak(); return; }
+    if (tag === 'script' || tag === 'style' || tag === 'template') return;
+    let nf = f;
+    if (tag === 'b' || tag === 'strong') nf |= MD_B;
+    if (tag === 'i' || tag === 'em') nf |= MD_I;
+    if (tag === 'u') nf |= MD_U;
+    const st = node.style;
+    if (st) {
+      const w = st.fontWeight;
+      if (w) {
+        const num = Number(w);
+        if (w === 'bold' || w === 'bolder' || num >= 600) nf |= MD_B;
+        else if (w === 'normal' || w === 'lighter' || num > 0) nf &= ~MD_B;
+      }
+      const s = st.fontStyle;
+      if (s) {
+        if (/^(italic|oblique)/.test(s)) nf |= MD_I;
+        else if (s === 'normal') nf &= ~MD_I;
+      }
+      if (/underline/.test(`${st.textDecorationLine || ''} ${st.textDecoration || ''}`)) nf |= MD_U;
+    }
+    if (tag === 'ul' || tag === 'ol') {
+      const saved = list;
+      endBlock();
+      list = { tag, el: node, start: tag === 'ol' ? (parseInt(node.getAttribute('start'), 10) || 1) : 1 };
+      for (const child of node.childNodes) walk(child, nf);
+      endBlock();
+      list = saved;
+      return;
+    }
+    const block = MD_BLOCK_TAGS.has(tag);
+    if (block) endBlock();
+    for (const child of node.childNodes) walk(child, nf);
+    if (block) endBlock();
+  };
+  for (const child of root.childNodes) walk(child, 0);
+
+  const out = [];
+  for (const line of lines) {
+    const body = mdSerializeChars(line.chars);
+    if (!line.list) out.push(mdEscapeLineStart(body));
+    else if (line.list.tag === 'ul') out.push(`- ${body}`);
+    else {
+      line.list.count = line.list.count === undefined ? line.list.start : line.list.count + 1;
+      out.push(`${line.list.count}. ${body}`);
+    }
+  }
+  return out.join('\n');
+}
+
+/** Leere bzw. nur aus Leerraum bestehende Zeilen am Ende weg (linear, ohne Regex). */
+function mdTrimTrailingLines(text) {
+  const lines = String(text ?? '').split('\n');
+  while (lines.length > 1 && !lines[lines.length - 1].trim()) lines.pop();
+  return lines.join('\n');
+}
+
+/** Text so, wie der Editor ihn nach Öffnen und unverändertem Speichern schriebe. */
+function canonicalMarkdown(text) {
+  const host = document.createElement('div');
+  host.append(renderMarkdown(text));
+  return serializeMdEditor(host);
+}
+
+/* ---------- Vollbild-Editor für eigene Liedtexte und Notizen ------------
+
+   Eine Komponente für beide Arten (`lyricsNote`/`note`). Bearbeitet wird
+   WYSIWYG in einem contenteditable; gespeichert wird erst mit ✓ — es gibt
+   kein Autospeichern mehr. Als Absturzschutz liegt während der Bearbeitung
+   ein Entwurf im Meta-Datensatz `editorDraft` (ohne `type`: so sammeln ihn
+   weder Sicherung noch Song-Paket noch Export ein, die alle über
+   metaByType() lesen). Escape und die Zurück-Geste laufen wie ✕. */
+
+const EDITOR_DRAFT_KEY = 'editorDraft';
+const EDITOR_DRAFT_DELAY = 1000;
+
+const mdEditorLayer = $('#md-editor');
+const mdEditorArea = $('#md-editor-area');
+let mdEditorSession = null;   // { kind, song, stored, baseline, draftStored, onSaved }
+let mdEditorDraftTimer = null;
+
+function mdEditorText() {
+  return serializeMdEditor(mdEditorArea);
+}
+
+function mdEditorUpdateEmpty() {
+  mdEditorArea.classList.toggle('is-empty', !mdEditorArea.textContent && !mdEditorArea.querySelector('li'));
+}
+
+function mdEditorSelectionInside() {
+  const sel = document.getSelection();
+  return !!(sel && sel.rangeCount && mdEditorArea.contains(sel.anchorNode));
+}
+
+function mdEditorUpdateToolbar() {
+  if (!mdEditorSession) return;
+  const inside = mdEditorSelectionInside();
+  for (const btn of $$('#md-editor [data-md-cmd]')) {
+    let on = false;
+    if (inside) { try { on = document.queryCommandState(btn.dataset.mdCmd); } catch { on = false; } }
+    btn.setAttribute('aria-pressed', String(!!on));
+  }
+}
+
+/** Liefert den Entwurf, falls er zu dieser Art und diesem Song gehört. */
+async function readEditorDraft(kind, song) {
+  const draft = await DB.metaGet(EDITOR_DRAFT_KEY).catch(() => null);
+  return draft && draft.kind === kind && draft.songId === song.id && typeof draft.text === 'string' ? draft : null;
+}
+
+function deleteEditorDraft() {
+  return DB.metaDelete(EDITOR_DRAFT_KEY).catch((err) => console.warn('[editor] Entwurf löschen', err));
+}
+
+/** Entwurf sofort schreiben (bzw. wegräumen, wenn nichts geändert ist). */
+function writeEditorDraft() {
+  clearTimeout(mdEditorDraftTimer);
+  mdEditorDraftTimer = null;
+  const session = mdEditorSession;
+  if (!session) return;
+  const text = mdEditorText();
+  if (text === session.baseline) {
+    if (session.draftStored) { session.draftStored = false; deleteEditorDraft(); }
+    return;
+  }
+  session.draftStored = true;
+  DB.metaPut({
+    key: EDITOR_DRAFT_KEY, kind: session.kind, songId: session.song.id, songTitle: session.song.title,
+    text, baseText: session.stored, updatedAt: new Date().toISOString(),
+  }).catch((err) => console.warn('[editor] Entwurf sichern', err));
+}
+
+function scheduleEditorDraft() {
+  clearTimeout(mdEditorDraftTimer);
+  mdEditorDraftTimer = setTimeout(writeEditorDraft, EDITOR_DRAFT_DELAY);
+}
+
+// Leiste und Cursor über der Bildschirmtastatur halten: die Ebene folgt dem
+// sichtbaren Ausschnitt (iOS schiebt sonst die ganze Seite hoch).
+function mdEditorFitViewport() {
+  const vv = window.visualViewport;
+  if (!vv || mdEditorLayer.hidden) return;
+  mdEditorLayer.style.height = `${vv.height}px`;
+  mdEditorLayer.style.top = `${vv.offsetTop}px`;
+}
+
+/**
+ * Öffnet den Editor. `text` = Vorgabe statt des gespeicherten Texts (Kopie
+ * des offiziellen Liedtexts, LRCLIB-Treffer); `ignoreDraft` überspringt die
+ * Wiederherstellen-Frage (LRCLIB: frisch gewählter Text). `onSaved(text)`
+ * schreibt den Datensatz — wirft es, bleibt der Editor offen.
+ */
+async function openMarkdownEditor({ kind, song, stored, text = null, ignoreDraft = false, onSaved }) {
+  if (mdEditorSession || !song) return;
+  const initial = text ?? stored;
+  let startText = initial;
+  let fromDraft = false;
+  if (!ignoreDraft) {
+    const draft = await readEditorDraft(kind, song);
+    if (draft && draft.text !== canonicalMarkdown(stored)) {
+      const restore = await confirmDialog({
+        title: t('editor.restoreTitle'), text: t('editor.restoreText'),
+        okLabel: t('editor.restoreOk'), cancelLabel: t('editor.restoreDiscard'),
+      });
+      if (restore) { startText = draft.text; fromDraft = true; }
+      else await deleteEditorDraft();
+    }
+  }
+  if (mdEditorSession) return;
+
+  const isLyrics = kind === 'lyricsNote';
+  mdEditorLayer.setAttribute('aria-label', t(isLyrics ? 'lyrics.editorAria' : 'notes.editorAria'));
+  mdEditorArea.setAttribute('aria-label', t(isLyrics ? 'lyrics.editorAria' : 'notes.editorAria'));
+  mdEditorArea.dataset.placeholder = t(isLyrics ? 'lyrics.editorPlaceholder' : 'notes.editorPlaceholder');
+  mdEditorArea.classList.toggle('lyrics', isLyrics);
+  mdEditorArea.classList.toggle('note-display', !isLyrics);
+  mdEditorArea.style.fontSize = `${settings.lyricsFontSize || 17}px`;
+  mdEditorArea.replaceChildren(renderMarkdown(startText));
+  mdEditorSession = {
+    kind, song, stored,
+    // Vergleichsstand für „geändert?“: so, wie der Editor den Ausgangstext
+    // schriebe — sonst gälte schon das bloße Öffnen eines anders
+    // geschriebenen Texts (z. B. „* Punkt“) als Änderung.
+    baseline: canonicalMarkdown(initial),
+    draftStored: fromDraft,
+    onSaved,
+  };
+  mdEditorUpdateEmpty();
+  mdEditorLayer.hidden = false;
+  mdEditorLayer.style.height = '';
+  mdEditorLayer.style.top = '';
+  mdEditorFitViewport();
+  openModal(mdEditorLayer, { initialFocus: mdEditorArea, onEscape: () => requestEditorDiscard() });
+  try { document.execCommand('styleWithCSS', false, false); } catch { /* ältere Engines */ }
+  // Cursor ausdrücklich an den Anfang: eine neue Auswahl verwirft auch eine
+  // Schreib-Formatierung (fett/kursiv …), die Chrome sonst aus der letzten
+  // Sitzung in einen leeren Editor mitnähme.
+  const caret = document.createRange();
+  caret.setStart(mdEditorArea, 0);
+  caret.collapse(true);
+  const sel = document.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(caret);
+  // Eigener Verlaufseintrag: die Zurück-Geste schließt nur den Editor (siehe popstate).
+  history.pushState({ ...(history.state || {}), mdEditor: true }, '', location.href);
+  mdEditorUpdateToolbar();
+  if (fromDraft) scheduleEditorDraft();
+}
+
+function closeMarkdownEditor({ fromPop = false } = {}) {
+  const session = mdEditorSession;
+  if (!session) return;
+  clearTimeout(mdEditorDraftTimer);
+  mdEditorDraftTimer = null;
+  mdEditorSession = null;
+  if (session.draftStored) deleteEditorDraft();
+  if (mdEditorSelectionInside()) document.getSelection().removeAllRanges();
+  mdEditorLayer.hidden = true;
+  closeModal(mdEditorLayer);
+  mdEditorArea.replaceChildren();
+  if (!fromPop && history.state?.mdEditor) goToolHistory(-1);
+}
+
+async function requestEditorDiscard({ fromPop = false } = {}) {
+  const session = mdEditorSession;
+  if (!session) return;
+  if (mdEditorText() !== session.baseline) {
+    // Zurück-Geste: den Eintrag gleich wieder anlegen, damit ein „Abbrechen“
+    // den Editor geschützt offen lässt.
+    if (fromPop) history.pushState({ ...(history.state || {}), mdEditor: true }, '', location.href);
+    const ok = await confirmDialog({
+      title: t('editor.discardTitle'), text: t('editor.discardText'),
+      okLabel: t('editor.discardOk'), danger: true,
+    });
+    if (mdEditorSession !== session) return;
+    if (!ok) { mdEditorArea.focus(); return; }
+    closeMarkdownEditor();
+    return;
+  }
+  closeMarkdownEditor({ fromPop });
+}
+
+async function saveMarkdownEditor() {
+  const session = mdEditorSession;
+  if (!session || session.saving) return;
+  const text = mdTrimTrailingLines(mdEditorText());
+  session.saving = true;
+  try {
+    await session.onSaved(text);
+  } catch (err) {
+    bannerError(t(session.kind === 'note' ? 'msg.noteSaveFailed' : 'msg.lyricsSaveFailed'), 'EDITOR-SAVE', err);
+    return;
+  } finally {
+    session.saving = false;
+  }
+  if (mdEditorSession === session) closeMarkdownEditor();
+}
+
+/** Zurück-Geste bei offenem Editor: wie ✕. → true, wenn sie hier behandelt wurde. */
+function closeMarkdownEditorFromHistory() {
+  if (!mdEditorSession) return false;
+  requestEditorDiscard({ fromPop: true });
+  return true;
+}
+
+for (const btn of $$('#md-editor .md-tool')) {
+  // Weder Fokus noch Auswahl stehlen — sonst klappt die iOS-Tastatur zu.
+  btn.addEventListener('pointerdown', (e) => e.preventDefault());
+  btn.addEventListener('mousedown', (e) => e.preventDefault());
+}
+for (const btn of $$('#md-editor [data-md-cmd]')) {
+  btn.addEventListener('click', () => {
+    if (!mdEditorSession) return;
+    if (!mdEditorSelectionInside() || document.activeElement !== mdEditorArea) {
+      const sel = document.getSelection();
+      const range = mdEditorSelectionInside() ? sel.getRangeAt(0).cloneRange() : null;
+      mdEditorArea.focus({ preventScroll: true });
+      sel.removeAllRanges();
+      if (range) sel.addRange(range);
+      else {
+        const end = document.createRange();
+        end.selectNodeContents(mdEditorArea);
+        end.collapse(false);
+        sel.addRange(end);
+      }
+    }
+    document.execCommand(btn.dataset.mdCmd, false, null);
+    mdEditorUpdateEmpty();
+    mdEditorUpdateToolbar();
+    scheduleEditorDraft();
+  });
+}
+$('#md-editor-discard').addEventListener('click', () => requestEditorDiscard());
+$('#md-editor-save').addEventListener('click', () => saveMarkdownEditor());
+
+mdEditorArea.addEventListener('input', () => {
+  mdEditorUpdateEmpty();
+  scheduleEditorDraft();
+});
+// Einfügen und Ablegen nur als reiner Text — fremdes HTML kommt nie hinein.
+mdEditorArea.addEventListener('paste', (e) => {
+  e.preventDefault();
+  const text = e.clipboardData?.getData('text/plain') || '';
+  if (text) document.execCommand('insertText', false, text.replace(/\r\n?/g, '\n'));
+});
+mdEditorArea.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const text = e.dataTransfer?.getData('text/plain') || '';
+  if (!text) return;
+  const sel = document.getSelection();
+  let range = null;
+  if (document.caretRangeFromPoint) range = document.caretRangeFromPoint(e.clientX, e.clientY);
+  else if (document.caretPositionFromPoint) {
+    const pos = document.caretPositionFromPoint(e.clientX, e.clientY);
+    if (pos) { range = document.createRange(); range.setStart(pos.offsetNode, pos.offset); range.collapse(true); }
+  }
+  if (range && mdEditorArea.contains(range.startContainer)) { sel.removeAllRanges(); sel.addRange(range); }
+  mdEditorArea.focus({ preventScroll: true });
+  document.execCommand('insertText', false, text.replace(/\r\n?/g, '\n'));
+});
+document.addEventListener('selectionchange', () => { if (mdEditorSession) mdEditorUpdateToolbar(); });
+window.visualViewport?.addEventListener('resize', mdEditorFitViewport);
+window.visualViewport?.addEventListener('scroll', mdEditorFitViewport);
+window.addEventListener('pagehide', () => { if (mdEditorSession) writeEditorDraft(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && mdEditorSession) writeEditorDraft();
+});
+
 // Gilt für beide Quellen — offiziell wie privat —, damit die A−/A+-Knöpfe
 // unabhängig davon wirken, welcher Text gerade zu sehen ist.
 const LYRICS_FONT_MIN = 13;
@@ -15627,7 +17169,7 @@ function applyLyricsFontSize() {
   $('#btn-lyrics-bigger').disabled = px >= LYRICS_FONT_MAX;
   $('#lyrics-text').style.fontSize = size;
   $('#lyrics-note-display').style.fontSize = size;
-  $('#lyrics-note-text').style.fontSize = size;
+  $('#note-display').style.fontSize = size;
 }
 
 const stepFontSize = async (delta) => {
@@ -15644,19 +17186,12 @@ $('#btn-lyrics-bigger').addEventListener('click', () => stepFontSize(2));
  * unten), nur mit eigenem Typ `lyricsNote`, damit er nie mit einer
  * Übe-Notiz verwechselt wird (getrennte Anzeige, getrennter Export,
  * getrennte „ein Eintrag je Lied"-Prüfung beim Wiederherstellen). Sichtbar
- * ist er entweder alleine (keine offizielle Fassung vorhanden — dann
- * verhält sich der Reiter genau wie NOTIZEN) oder über den Schalter
- * „Cloud / Lokal" neben der offiziellen Fassung.
+ * ist er entweder alleine (keine offizielle Fassung vorhanden) oder über den
+ * Schalter „Chor / Eigener" neben der offiziellen Fassung. Bearbeitet wird
+ * im Vollbild-Editor (openMarkdownEditor), gespeichert erst mit ✓.
  */
-const LYRICS_NOTE_SAVE_DELAY = 900;
-
 let playerLyricsNote = null;     // eigener Liedtext des offenen Songs, null = keiner
-let lyricsNoteSaveTimer = null;
-const lyricsNotePersistedText = new WeakMap();
 let lyricsSource = 'official';   // nur relevant, wenn beide Fassungen existieren
-// Lesemodus (reiner Text wie die offizielle Fassung) vs. Bearbeitungsmodus
-// (Textfeld) — siehe renderLyricsBlock(). Ohne eigenen Eintrag irrelevant.
-let lyricsNoteEditing = false;
 
 let lyricsNotePending = Promise.resolve();
 function lyricsNoteWrite(run) {
@@ -15683,10 +17218,7 @@ function newLyricsNote(song) {
 }
 
 async function loadSongLyricsNote() {
-  clearTimeout(lyricsNoteSaveTimer);
-  lyricsNoteSaveTimer = null;
   playerLyricsNote = null;
-  lyricsNoteEditing = false;
   if (!playerSong) { renderLyricsBlock(); return; }
 
   const song = playerSong;
@@ -15705,7 +17237,6 @@ async function loadSongLyricsNote() {
         lyricsNoteWrite(() => DB.metaPut(found)).catch((err) => console.error('[liedtext]', err));
       }
       playerLyricsNote = found;
-      lyricsNotePersistedText.set(found, found.text || '');
     }
   }
 
@@ -15713,10 +17244,6 @@ async function loadSongLyricsNote() {
   lyricsSource = playerSong?.lyrics ? 'official' : 'private';
   renderLyricsBlock();
 }
-
-const LYRICS_EDIT_ICON = '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/>';
-// Der Knopf trägt jetzt die Beschriftung „Fertig" — ein Haken genügt als Icon.
-const LYRICS_DONE_ICON = '<path d="M5 12.5l4.5 4.5L19 7.5"/>';
 
 /** Welcher Text gerade sichtbar ist — genutzt fürs Ein-/Ausblenden des
  *  Vorlesemodus-Knopfs UND für dessen Inhalt (siehe openLyricsPresent). */
@@ -15727,19 +17254,19 @@ function lyricsPresentSourceText() {
 }
 
 /**
- * Zeigt offiziellen Text, eigenen Text (als reiner Lesetext) oder — beim
- * Bearbeiten — die Textbox. Die Leiste oben (Quelle/Schriftgröße/Stift)
- * bleibt sichtbar, solange ein Song offen ist.
+ * Zeigt offiziellen oder eigenen Text formatiert (renderMarkdown). Die
+ * Leiste oben (Quelle/Schriftgröße/Bearbeiten) bleibt sichtbar, solange ein
+ * Song offen ist; „Bearbeiten“ gilt für beide Quellen (siehe
+ * editPlayerLyrics).
  */
 function renderLyricsBlock() {
   const hasOfficial = !!playerSong?.lyrics;
   const hasPrivate = playerLyricsNote !== null;
-  // Der Schalter bleibt immer sichtbar (siehe Nutzerwunsch) — „Cloud"
+  // Der Schalter bleibt immer sichtbar (siehe Nutzerwunsch) — „Chor"
   // wird nur ausgegraut, wenn es (noch) keinen offiziellen Text gibt, statt
   // wie zuvor den ganzen Schalter zu verstecken.
   const activeSource = hasOfficial ? lyricsSource : 'private';
   const showOfficial = activeSource === 'official';
-  const editing = !showOfficial && lyricsNoteEditing;
 
   $('#lyrics-toolbar').hidden = !playerSong;
   $('#lyrics-source-switch').hidden = !playerSong;
@@ -15750,25 +17277,18 @@ function renderLyricsBlock() {
   officialBtn.disabled = !hasOfficial;
   officialBtn.setAttribute('aria-disabled', String(!hasOfficial));
 
-  // Stift/Fertig-Knopf gilt nur für den eigenen Text — die offizielle
-  // Fassung aus dem Import lässt sich nicht bearbeiten. Bleibt als Leerplatz
-  // stehen (slot-hidden), statt zu verschwinden — sonst rutschen A−/A+ beim
-  // Quellenwechsel hin und her.
-  $('#btn-lyrics-note-edit').classList.toggle('slot-hidden', showOfficial);
-  $('#lyrics-edit-icon').innerHTML = editing ? LYRICS_DONE_ICON : LYRICS_EDIT_ICON;
-  $('#lyrics-edit-label').textContent = t(editing ? 'lyrics.doneAria' : 'lyrics.editAria');
+  // Ohne irgendeinen Text bleibt der Platz des Knopfs reserviert
+  // (slot-hidden), statt dass A−/A+ springen — dort führt der +-Knopf in
+  // der Mitte zum Editor.
+  $('#btn-lyrics-note-edit').classList.toggle('slot-hidden', !hasOfficial && !hasPrivate);
 
   $('#lyrics-text').hidden = !showOfficial;
-  if (showOfficial) $('#lyrics-text').textContent = playerSong.lyrics;
+  $('#lyrics-text').replaceChildren(showOfficial ? renderMarkdown(playerSong.lyrics) : '');
 
   $('#lyrics-private-block').hidden = showOfficial;
-  if (!showOfficial) {
-    $('#lyrics-note-display').hidden = !hasPrivate || editing;
-    if (hasPrivate) $('#lyrics-note-display').textContent = playerLyricsNote.text || '';
-    $('#lyrics-note-empty-hint').hidden = hasPrivate || editing;
-    $('#lyrics-note-editor').hidden = !editing;
-    $('#lyrics-note-text').value = hasPrivate ? (playerLyricsNote.text || '') : '';
-  }
+  $('#lyrics-note-display').hidden = showOfficial || !hasPrivate;
+  $('#lyrics-note-display').replaceChildren(!showOfficial && hasPrivate ? renderMarkdown(playerLyricsNote.text || '') : '');
+  $('#lyrics-note-empty-hint').hidden = showOfficial || hasPrivate;
 
   applyLyricsFontSize();
   setTabHasContent('lyrics', hasOfficial || hasPrivate);
@@ -15797,7 +17317,7 @@ function updateLyricsPresentFab() {
 async function openLyricsPresent() {
   const text = lyricsPresentSourceText();
   if (!text.trim()) return;
-  $('#lyrics-present-text').textContent = text;
+  $('#lyrics-present-text').replaceChildren(renderMarkdown(text));
   const el = $('#lyrics-present');
   el.dataset.theme = settings.presentTheme === 'light' ? 'light' : 'dark';
   el.hidden = false;
@@ -15829,123 +17349,67 @@ $$('#lyrics-source-switch .preset').forEach((btn) => {
   });
 });
 
-// Ein Knopf für beides: ohne Eintrag legt er einen an und öffnet die
-// Bearbeitungsbox, mit Eintrag schaltet er zwischen Lesen und Bearbeiten um.
-// „Fertig" speichert automatisch — ein leer gelassener Text löscht sich dabei
-// gleich mit (siehe saveLyricsNote), eine eigene Lösch-Fläche ist so unnötig.
-/* Erst beim Speichern entsteht ein Datensatz (siehe saveLyricsNote): wer die
-   Bearbeitung nur öffnet und wieder verlässt, hinterlässt keinen leeren Text. */
-function startLyricsNoteEditing() {
-  if (!playerSong || lyricsNoteEditing) return;
-  if (!playerLyricsNote) playerLyricsNote = newLyricsNote(playerSong);
-  if (!lyricsNotePersistedText.has(playerLyricsNote)) lyricsNotePersistedText.set(playerLyricsNote, '');
-  lyricsNoteEditing = true;
-  renderLyricsBlock();
-  $('#lyrics-note-text').focus();
-}
-
-$('#btn-lyrics-note-edit').addEventListener('click', async () => {
-  if (!playerSong) return;
-  if (!lyricsNoteEditing) { startLyricsNoteEditing(); return; }
-  await saveLyricsNote({ finish: true });
-  lyricsNoteEditing = false;
-  renderLyricsBlock();
-});
-
-// Der +-Knopf im Leerzustand ist nur eine zweite, näherliegende Tür zu
-// derselben Bearbeitung wie der Stift oben.
-$('#btn-lyrics-note-start').addEventListener('click', () => startLyricsNoteEditing());
-
-$('#lyrics-note-text').addEventListener('input', () => {
-  if (!playerLyricsNote) return;
-  clearTimeout(lyricsNoteSaveTimer);
-  lyricsNoteSaveTimer = setTimeout(() => { saveLyricsNote(); }, LYRICS_NOTE_SAVE_DELAY);
-});
-
-$('#lyrics-note-text').addEventListener('blur', () => { if (lyricsNoteSaveTimer) saveLyricsNote(); });
-
-async function saveLyricsNote({ finish = false } = {}) {
-  clearTimeout(lyricsNoteSaveTimer);
-  lyricsNoteSaveTimer = null;
-  const note = playerLyricsNote;
-  if (!note) return;
-
-  const text = $('#lyrics-note-text').value;
-
-  // „Fertig" mit leerem Text: der Liedtext verschwindet still. Beim
-  // automatischen Speichern bleibt das Feld dagegen offen.
-  if (finish && !text.trim()) {
-    await deleteLyricsNote();
-    return;
+/**
+ * Speichert bzw. löscht (leer nach trim) den eigenen Liedtext eines Songs —
+ * auch wenn inzwischen ein anderer Song offen ist (z. B. „nächster Titel“
+ * vom Sperrbildschirm, während der Editor offen war). Wirft bei einem
+ * Schreibfehler; der Editor bleibt dann offen.
+ */
+async function commitLyricsNoteText(song, text) {
+  const isCurrent = () => playerSong?.id === song.id;
+  let note = isCurrent() ? playerLyricsNote : null;
+  if (!note) {
+    await lyricsNotePending.catch(() => {});
+    note = noteForSong(await DB.metaByType('lyricsNote').catch(() => []), song);
   }
-
-  note.text = text;
-  note.songTitle = playerSong?.title || note.songTitle;
-  note.updatedAt = new Date().toISOString();
-
-  try {
-    await lyricsNoteWrite(() => DB.metaPut(note));
-    lyricsNotePersistedText.set(note, text);
-  } catch (err) {
-    bannerError(t('msg.lyricsSaveFailed'), 'LYRICS-NOTE-SAVE', err);
-  }
-}
-
-/** @returns {Promise<boolean>} ob der eigene Liedtext tatsächlich gelöscht wurde. */
-async function deleteLyricsNote() {
-  clearTimeout(lyricsNoteSaveTimer);
-  lyricsNoteSaveTimer = null;
-  const note = playerLyricsNote;
-  const prevEditing = lyricsNoteEditing;
-  const prevSource = lyricsSource;
-  playerLyricsNote = null;
-  lyricsNoteEditing = false;
-  lyricsSource = playerSong?.lyrics ? 'official' : 'private';
-  renderLyricsBlock();
-  if (!note) return true;
-  try {
-    await lyricsNoteWrite(() => DB.metaDelete(note.key));
-    return true;
-  } catch (err) {
-    // Der Datensatz steht noch in der Datenbank — das darf nicht als
-    // „gelöscht" durchgehen, sonst ist der Liedtext nach dem nächsten Start
-    // unerwartet wieder da.
-    playerLyricsNote = note;
-    lyricsNoteEditing = prevEditing;
-    lyricsSource = prevSource;
-    renderLyricsBlock();
-    bannerError(t('msg.lyricsDeleteFailed'), 'LYRICS-NOTE-DELETE', err);
-    return false;
-  }
-}
-
-/** Beim Schließen des Players oder beim Wegwischen der App sichern. */
-function flushLyricsNote() {
-  const note = playerLyricsNote;
-  if (!note) return;
-  const text = $('#lyrics-note-text').value;
-
   if (!text.trim()) {
-    playerLyricsNote = null;
-    lyricsNoteEditing = false;
-    clearTimeout(lyricsNoteSaveTimer);
-    lyricsNoteSaveTimer = null;
-    renderLyricsBlock();
-    lyricsNoteWrite(() => DB.metaDelete(note.key))
-      .catch((err) => bannerError(t('msg.lyricsDeleteFailed'), 'LYRICS-NOTE-DELETE', err));
+    if (note) await lyricsNoteWrite(() => DB.metaDelete(note.key));
+    if (isCurrent()) {
+      playerLyricsNote = null;
+      lyricsSource = playerSong?.lyrics ? 'official' : 'private';
+      renderLyricsBlock();
+    }
     return;
   }
-  if (text === lyricsNotePersistedText.get(note) && !lyricsNoteSaveTimer) return;
-
-  clearTimeout(lyricsNoteSaveTimer);
-  lyricsNoteSaveTimer = null;
-  note.text = text;
-  note.updatedAt = new Date().toISOString();
-  const saved = { ...note };
-  lyricsNoteWrite(() => DB.metaPut(saved))
-    .then(() => lyricsNotePersistedText.set(note, text))
-    .catch((err) => bannerError(t('msg.lyricsSaveFailed'), 'LYRICS-NOTE-SAVE', err));
+  const record = { ...(note || newLyricsNote(song)) };
+  if (record.text === text && note) return;   // unverändert gespeichert
+  record.text = text;
+  record.songId = song.id;
+  record.songTitle = song.title || record.songTitle;
+  record.updatedAt = new Date().toISOString();
+  await lyricsNoteWrite(() => DB.metaPut(record));
+  if (isCurrent()) {
+    playerLyricsNote = record;
+    lyricsSource = 'private';
+    renderLyricsBlock();
+  }
 }
+
+/**
+ * Editor für den eigenen Liedtext öffnen. Ohne eigenen Text mit sichtbarer
+ * offizieller Fassung: eine Kopie davon (eigener Text entsteht erst mit ✓);
+ * mit eigenem Text: zur Quelle „Eigener“ wechseln und diesen öffnen.
+ * `text` überschreibt die Vorgabe (LRCLIB).
+ */
+async function editPlayerLyrics({ text = null, ignoreDraft = false } = {}) {
+  const song = playerSong;
+  if (!song) return;
+  const stored = playerLyricsNote?.text || '';
+  let preset = text;
+  if (preset === null && !playerLyricsNote && song.lyrics) {
+    const showsOfficial = lyricsSource === 'official';
+    if (showsOfficial) preset = song.lyrics;
+  }
+  if (playerLyricsNote && lyricsSource !== 'private') { lyricsSource = 'private'; renderLyricsBlock(); }
+  await openMarkdownEditor({
+    kind: 'lyricsNote', song, stored, text: preset, ignoreDraft,
+    onSaved: (value) => commitLyricsNoteText(song, value),
+  });
+}
+
+$('#btn-lyrics-note-edit').addEventListener('click', () => editPlayerLyrics());
+// Der +-Knopf im Leerzustand öffnet den Editor leer.
+$('#btn-lyrics-note-start').addEventListener('click', () => editPlayerLyrics());
 
 function iconPdf() {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -15968,10 +17432,6 @@ const PLAYER_TABS = ['loops', 'rec', 'lyrics', 'notes'];
 
 function setPlayerTab(tab) {
   if (!PLAYER_TABS.includes(tab)) return;
-  // Wer den Notizen-Reiter verlässt, hat nichts mehr zu speichern: Eingaben
-  // sofort sichern, eine leer gelassene Notiz verschwindet still.
-  if (tab !== 'notes' && $('#tab-btn-notes').getAttribute('aria-selected') === 'true') flushNote();
-  if (tab !== 'lyrics' && $('#tab-btn-lyrics').getAttribute('aria-selected') === 'true') flushLyricsNote();
   for (const name of PLAYER_TABS) {
     $(`#tab-btn-${name}`).setAttribute('aria-selected', String(name === tab));
     // Roving tabindex (F-08): nur der ausgewählte Reiter ist per Tab
@@ -16182,24 +17642,16 @@ $('#btn-scores-hint').addEventListener('click', openScoresModal);
 $('#scores-modal-close').addEventListener('click', closeScoresModal);
 
 /* ==========================================================================
-   NOTIZEN — freier Text je Lied (ohne Formatierung)
+   NOTIZEN — freier Text je Lied (Format wie der eigene Liedtext)
 
    Eigener Datensatz statt eines Feldes im Song: so übersteht eine Notiz das
    Löschen und erneute Importieren der Aufnahmen, genau wie ein Loop. Solange
-   es keine Notiz gibt, steht im Player nur ein Knopf — das Textfeld erscheint
-   erst, wenn es gebraucht wird.
-
-   Gespeichert wird automatisch, aber nicht bei jedem Tastendruck: eine kurze
-   Ruhepause reicht, danach ist es ein Schreibvorgang von wenigen hundert Byte.
-   Es gibt keinen Speichern- oder Löschen-Knopf: wer den Text leert und den
-   Reiter oder Song verlässt, dessen Notiz verschwindet still (flushNote).
+   es keine Notiz gibt, steht im Player nur ein +-Knopf. Bearbeitet wird im
+   Vollbild-Editor (openMarkdownEditor), gespeichert erst mit ✓; ✓ mit
+   leerem Text löscht die Notiz.
    ========================================================================== */
 
-const NOTE_SAVE_DELAY = 900;   // ms Tippruhe, bevor automatisch gespeichert wird
-
 let playerNote   = null;   // Notiz des offenen Songs, null = keine
-let noteSaveTimer = null;  // läuft nach dem Tippen
-const notePersistedText = new WeakMap();
 
 // Schreibvorgänge laufen nacheinander. Sonst liest das nächste Lied seine
 // Notiz, während die des vorherigen noch geschrieben wird.
@@ -16237,8 +17689,6 @@ function noteForSong(notes, song) {
 }
 
 async function loadSongNote() {
-  clearTimeout(noteSaveTimer);
-  noteSaveTimer = null;
   playerNote = null;
   renderNoteBlock();
   if (!playerSong) return;
@@ -16265,95 +17715,55 @@ async function loadSongNote() {
   }
 
   playerNote = found;
-  notePersistedText.set(found, found.text || '');
   renderNoteBlock();
 }
 
-/** Textfeld oder Knopf — je nachdem, ob es schon eine Notiz gibt. */
+/** Formatierte Lesesicht mit Bearbeiten-Knopf oder der +-Knopf. */
 function renderNoteBlock() {
   const has = playerNote !== null;
   $('#note-empty').hidden = has;
-  $('#note-editor').hidden = !has;
-  $('#note-text').value = has ? (playerNote.text || '') : '';
+  $('#note-toolbar').hidden = !has;
+  $('#note-display').hidden = !has;
+  $('#note-display').replaceChildren(has ? renderMarkdown(playerNote.text || '') : '');
+  $('#note-display').style.fontSize = `${settings.lyricsFontSize || 17}px`;
   setTabHasContent('notes', has);
 }
 
-$('#btn-note-add').addEventListener('click', () => {
-  if (!playerSong || playerNote) return;
-  // Erst beim Speichern entsteht ein Datensatz: wer den Knopf nur ausprobiert,
-  // hinterlässt keine leere Notiz.
-  playerNote = newNote(playerSong);
-  notePersistedText.set(playerNote, '');
-  renderNoteBlock();
-  $('#note-text').focus();
-});
-
-$('#note-text').addEventListener('input', () => {
-  if (!playerNote) return;
-  clearTimeout(noteSaveTimer);
-  noteSaveTimer = setTimeout(() => { saveNote(); }, NOTE_SAVE_DELAY);
-});
-
-// Wer das Feld verlässt, will nicht auf die Tippruhe warten.
-$('#note-text').addEventListener('blur', () => { if (noteSaveTimer) saveNote(); });
-
-async function saveNote() {
-  clearTimeout(noteSaveTimer);
-  noteSaveTimer = null;
-  const note = playerNote;
-  if (!note) return;
-
-  // Das Feld bleibt beim automatischen Speichern offen, auch wenn es leer ist
-  // — sonst verschwindet es unter den Händen, während jemand neu schreibt.
-  // Eine leere Notiz räumt erst flushNote weg (Reiter-/Songwechsel, Wegwischen).
-  const text = $('#note-text').value;
-  note.text = text;
-  note.songTitle = playerSong?.title || note.songTitle;
-  note.updatedAt = new Date().toISOString();
-
-  try {
-    await noteWrite(() => DB.metaPut(note));
-    notePersistedText.set(note, text);
-  } catch (err) {
-    bannerError(t('msg.noteSaveFailed'), 'NOTE-SAVE', err);
+/** Wie commitLyricsNoteText(), für die Notiz. */
+async function commitNoteText(song, text) {
+  const isCurrent = () => playerSong?.id === song.id;
+  let note = isCurrent() ? playerNote : null;
+  if (!note) {
+    await notePending.catch(() => {});
+    note = noteForSong(await DB.metaByType('note').catch(() => []), song);
   }
-}
-
-/**
- * Sichert, was noch offen ist: beim Schließen des Players, Songwechsel,
- * Reiterwechsel und Wegwischen der App. Liest den Text sofort — danach darf
- * der Player längst zu sein. Eine leer gelassene Notiz verschwindet dabei
- * still (kein Dialog), wie beim eigenen Liedtext.
- */
-function flushNote() {
-  const note = playerNote;
-  if (!note) return;
-  const text = $('#note-text').value;
-
   if (!text.trim()) {
-    playerNote = null;
-    clearTimeout(noteSaveTimer);
-    noteSaveTimer = null;
-    renderNoteBlock();
-    noteWrite(() => DB.metaDelete(note.key))
-      .catch((err) => bannerError(t('msg.noteDeleteFailed'), 'NOTE-DELETE', err));
+    if (note) await noteWrite(() => DB.metaDelete(note.key));
+    if (isCurrent()) { playerNote = null; renderNoteBlock(); }
     return;
   }
-  if (text === notePersistedText.get(note) && !noteSaveTimer) return;
-
-  clearTimeout(noteSaveTimer);
-  noteSaveTimer = null;
-  note.text = text;
-  note.updatedAt = new Date().toISOString();
-  const saved = { ...note };
-  noteWrite(() => DB.metaPut(saved))
-    .then(() => notePersistedText.set(note, text))
-    .catch((err) => bannerError(t('msg.noteSaveFailed'), 'NOTE-SAVE', err));
+  const record = { ...(note || newNote(song)) };
+  if (record.text === text && note) return;   // unverändert gespeichert
+  record.text = text;
+  record.songId = song.id;
+  record.songTitle = song.title || record.songTitle;
+  record.updatedAt = new Date().toISOString();
+  await noteWrite(() => DB.metaPut(record));
+  if (isCurrent()) { playerNote = record; renderNoteBlock(); }
 }
 
-// Auf dem Handy endet eine Sitzung selten mit einem Klick: der Bildschirm geht
-// aus oder die App wird weggewischt. Beides ist die letzte Gelegenheit.
-window.addEventListener('pagehide', () => { flushNote(); flushLyricsNote(); });
+function editPlayerNote() {
+  const song = playerSong;
+  if (!song) return;
+  openMarkdownEditor({
+    kind: 'note', song, stored: playerNote?.text || '',
+    onSaved: (value) => commitNoteText(song, value),
+  });
+}
+
+$('#btn-note-add').addEventListener('click', editPlayerNote);
+$('#btn-note-edit').addEventListener('click', editPlayerNote);
+
 // Das Mikrofon darf eine verlassene Seite nicht überleben: ein offener Stream
 // hielte bei Bluetooth-Kopfhörern den Telefonie-Modus (dumpfer Mono-Klang,
 // auch in anderen Apps). Eine laufende Aufnahme wird regulär beendet (der
@@ -16370,9 +17780,6 @@ window.addEventListener('pagehide', () => {
     recStream = null;
   }
   stopLevelMeter();
-});
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') { flushNote(); flushLyricsNote(); }
 });
 
 // Diagnose: die Page-Lifecycle-Ereignisse zeigen, ob der Browser die Seite
@@ -16512,51 +17919,62 @@ async function showPrintSelectionDialog(title, items) {
   });
 }
 
-/** Füllt #print-sheet und ruft den nativen Druckdialog auf. */
+/** Füllt #print-sheet (formatiert, siehe renderMarkdown) und ruft den nativen Druckdialog auf. */
 function printItems(heading, items) {
   const host = $('#print-sheet');
   host.textContent = '';
   host.append(el('h1', { text: heading }));
   for (const item of items) {
-    host.append(el('div', { class: 'print-entry' },
-      el('h2', { text: item.songTitle }),
-      el('div', { class: 'print-text', text: String(item.text).trimEnd() })));
+    const body = el('div', { class: 'print-text md-text' });
+    body.append(renderMarkdown(String(item.text).trimEnd()));
+    host.append(el('div', { class: 'print-entry' }, el('h2', { text: item.songTitle }), body));
   }
   window.print();
 }
 
-/** Baut aus den ausgewählten Einträgen einen menschenlesbaren Klartext. */
-function printableToText(kind, heading, items) {
+/* Maschinenlesbare Art-Kennung des Exports — ein HTML-Kommentar, den jede
+   Markdown-Anzeige verschluckt. Bewusst nicht übersetzt. */
+const PRINTABLE_MD_MARKER = 'chor-app-export';
+const PRINTABLE_OLD_RULE = '='.repeat(40);
+
+/**
+ * Baut aus den ausgewählten Einträgen gültiges, lesbares Markdown: Kennung,
+ * Überschrift, Datum, dann je Song „## Titel“ und darunter der Text (der
+ * ist schon im Liedtext-Format; eine eigene Zeile „## …“ kann er nicht
+ * enthalten, der Serializer maskiert „#“ am Zeilenanfang).
+ */
+function printableToMarkdown(kind, heading, items) {
   const lines = [
-    t('printable.exportHeader').replace('{kind}', kind),
-    heading,
+    `<!-- ${PRINTABLE_MD_MARKER}: ${kind} -->`,
+    `# ${heading}`,
+    '',
     t('printable.exportedOn').replace('{date}', new Date().toLocaleDateString(currentLocale())),
     '',
   ];
   for (const item of items) {
-    lines.push('='.repeat(40), item.songTitle, '='.repeat(40));
-    lines.push(String(item.text).trimEnd(), '');
+    lines.push(`## ${String(item.songTitle).replace(/\s+/g, ' ').trim()}`, '', String(item.text).trimEnd(), '');
   }
   return lines.join('\n');
 }
 
 /**
- * Speichert/verschickt die Auswahl als echte .txt-Datei — zum Weitergeben an
- * einen anderen Computer und dortigen Weiterbearbeiten. Reiner Text statt
- * RTF/OTF, weil das auf jedem Gerät ohne Zusatz-App lesbar und editierbar ist.
+ * Speichert/verschickt die Auswahl als .md-Datei — zum Weitergeben an einen
+ * anderen Computer und dortigen Weiterbearbeiten. Markdown ist reiner Text:
+ * auf jedem Gerät ohne Zusatz-App lesbar und editierbar.
  */
 async function exportPrintableFile(kind, heading, items) {
-  const text = printableToText(kind, heading, items);
+  const text = printableToMarkdown(kind, heading, items);
   const date = new Date().toISOString().slice(0, 10);
   const safeHeading = heading.replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'Export';
-  const fileName = `${safeHeading}-${date}.txt`;
-  const file = new File([text], fileName, { type: 'text/plain;charset=utf-8' });
+  const fileName = `${safeHeading}-${date}.md`;
+  const type = 'text/markdown;charset=utf-8';
+  const file = new File([text], fileName, { type });
 
   if (navigator.canShare?.({ files: [file] })) {
     try { await navigator.share({ files: [file], title: heading }); return; }
     catch (err) { if (err?.name === 'AbortError') return; }
   }
-  downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), fileName);
+  downloadBlob(new Blob([text], { type }), fileName);
 }
 
 async function printFlow(kind, label, heading, readErrorCode) {
@@ -16584,14 +18002,47 @@ const PRINTABLE_IMPORT_MAX_BYTES = 10 * 1024 * 1024;
 const PRINTABLE_IMPORT_MAX_ITEMS = 10000;
 
 /**
- * Liest genau das Klartextformat, das printableToText() erzeugt. Exporte aus
+ * Liest den Export von Notizen/eigenen Liedtexten: das Markdown-Format
+ * (printableToMarkdown) und das ältere Klartextformat mit „=====“-Linien
+ * (dessen Texte sind reiner Text und werden deshalb maskiert). Exporte aus
  * älteren App-Versionen ohne maschinenlesbare Kopfzeile bleiben kompatibel.
+ * → [{ songTitle, text }] im Liedtext-Format; wirft WRONG_KIND,
+ * INVALID_FORMAT oder TOO_MANY_ITEMS.
  */
 function parsePrintableText(text, expectedKind) {
   const normalized = String(text).replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
-  // Die Kopfzeile ist übersetzt (printable.exportHeader) — erkannt wird sie
-  // deshalb in jeder Sprache, sonst fiele die Artprüfung für Dateien aus der
-  // englischen oder polnischen Oberfläche stillschweigend weg.
+  const lines = normalized.split('\n');
+  const items = [];
+  const seenTitles = new Set();
+  const addItem = (songTitle, entryText) => {
+    if (!songTitle || !entryText.trim()) throw new Error('INVALID_FORMAT');
+    const normalizedTitle = normalizeTitle(songTitle);
+    if (seenTitles.has(normalizedTitle)) throw new Error('INVALID_FORMAT');
+    seenTitles.add(normalizedTitle);
+    items.push({ songTitle, text: entryText });
+    if (items.length > PRINTABLE_IMPORT_MAX_ITEMS) throw new Error('TOO_MANY_ITEMS');
+  };
+
+  if (!lines.includes(PRINTABLE_OLD_RULE)) {
+    const marker = normalized.match(/^[ \t]*<!--[ \t]*chor-app-export:[ \t]*(\w+)[ \t]*-->[ \t]*$/m);
+    if (marker && marker[1] !== expectedKind) throw new Error('WRONG_KIND');
+    const headingRe = /^##[ \t]+(.*\S)[ \t]*$/;
+    for (let i = 0; i < lines.length;) {
+      const m = headingRe.exec(lines[i]);
+      if (!m) { i++; continue; }
+      i++;
+      const content = [];
+      while (i < lines.length && !headingRe.test(lines[i])) content.push(lines[i++]);
+      if (content.length && !content[0].trim()) content.shift();   // Leerzeile nach der Überschrift
+      addItem(m[1].trim(), content.join('\n').trimEnd());
+    }
+    if (!items.length) throw new Error('INVALID_FORMAT');
+    return items;
+  }
+
+  // Altes Klartextformat. Die Kopfzeile ist übersetzt (printable.exportHeader)
+  // — erkannt wird sie deshalb in jeder Sprache, sonst fiele die Artprüfung
+  // für Dateien aus der englischen oder polnischen Oberfläche weg.
   const escRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const headers = [...new Set(Object.values(STRINGS).map((lang) => lang['printable.exportHeader']).filter(Boolean))]
     .map((h) => escRe(h).replace(escRe('{kind}'), '(note|lyricsNote)'));
@@ -16599,23 +18050,14 @@ function parsePrintableText(text, expectedKind) {
   const markerKind = marker ? marker.slice(1).find(Boolean) : null;
   if (markerKind && markerKind !== expectedKind) throw new Error('WRONG_KIND');
 
-  const lines = normalized.split('\n');
-  const items = [];
-  const seenTitles = new Set();
   for (let i = 0; i < lines.length;) {
-    if (lines[i] !== '='.repeat(40)) { i++; continue; }
-    if (i + 2 >= lines.length || lines[i + 2] !== '='.repeat(40)) throw new Error('INVALID_FORMAT');
+    if (lines[i] !== PRINTABLE_OLD_RULE) { i++; continue; }
+    if (i + 2 >= lines.length || lines[i + 2] !== PRINTABLE_OLD_RULE) throw new Error('INVALID_FORMAT');
     const songTitle = lines[i + 1].trim();
     i += 3;
     const content = [];
-    while (i < lines.length && lines[i] !== '='.repeat(40)) content.push(lines[i++]);
-    const entryText = content.join('\n').trimEnd();
-    if (!songTitle || !entryText) throw new Error('INVALID_FORMAT');
-    const normalizedTitle = normalizeTitle(songTitle);
-    if (seenTitles.has(normalizedTitle)) throw new Error('INVALID_FORMAT');
-    seenTitles.add(normalizedTitle);
-    items.push({ songTitle, text: entryText });
-    if (items.length > PRINTABLE_IMPORT_MAX_ITEMS) throw new Error('TOO_MANY_ITEMS');
+    while (i < lines.length && lines[i] !== PRINTABLE_OLD_RULE) content.push(lines[i++]);
+    addItem(songTitle, escapeMarkdown(content.join('\n').trimEnd()));
   }
   if (!items.length) throw new Error('INVALID_FORMAT');
   return items;
@@ -19486,15 +20928,8 @@ async function exportSong(song, anchorBtn) {
   }
 }
 
-$('#btn-song-import').addEventListener('click', () => $('#song-import-input').click());
-
-$('#song-import-input').addEventListener('change', async (e) => {
-  const files = [...e.target.files];
-  e.target.value = '';
-  for (const file of files) await importSongPackage(file);
-});
-
-/** Spielt eine Song-Paketdatei ein (siehe buildSongPackageParts). */
+/** Spielt eine Song-Paketdatei ein (siehe buildSongPackageParts). Läuft über
+ *  „Dateien auswählen" in der Import-Ansicht (startFilesImport). */
 async function importSongPackage(file) {
   let data, resolveAudioBase64;
   try {
@@ -19550,31 +20985,11 @@ $('#rec-import-input').addEventListener('change', async (e) => {
   const allFiles = [...e.target.files];
   e.target.value = '';
   if (!allFiles.length) return;
-
-  // Paketdateien (.json, Export eines REC-Pakets) laufen über den
-  // Sicherungs-Import; nur MP3s gehen den Weg einzelner RECs.
-  const packages = allFiles.filter((f) => /\.json$/i.test(f.name) || f.type === 'application/json');
-  const files = allFiles.filter((f) => !packages.includes(f));
-  for (const file of packages) await importRecChainPackage(file);
-  if (!files.length) return;
-
-  let linked = 0, pending = 0, failed = 0;
-  for (const file of files) {
-    try {
-      const { song } = await importRecordingFile(file);
-      if (song) linked++; else pending++;
-    } catch (err) {
-      failed++;
-      console.warn('[rec-import]', file.name, err);
-    }
+  try {
+    await importRecordingFiles(allFiles);
+  } catch (err) {
+    bannerError(t('rec.importError'), 'REC-IMPORT', err);
   }
-
-  await renderImportStats();
-  const parts = [];
-  if (linked) parts.push(tPlural(linked, 'rec.importLinkedOne', 'rec.importLinkedMany'));
-  if (pending) parts.push(tPlural(pending, 'rec.importPendingOne', 'rec.importPendingMany'));
-  if (failed) parts.push(tPlural(failed, 'rec.importFailedOne', 'rec.importFailedMany'));
-  banner(parts.join(', ') + '.', { kind: linked || pending ? 'ok' : 'error' });
 });
 
 /** Spielt eine Paketdatei ein (siehe buildRecChainPackageParts). */
@@ -20150,7 +21565,7 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
       const blob = base64ToBlob(base64, mimeType);
       if (!(await validateImportedMediaBlob(blob, 'audio'))) { discardedRecordings++; continue; }
       const fileKey = newFileKey();
-      const ext = mimeType.includes('mp4') ? 'm4a' : (mimeType.includes('mpeg') ? 'mp3' : 'webm');
+      const ext = audioExtForMime(mimeType);
       const fileRec = await fileRecord(fileKey, blob, `${r.name || 'REC'}.${ext}`);
 
       const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
@@ -20635,7 +22050,7 @@ function runSelfTests() {
   // Zähler statt Handzählung — wächst automatisch mit jeder neuen Prüfung
   // unten mit, statt eine Summe von Hand nachpflegen zu müssen.
   let checks = 0;
-  const printableFixture = printableToText('note', 'Notizen', [
+  const printableFixture = printableToMarkdown('note', 'Notizen', [
     { songTitle: 'Erster Song', text: 'Zeile eins\nZeile zwei' },
     { songTitle: 'Zweiter Song', text: t('notes.another') },
   ]);
@@ -20645,6 +22060,136 @@ function runSelfTests() {
       || parsedPrintable[0].songTitle !== 'Erster Song'
       || parsedPrintable[0].text !== 'Zeile eins\nZeile zwei') {
     failed.push('Notiz-Export müsste sich verlustfrei wieder importieren lassen');
+  }
+  // Liedtext-Format (Markdown-Teilmenge): Parser, Renderer, Serializer, Escapes.
+  checks++;
+  {
+    const runsOf = (line) => parseMdInline(line).map((r) => `${r.f}:${r.text}`).join('|');
+    const inlineCases = [
+      ['**fett**', `${MD_B}:fett`],
+      ['*kursiv* und _auch_', `${MD_I}:kursiv|0: und |${MD_I}:auch`],
+      ['<u>unter</u>', `${MD_U}:unter`],
+      ['***beides***', `${MD_B | MD_I}:beides`],
+      ['<u>**_alle_**</u>', `${MD_B | MD_I | MD_U}:alle`],
+      ['5 * 3 = 15', '0:5 * 3 = 15'],
+      ['**offen', '0:**offen'],
+      ['a ** b **', '0:a ** b **'],
+      ['\\*kein\\* \\_x\\_ \\\\ \\<u>', '0:*kein* _x_ \\ <u>'],
+      ['<b>nein</b> <U>ja</U>', `0:<b>nein</b> |${MD_U}:ja`],
+      ['f***', '0:f***'],
+    ];
+    for (const [src, want] of inlineCases) {
+      if (runsOf(src) !== want) failed.push(`parseMdInline(${JSON.stringify(src)}) = ${runsOf(src)}, erwartet ${want}`);
+    }
+    const blocks = parseMarkdown('Strophe\n\n- a\n* b\n• c\n2. zwei\n7. drei\nEnde');
+    if (blocks.map((b) => b.type).join(',') !== 'p,p,ul,ol,p' || blocks[2].items.length !== 3
+        || blocks[3].start !== 2 || blocks[3].items.length !== 2 || blocks[1].runs.length !== 0) {
+      failed.push('parseMarkdown: Leerzeilen, Listen und Startzahl falsch erkannt');
+    }
+    // Rundreise Text → Editor-DOM → Text (kanonische Schreibweise).
+    const host = document.createElement('div');
+    const roundTrip = (text) => { host.replaceChildren(renderMarkdown(text)); return serializeMdEditor(host); };
+    const canonical = [
+      'Ganz normaler Text\nohne Auszeichnung\n\n\nmit Leerzeilen  und  Leerzeichen ',
+      '**fett** *kursiv* <u>unter</u> **_fk_** <u>**uf**</u> <u>*uk*</u> <u>**_ufk_**</u>',
+      '**fett *fett-kursiv* fett** *k* **_kf_** *k* <u>u **ub** u</u>',
+      '**_x_**_y_ **a_b_**_c_ _a_**b**_c_\\*\\**d*',
+      '- eins\n- **zwei**\n\n2. Start bei zwei\n3. weiter',
+      '\\- kein Punkt\n1\\. keine Liste\n\\# keine Überschrift\n\\• auch nicht',
+      '5 \\* 3 = 15, f\\*\\*\\*, a\\_b\\_c, C:\\\\Pfad, \\<u>kein Tag\\</u>',
+      '<script>alert(1)</script> <img src=x onerror=alert(2)>',
+      '',
+    ];
+    for (const text of canonical) {
+      const got = roundTrip(text);
+      if (got !== text) failed.push(`Editor-Rundreise: ${JSON.stringify(text)} → ${JSON.stringify(got)}`);
+    }
+    host.replaceChildren(renderMarkdown('<script>alert(1)</script> <img src=x onerror=alert(2)>'));
+    if (host.querySelector('script, img') || !host.textContent.includes('<script>')) {
+      failed.push('renderMarkdown: HTML im Text muss Text bleiben');
+    }
+    host.replaceChildren(renderMarkdown('2. b\n3. c'));
+    if (host.querySelector('ol')?.getAttribute('start') !== '2') failed.push('renderMarkdown: <ol start> fehlt');
+    // Andere Schreibweisen lesen sich gleich und werden kanonisch geschrieben.
+    const variants = [['_k_ * p', '*k* \\* p'], ['*k **kf** k*', '*k* **_kf_** *k*'], ['***fk***', '**_fk_**'], ['* a\n• b', '- a\n- b'], ['4. a\n9. b', '4. a\n5. b'], ['**x **', '\\*\\*x \\*\\*']];
+    for (const [src, want] of variants) {
+      if (canonicalMarkdown(src) !== want) failed.push(`canonicalMarkdown(${JSON.stringify(src)}) = ${JSON.stringify(canonicalMarkdown(src))}`);
+    }
+    // Was Browser beim Bearbeiten erzeugen (fester Testtext, kein Nutzerinhalt).
+    const tpl = document.createElement('template');
+    const fromHtml = (html) => { tpl.innerHTML = html; return serializeMdEditor(tpl.content); };
+    const domCases = [
+      ['erste<div>zweite</div><div><br></div><div>vierte<br></div>', 'erste\nzweite\n\nvierte'],
+      ['<p>a<br>b<br><br></p><p>c</p>', 'a\nb\n\nc'],
+      ['<strong>f</strong><em>k</em><span style="font-weight:700">s</span><span style="font-style:italic">t</span><span style="text-decoration:underline">u</span>',
+        '**f**_k_**s**_t_<u>u</u>'],
+      ['<b>a <span style="font-weight:normal">b</span> c</b>', '**a** b **c**'],
+      ['<b> fett </b>x', ' **fett** x'],
+      ['<ol start="3"><li>a</li><li><br></li></ol><ul><li><i>b</i></li></ul>', '3. a\n4. \n- *b*'],
+      ['<div><font color="red">rot</font> <a href="#">Link</a></div><table><tr><td>Zelle</td></tr></table>', 'rot Link\nZelle'],
+      ['<br>', ''],
+      ['- <b>x</b>', '\\- **x**'],
+    ];
+    for (const [html, want] of domCases) {
+      const got = fromHtml(html);
+      if (got !== want) failed.push(`serializeMdEditor(${JSON.stringify(html)}) = ${JSON.stringify(got)}, erwartet ${JSON.stringify(want)}`);
+    }
+    // Zufallsrundreise (fester Startwert): beliebige Zeichen mit beliebiger
+    // Formatierung → Text → wieder dieselben Zeichen; nur Leerraum am Rand
+    // einer Formatierung darf sie verlieren.
+    {
+      let seed = 20261205;
+      const rnd = (k) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return Math.floor((seed / 4294967296) * k); };
+      const alphabet = ['a', 'b', ' ', '*', '_', '\\', '<', 'u', '>', '/', '-', '1', '.', '#', '•'];
+      let bad = null;
+      for (let iter = 0; iter < 3000 && !bad; iter++) {
+        const chars = [];
+        let f = rnd(8);
+        for (let k = 1 + rnd(16); k > 0; k--) { if (!rnd(3)) f = rnd(8); chars.push([alphabet[rnd(alphabet.length)], f]); }
+        const md = mdSerializeChars(chars);
+        const back = parseMdInline(md).flatMap((r) => [...r.text].map((c) => [c, r.f]));
+        if (back.length !== chars.length || back.some(([c, g], k) => c !== chars[k][0] || (!/\s/.test(c) && g !== chars[k][1]))) bad = md;
+      }
+      if (bad !== null) failed.push(`Markdown-Zufallsrundreise: ${JSON.stringify(bad)} liest sich anders`);
+    }
+    // Escape: Fremdtext bleibt exakt dieser Text, Altbestand ohne Sonderzeichen unverändert.
+    for (const plain of ['f*** you', '- Strophe\n1. Mal\n# 3\n• x\n\\ <u>', 'Ganz normaler Text\n\nzwei Strophen']) {
+      const md = escapeMarkdown(plain);
+      host.replaceChildren(renderMarkdown(md));
+      const shown = [...host.children].map((d) => d.textContent).join('\n');
+      if (shown !== plain || host.querySelector('b, i, u, ul, ol')) failed.push(`escapeMarkdown(${JSON.stringify(plain)}) → ${JSON.stringify(md)}`);
+    }
+    if (escapeMarkdown('Ganz normaler Text\n\nzwei Strophen') !== 'Ganz normaler Text\n\nzwei Strophen') {
+      failed.push('escapeMarkdown darf Text ohne Sonderzeichen nicht verändern');
+    }
+  }
+  // Export/Import von Notizen und eigenen Liedtexten: neues Markdown und altes Klartextformat.
+  checks++;
+  {
+    const items = [
+      { songTitle: 'Lied A', text: '**fett**\n\n- Punkt\n\\## keine Überschrift\n2. ab zwei' },
+      { songTitle: 'Lied B', text: '\nmit Leerzeile vorn' },
+    ];
+    const md = printableToMarkdown('lyricsNote', 'Eigene Liedtexte', items);
+    const back = parsePrintableText(md, 'lyricsNote');
+    if (!md.startsWith('<!-- chor-app-export: lyricsNote -->\n# ') || back.length !== 2
+        || back[0].text !== items[0].text || back[1].text !== items[1].text || back[1].songTitle !== 'Lied B') {
+      failed.push('Markdown-Export müsste sich verlustfrei wieder importieren lassen');
+    }
+    try { parsePrintableText(md, 'note'); failed.push('Markdown-Export: falsche Art müsste abgelehnt werden'); }
+    catch (err) { if (err.message !== 'WRONG_KIND') failed.push('Markdown-Export: falsche Art nicht eindeutig erkannt'); }
+    const foreign = parsePrintableText('# Meine Notizen\n\nVorspann\n\n## Song X\nText *x*\n\n### Unterpunkt\n## Song Y\n\n- a\n', 'note');
+    if (foreign.length !== 2 || foreign[0].text !== 'Text *x*\n\n### Unterpunkt' || foreign[1].text !== '- a') {
+      failed.push('Fremde Markdown-Datei müsste nach „## Titel“ gelesen werden');
+    }
+    const rule = '='.repeat(40);
+    const old = `${STRINGS.en['printable.exportHeader'].replace('{kind}', 'note')}\nNotes\n\n${rule}\nAlter Song\n${rule}\n5 * 3\n- kein Punkt\n`;
+    const oldBack = parsePrintableText(old, 'note');
+    if (oldBack.length !== 1 || oldBack[0].songTitle !== 'Alter Song' || oldBack[0].text !== '5 \\* 3\n\\- kein Punkt') {
+      failed.push('Altes .txt-Exportformat müsste gelesen und maskiert werden');
+    }
+    try { parsePrintableText(old, 'lyricsNote'); failed.push('Altes Format: falsche Art müsste abgelehnt werden'); }
+    catch (err) { if (err.message !== 'WRONG_KIND') failed.push('Altes Format: falsche Art nicht eindeutig erkannt'); }
   }
   // LRCLIB: Zeitmarken raus, Dubletten/Instrumentals/Unbrauchbares weg.
   checks++;
@@ -20684,18 +22229,18 @@ function runSelfTests() {
     if (!b.stale) failed.push('latestRuns: invalidate() müsste auch den neuesten Lauf veralten lassen');
   }
   // ReDoS-Regression (SEC-FILE-9): String(...).replace(/\s+$/, '') war für
-  // sehr viel abschließenden Leerraum quadratisch — printableToText() nutzt
-  // jetzt trimEnd(). Laufzeitschutz statt Zeitmessung, siehe oben.
+  // sehr viel abschließenden Leerraum quadratisch — printableToMarkdown()
+  // nutzt jetzt trimEnd(). Laufzeitschutz statt Zeitmessung, siehe oben.
   checks++;
   const trimStart = Date.now();
-  const trimmedExport = printableToText('note', 'Notizen', [
+  const trimmedExport = printableToMarkdown('note', 'Notizen', [
     { songTitle: 'Song', text: 'Text' + ' '.repeat(200000) },
   ]);
   if (Date.now() - trimStart > 2000) {
-    failed.push('printableToText mit sehr viel Leerraum am Ende dauert zu lange (ReDoS?)');
+    failed.push('printableToMarkdown mit sehr viel Leerraum am Ende dauert zu lange (ReDoS?)');
   }
   if (trimmedExport.includes('Text' + ' '.repeat(200000))) {
-    failed.push('printableToText müsste abschließenden Leerraum entfernen (trimEnd)');
+    failed.push('printableToMarkdown müsste abschließenden Leerraum entfernen (trimEnd)');
   }
   checks++;
   try {
@@ -21689,6 +23234,159 @@ function runSelfTests() {
     ];
     if (validateFolderImportSelection(files) !== null) {
       failed.push('validateFolderImportSelection: ein normaler Ordnerimport müsste durchgehen');
+    }
+  }
+  // Lose Dateien haben keinen webkitRelativePath — der Name zählt.
+  checks++;
+  if (validateFolderImportSelection([{ size: 1, name: 'a'.repeat(IMPORT_MAX_PATH_LENGTH + 1) }]) === null
+      || validateImportSelection([{ size: 10, path: 'Blaue Augen SOP.m4a' }]) !== null) {
+    failed.push('validateImportSelection: lose Dateien werden nicht über ihren Namen geprüft');
+  }
+
+  // „Dateien auswählen": Sortierung nach Art (Teil A der Import-Neuordnung).
+  checks++;
+  {
+    const sel = classifyImportFiles([
+      { name: 'Chor.ZIP' }, { name: 'Song.json' }, { name: 'A SOP.m4a' }, { name: 'B.wav' },
+      { name: 'Noten.pdf' }, { name: 'ohne-endung', type: 'audio/mpeg' }, { name: 'paket', type: 'application/json' },
+      { name: 'x', type: 'application/zip' }, { name: 'liesmich.txt', type: 'text/plain' },
+    ]);
+    const names = (list) => list.map((f) => f.name).join('|');
+    if (names(sel.zips) !== 'Chor.ZIP|x' || names(sel.packages) !== 'Song.json|paket'
+        || names(sel.audio) !== 'A SOP.m4a|B.wav|ohne-endung' || names(sel.unknown) !== 'Noten.pdf|liesmich.txt') {
+      failed.push(`classifyImportFiles: ${JSON.stringify({ z: names(sel.zips), p: names(sel.packages), a: names(sel.audio), u: names(sel.unknown) })}`);
+    }
+  }
+
+  // Titelvorschlag für lose Audiodateien: Stimmkürzel weg, Schreibweise bleibt.
+  {
+    const titleCases = [
+      ['Testlied SOP.m4a', 'Testlied'],
+      ['Blaue_Augen_Full_Mix.mp3', 'Blaue Augen'],
+      ['Rock & Roll ALT.wav', 'Rock & Roll'],
+      ['Don\'t Stop Me Now - Tenor 1.mp3', 'Don\'t Stop Me Now'],
+      ['Neue Aufnahme 12.m4a', 'Neue Aufnahme 12'],
+      ['Alt wie ein Baum.mp3', 'Alt wie ein Baum'],
+      ['Alt wie ein Baum ALT.mp3', 'Alt wie ein Baum'],
+      ['ÄRGER bass.m4a', 'ÄRGER'],
+      ['SOP.m4a', ''],
+    ];
+    for (const [file, want] of titleCases) {
+      checks++;
+      const got = looseAudioTitle(file);
+      if (got !== want) failed.push(`looseAudioTitle("${file}") = "${got}", erwartet "${want}"`);
+    }
+    const suggestCases = [
+      [['Testlied SOP.m4a', 'Testlied ALT.m4a'], 'Testlied'],
+      [['blaue augen SOP.mp3', 'Blaue Augen ALT.mp3', 'Blaue Augen TEN.mp3', 'Probe.mp3'], 'blaue augen'],
+      [['SOP.m4a', 'ALT.m4a'], 'SOP'],
+      [['Probe.m4a'], 'Probe'],
+    ];
+    for (const [files, want] of suggestCases) {
+      checks++;
+      const got = suggestSongTitleFromFiles(files);
+      if (got !== want) failed.push(`suggestSongTitleFromFiles(${JSON.stringify(files)}) = "${got}", erwartet "${want}"`);
+    }
+  }
+
+  // „Aufnahmen importieren" (Teil B der Import-Neuordnung): Endungen,
+  // Komprimier-Auslöser, WAV-Formate, REC-Dateinamen, Songvorschlag.
+  {
+    const extCases = [
+      ['audio/mp4', 'm4a'], ['audio/mp4;codecs=mp4a.40.2', 'm4a'], ['audio/x-m4a', 'm4a'],
+      ['audio/mpeg', 'mp3'], ['audio/wav', 'wav'], ['audio/x-wav', 'wav'], ['audio/wave', 'wav'],
+      ['audio/aac', 'aac'], ['audio/ogg;codecs=opus', 'ogg'], ['audio/webm;codecs=opus', 'webm'],
+      ['audio/flac', 'flac'], ['', 'webm'], [undefined, 'webm'],
+    ];
+    for (const [mime, want] of extCases) {
+      checks++;
+      if (audioExtForMime(mime) !== want) failed.push(`audioExtForMime(${JSON.stringify(mime)}) = "${audioExtForMime(mime)}", erwartet "${want}"`);
+    }
+    const importExtCases = [
+      [{ name: 'Probe.MP3' }, 'mp3'], [{ name: 'Neue Aufnahme 12.m4a' }, 'm4a'], [{ name: 'x.aac' }, 'aac'],
+      [{ name: 'Gross.WAV' }, 'wav'], [{ name: 'x.ogg' }, null], [{ name: 'x.webm' }, 'webm'], [{ name: 'ohne', type: 'audio/webm' }, 'webm'], [{ name: 'Paket.json' }, null],
+      [{ name: 'ohne', type: 'audio/x-m4a' }, 'm4a'], [{ name: 'ohne', type: 'audio/wav' }, 'wav'], [{ name: 'ohne', type: 'audio/ogg' }, null],
+      [{ name: 'x.flac', type: 'audio/mpeg' }, null],
+    ];
+    for (const [file, want] of importExtCases) {
+      checks++;
+      if (recImportExt(file) !== want) failed.push(`recImportExt(${JSON.stringify(file)}) = ${JSON.stringify(recImportExt(file))}, erwartet ${JSON.stringify(want)}`);
+    }
+
+    const MB = 1024 * 1024;
+    const offerCases = [
+      [{ size: 26460078, durationSec: 150 }, true],          // WAV 16 Bit Stereo, 2:30
+      [{ size: 9.5 * MB, durationSec: 50 }, false],           // hohe Rate, aber unter 10 MB
+      [{ size: 12 * MB, durationSec: 750 }, false],           // groß, aber schon AAC (~134 kbit/s)
+      [{ size: 12 * MB, durationSec: 0 }, false],             // Dauer unbekannt
+      [{ size: 13000000, durationSec: 520 }, false],          // genau 200 kbit/s
+      [{ size: 13000000, durationSec: 515 }, true],           // knapp darüber
+    ];
+    for (const [input, want] of offerCases) {
+      checks++;
+      if (shouldOfferRecCompression(input) !== want) failed.push(`shouldOfferRecCompression(${JSON.stringify(input)}) müsste ${want} sein`);
+    }
+    checks++;
+    if (estimateMp3Bytes(150) !== 2400000 || estimateMp3Bytes(0) !== 0 || estimateMp3Bytes(NaN) !== 0 || estimateMp3Bytes(10, 64) !== 80000) {
+      failed.push('estimateMp3Bytes: Dauer × kbit/s stimmt nicht');
+    }
+    checks++;
+    if (!recDecodeFits(60, 2) || recDecodeFits(3600, 2) || recDecodeFits(0, 1) || !recDecodeFits(3000, 1)
+        || recDecodeFits(3100, 1) || recDecodeFits(1600, 0) !== recDecodeFits(1600, 2)) {
+      failed.push('recDecodeFits: Grenze REC_EXPORT_MAX_PCM_BYTES falsch angewandt');
+    }
+
+    const fmt = (sampleFormat, bits, channels, sampleRate = 44100, blockAlign = channels * bits / 8) =>
+      ({ sampleFormat, bitsPerSample: bits, channels, sampleRate, blockAlign });
+    const streamCases = [
+      [fmt('int', 16, 2), true], [fmt('int', 24, 2, 48000), true], [fmt('float', 32, 1), true], [fmt('int', 16, 1, 8000), true],
+      [fmt('int', 8, 1), false], [fmt('int', 32, 2), false], [fmt('float', 64, 1), false], [fmt(null, 16, 2), false],
+      [fmt('int', 16, 2, 96000), false], [fmt('int', 16, 2, 37800), false], [fmt('int', 16, 6), false],
+      [fmt('int', 24, 2, 48000, 8), false], [null, false],
+    ];
+    for (const [input, want] of streamCases) {
+      checks++;
+      if (wavStreamable(input) !== want) failed.push(`wavStreamable(${JSON.stringify(input)}) müsste ${want} sein`);
+    }
+    checks++;
+    {
+      const view = new DataView(new Uint8Array([0x00, 0x00, 0x80, 0xFF, 0xFF, 0x7F, 0x00, 0x34, 0x12]).buffer);
+      const r24 = wavSampleReader(fmt('int', 24, 1));
+      const fview = new DataView(new Float32Array([1.5, -1, 0.5, NaN]).buffer);
+      const rf = wavSampleReader(fmt('float', 32, 1));
+      const got = [r24(view, 0), r24(view, 3), r24(view, 6), rf(fview, 0), rf(fview, 4), Math.round(rf(fview, 8)), rf(fview, 12)];
+      if (JSON.stringify(got) !== JSON.stringify([-32768, 32767, 0x1234, 32767, -32768, 16384, 0])) {
+        failed.push(`wavSampleReader: ${JSON.stringify(got)}`);
+      }
+    }
+
+    checks++;
+    {
+      const base = recFileBaseName({ songTitle: 'Blaue Augen', voice: 'SOP', name: 'Probe 1' });
+      const parsed = parseRecExportName(base);
+      const noVoice = parseRecExportName(recFileBaseName({ songTitle: 'Blaue Augen', voice: null, name: 'Take' }));
+      const legacy = parseRecExportName('REC · Blaue Augen · Alt · Take · 2024-05-01');
+      if (parsed?.songTitle !== 'Blaue Augen' || parsed.voice !== 'SOP' || parsed.name !== 'Probe 1'
+          || noVoice?.voice !== '' || legacy?.voice !== 'ALT' || legacy.dateIso !== '2024-05-01'
+          || parseRecExportName('Neue Aufnahme 12') !== null || parseRecExportName('REC_nur_drei') !== null) {
+        failed.push(`parseRecExportName: ${JSON.stringify({ parsed, noVoice, legacy })}`);
+      }
+    }
+
+    const songs = [{ title: 'Blaue Augen' }, { title: 'Augen' }, { title: 'Testlied' }, { title: 'Ja' }, { title: 'Ärger' }];
+    const matchCases = [
+      [['Blaue_Augen_Probe.m4a'], 'Blaue Augen'],
+      [['Neue Aufnahme 12.m4a'], null],
+      [['Testlied Probe.m4a', 'Blaue Augen.wav', 'Testlied 2.m4a'], 'Testlied'],
+      [['Ja.m4a'], null],
+      [['Testliedchen.m4a'], null],
+      [['Neue Aufnahme 3.m4a', 'Testlied'], 'Testlied'],
+      [['aerger alt.mp3'], 'Ärger'],
+    ];
+    for (const [names, want] of matchCases) {
+      checks++;
+      const got = bestSongMatchForFiles(names, songs)?.title ?? null;
+      if (got !== want) failed.push(`bestSongMatchForFiles(${JSON.stringify(names)}) = ${JSON.stringify(got)}, erwartet ${JSON.stringify(want)}`);
     }
   }
 
@@ -22784,6 +24482,155 @@ async function runAsyncSelfTests({ mutateSettings = true } = {}) {
     if (reservedBitrate !== null) failed.push(`MP3-Header: reservierter Bitrate-Index müsste null ergeben (${JSON.stringify(reservedBitrate)})`);
     const reservedRate = await inspectNormalizationMetadata(mp3Blob([0xff, 0xfb, 0x9c, 0x00]));
     if (reservedRate !== null) failed.push(`MP3-Header: reservierter Sampling-Rate-Index müsste null ergeben (${JSON.stringify(reservedRate)})`);
+  }
+
+  // MP4/M4A-Kopfdaten (inspectMp4Metadata): Boxen statt MP3-Raten. Früher
+  // fand die MP3-Suche in einer m4a Zufallstreffer in den Audiodaten — das
+  // mdat hier enthält deshalb absichtlich MP3-artige Bytes (MPEG-1 44,1 kHz
+  // Stereo), und der Sample-Entry nennt bewusst falsche Werte (32 kHz
+  // Stereo), damit sichtbar wird, dass die esds/alac-Angaben gelten.
+  {
+    const u32 = (n) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+    const u16 = (n) => [(n >> 8) & 255, n & 255];
+    const ascii = (s) => [...s].map((ch) => ch.charCodeAt(0));
+    const box = (type, ...parts) => { const body = parts.flat(Infinity); return [...u32(8 + body.length), ...ascii(type), ...body]; };
+    const fullBox = (type, ...parts) => box(type, [0, 0, 0, 0], ...parts);
+    const bits = (fields) => {
+      const out = []; let cur = 0, n = 0;
+      for (const [v, w] of fields) {
+        for (let i = w - 1; i >= 0; i--) {
+          cur = (cur << 1) | (Math.floor(v / 2 ** i) & 1);
+          if (++n === 8) { out.push(cur); cur = 0; n = 0; }
+        }
+      }
+      if (n) out.push(cur << (8 - n));
+      return out;
+    };
+    const esds = (asc) => {
+      const dsi = [0x05, asc.length, ...asc];
+      const dcd = [0x04, 13 + dsi.length, 0x40, 0x15, 0, 0, 0, ...u32(128000), ...u32(128000), ...dsi];
+      return fullBox('esds', [0x03, 3 + dcd.length + 3, ...u16(1), 0x00, ...dcd, 0x06, 0x01, 0x02]);
+    };
+    const entry = (codec, ...children) => box(codec, [0, 0, 0, 0, 0, 0], u16(1), u16(0), [0, 0, 0, 0, 0, 0],
+      u16(2), u16(16), [0, 0, 0, 0], u32(32000 * 65536), ...children);
+    const moov = (sampleEntry, handler = 'soun') => box('moov', box('trak', box('mdia',
+      fullBox('hdlr', [0, 0, 0, 0], ascii(handler), new Array(12).fill(0), [0]),
+      box('minf', box('stbl', fullBox('stsd', u32(1), sampleEntry), fullBox('stts', u32(0)))))));
+    const ftyp = box('ftyp', ascii('M4A '), u32(0), ascii('isomM4A '));
+    const mdat = box('mdat', Array.from({ length: 64 }, () => [0xff, 0xfb, 0x90, 0x00]));
+    const asBlob = (bytes) => new Blob([new Uint8Array(bytes)]);
+    const expectMeta = async (label, bytes, want) => {
+      let got;
+      try { got = await inspectNormalizationMetadata(asBlob(bytes)); } catch (err) { got = `wirft ${err?.message}`; }
+      const ok = want === null ? got === null
+        : got?.sampleRate === want.sampleRate && got?.channelCount === want.channelCount && got?.codec === want.codec;
+      if (!ok) failed.push(`MP4-Kopfdaten: ${label} → ${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
+    };
+    const lcMono = esds(bits([[2, 5], [4, 4], [1, 4]]));            // AAC-LC, 44,1 kHz, Mono
+    const lcStereo22 = esds(bits([[2, 5], [7, 4], [2, 4]]));        // AAC-LC, 22,05 kHz, Stereo
+    const heAac = esds(bits([[5, 5], [6, 4], [2, 4], [3, 4], [2, 5]]));  // SBR: 24 → 48 kHz
+    const heAacV2 = esds(bits([[29, 5], [7, 4], [1, 4], [4, 4], [2, 5]])); // PS: 22,05 → 44,1 kHz, Mono → Stereo
+    const heNoExt = esds(bits([[5, 5], [6, 4], [1, 4]]));             // SBR ohne Erweiterungsrate: verdoppeln
+    const alacCfg = fullBox('alac', u32(4096), [0, 16, 40, 10, 14, 1], u16(255), u32(0), u32(0), u32(44100));
+
+    await expectMeta('AAC-LC Mono, moov vorne', [...ftyp, ...moov(entry('mp4a', lcMono)), ...mdat],
+      { sampleRate: 44100, channelCount: 1, codec: 'mp4a' });
+    const lcBack = [...ftyp, ...mdat, ...moov(entry('mp4a', lcStereo22))];
+    await expectMeta('AAC-LC Stereo, moov hinten', lcBack, { sampleRate: 22050, channelCount: 2, codec: 'mp4a' });
+    await expectMeta('HE-AAC (SBR)', [...ftyp, ...mdat, ...moov(entry('mp4a', heAac))],
+      { sampleRate: 48000, channelCount: 2, codec: 'mp4a' });
+    await expectMeta('HE-AAC v2 (PS)', [...ftyp, ...moov(entry('mp4a', heAacV2)), ...mdat],
+      { sampleRate: 44100, channelCount: 2, codec: 'mp4a' });
+    await expectMeta('HE-AAC ohne Erweiterungsrate', [...ftyp, ...moov(entry('mp4a', heNoExt)), ...mdat],
+      { sampleRate: 48000, channelCount: 1, codec: 'mp4a' });
+    await expectMeta('Apple Lossless', [...ftyp, ...mdat, ...moov(entry('alac', alacCfg))],
+      { sampleRate: 44100, channelCount: 1, codec: 'alac' });
+    await expectMeta('QuickTime-wave-Box', [...ftyp, ...moov(entry('mp4a', box('wave', box('frma', ascii('mp4a')), lcMono))), ...mdat],
+      { sampleRate: 44100, channelCount: 1, codec: 'mp4a' });
+    // 64-Bit-Größe (size = 1) vor der moov-Box.
+    const mdat64 = [...u32(1), ...ascii('mdat'), ...u32(0), ...u32(16 + 256), ...mdat.slice(8)];
+    await expectMeta('mdat mit 64-Bit-Größe', [...ftyp, ...mdat64, ...moov(entry('mp4a', lcMono))],
+      { sampleRate: 44100, channelCount: 1, codec: 'mp4a' });
+    // Der bisherige Fehltreffer: keine moov-Box, nur MP3-artige Bytes im mdat.
+    await expectMeta('ohne moov (MP3-artiges mdat)', [...ftyp, ...mdat], null);
+    await expectMeta('nur Videospur', [...ftyp, ...moov(entry('mp4a', lcMono), 'vide'), ...mdat], null);
+    // Abgeschnitten: mitten in der esds-Box, mitten im moov-Kopf, mitten im mdat.
+    await expectMeta('abgeschnitten in esds', lcBack.slice(0, lcBack.length - 24), null);
+    await expectMeta('abgeschnitten im moov-Kopf', lcBack.slice(0, ftyp.length + mdat.length + 12), null);
+    await expectMeta('abgeschnitten im mdat', [...ftyp, ...mdat].slice(0, ftyp.length + 40), null);
+    // Unmögliche Größen dürfen weder werfen noch hängen.
+    await expectMeta('Boxgröße 4', [...ftyp, ...u32(4), ...ascii('free'), ...moov(entry('mp4a', lcMono))], null);
+    await expectMeta('mdat bis zum Ende (Größe 0)', [...ftyp, ...u32(0), ...ascii('mdat'), 1, 2, 3, 4], null);
+
+    // Andere erkannte Container fallen nie auf die MP3-Suche zurück.
+    const flac = [...ascii('fLaC'), 0x80, 0, 0, 34, ...u16(4096), ...u16(4096), 0, 0, 0, 0, 0, 0,
+      ...bits([[22050, 20], [1, 3], [15, 5], [0, 4]]), 0, 0, 0, 0, ...new Array(16).fill(0)];
+    await expectMeta('FLAC', flac, { sampleRate: 22050, channelCount: 2, codec: 'flac' });
+    const opusHead = [...ascii('OpusHead'), 1, 2, 0x38, 0x01, 0x80, 0xbb, 0, 0, 0, 0, 0];
+    const ogg = [...ascii('OggS'), 0, 2, ...new Array(20).fill(0), 1, opusHead.length, ...opusHead];
+    await expectMeta('Ogg/Opus', ogg, { sampleRate: 48000, channelCount: 2, codec: 'opus' });
+    await expectMeta('WebM mit MP3-artigen Bytes', [0x1a, 0x45, 0xdf, 0xa3, ...mdat], null);
+    await expectMeta('ADTS-AAC', [0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc, ...mdat], { sampleRate: 44100, channelCount: 2, codec: 'aac' });
+    const wavMeta = await inspectNormalizationMetadata(testMakeWavBlob({ sampleRate: 8000, channels: 2 }));
+    if (wavMeta?.sampleRate !== 8000 || wavMeta?.channelCount !== 2) failed.push(`WAV-Kopfdaten: ${JSON.stringify(wavMeta)}`);
+    // Der Codec gehört nicht in den Track (rememberDuration übernimmt jeden Schlüssel).
+    const trackMeta = normalizationTrackMetadata({ sampleRate: 44100, channelCount: 1, codec: 'alac' });
+    if ('codec' in trackMeta || trackMeta.sampleRate !== 44100 || trackMeta.channelCount !== 1) {
+      failed.push(`normalizationTrackMetadata: ${JSON.stringify(trackMeta)}`);
+    }
+  }
+
+  // „Aufnahmen importieren": WAV stückweise zu MP3 — 16/24 Bit Ganzzahl und
+  // 32 Bit Float, Mono bleibt Mono, Rate bleibt erhalten (kein decodeAudioData).
+  try {
+    await ensureLameLoaded();
+    const makeWav = ({ format, bits, channels, sampleRate, seconds = 0.5 }) => {
+      const frames = Math.round(sampleRate * seconds);
+      const blockAlign = channels * bits / 8;
+      const dataSize = frames * blockAlign;
+      const view = new DataView(new ArrayBuffer(44 + dataSize));
+      const str = (o, x) => { for (let i = 0; i < x.length; i++) view.setUint8(o + i, x.charCodeAt(i)); };
+      str(0, 'RIFF'); view.setUint32(4, 36 + dataSize, true); str(8, 'WAVE');
+      str(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, format, true);
+      view.setUint16(22, channels, true); view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * blockAlign, true); view.setUint16(32, blockAlign, true); view.setUint16(34, bits, true);
+      str(36, 'data'); view.setUint32(40, dataSize, true);
+      let p = 44;
+      for (let i = 0; i < frames; i++) {
+        const v = Math.sin(i / 10) * 0.3;
+        for (let c = 0; c < channels; c++) {
+          if (format === 3) view.setFloat32(p, v, true);
+          else if (bits === 24) { const x = Math.round(v * 8388607); view.setUint8(p, x & 0xFF); view.setUint8(p + 1, (x >> 8) & 0xFF); view.setInt8(p + 2, x >> 16); }
+          else view.setInt16(p, Math.round(v * 32767), true);
+          p += bits / 8;
+        }
+      }
+      return new Blob([view.buffer], { type: 'audio/wav' });
+    };
+    const wavCases = [
+      { label: '16 Bit Stereo 44,1 kHz', format: 1, bits: 16, channels: 2, sampleRate: 44100 },
+      { label: '24 Bit Stereo 48 kHz', format: 1, bits: 24, channels: 2, sampleRate: 48000 },
+      { label: '32 Bit Float Mono 22,05 kHz', format: 3, bits: 32, channels: 1, sampleRate: 22050 },
+    ];
+    for (const c of wavCases) {
+      const wav = makeWav(c);
+      const layout = await readWavLayout(wav);
+      if (!layout || !wavStreamable(layout.fmt)) { failed.push(`WAV→MP3 ${c.label}: nicht als stückweise kodierbar erkannt`); continue; }
+      let lastProgress = 0;
+      const mp3 = await encodeWavToMp3(wav, layout, REC_COMPRESS_KBPS, (f) => { lastProgress = f; });
+      const meta = await inspectNormalizationMetadata(mp3);
+      // 0,5 s bei 128 kbit/s ≈ 8 KB (plus Encoder-Vor-/Nachlauf).
+      if (mp3.type !== 'audio/mpeg' || meta?.codec !== 'mp3' || meta.sampleRate !== c.sampleRate
+          || meta.channelCount !== c.channels || mp3.size < 4000 || mp3.size > 16000 || lastProgress !== 1) {
+        failed.push(`WAV→MP3 ${c.label}: ${JSON.stringify({ type: mp3.type, size: mp3.size, meta, lastProgress })}`);
+      }
+    }
+    let emptyThrew = false;
+    try { await encodeWavToMp3(makeWav({ format: 1, bits: 16, channels: 1, sampleRate: 8000, seconds: 0 }), { fmt: { sampleFormat: 'int', bitsPerSample: 16, channels: 1, sampleRate: 8000, blockAlign: 2 }, dataOffset: 44, dataSize: 0 }); }
+    catch { emptyThrew = true; }
+    if (!emptyThrew) failed.push('WAV→MP3: eine WAV ohne Audiodaten müsste abgelehnt werden');
+  } catch (err) {
+    failed.push(`WAV→MP3: unerwarteter Fehler ${err?.message}`);
   }
 
   if (mutateSettings) {

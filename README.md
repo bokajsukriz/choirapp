@@ -23,7 +23,9 @@ Alles bleibt auf dem Gerät:
 
 - **IndexedDB (`chor-app`)** — Songs, Aufnahmen, Loops, Notizen, eigene
   Liedtexte, Setlisten und Einstellungen, jeweils in den Stores `files`
-  (Audio-/PDF-Bytes) und `meta` (alles Übrige). Dazu im Store `meta`: das
+  (Audio-/PDF-Bytes) und `meta` (alles Übrige). Dazu im Store `meta`: der
+  Entwurf eines gerade bearbeiteten Liedtexts bzw. einer Notiz
+  (`editorDraft`, siehe [Liedtext und Notizen](#liedtext-und-notizen)), das
   Stimmprofil fürs Üben (`settings.voiceProfile`), die Stände der Tools
   (Typ `toolState`) und der Übe-Fortschritt (Datensatz `progress`: nur
   Tagesaggregate der letzten 180 Tage, die letzten Aufgaben je Bereich für
@@ -80,10 +82,12 @@ Menü mit zwei Wegen:
   drei Zeilen. Passt keiner, zeigt „Weitere Treffer“ am Listenende erst die
   übrigen schon geladenen (LRCLIB liefert bis zu 20 je Suche), dann — falls
   bisher mit Interpret gesucht wurde — einmal die Suche nur nach dem Titel;
-  danach wird der Knopf zu „Bei Google suchen“. Der gewählte Text wird zum
-  **eigenen Liedtext** und öffnet sich zum Prüfen; ein vorhandener eigener
-  Text wird nur nach Rückfrage ersetzt, die offizielle Fassung aus dem Import
-  nie angefasst. Vor dem ersten Abruf weist ein Dialog darauf hin, was
+  danach wird der Knopf zu „Bei Google suchen“. Der gewählte Text wird
+  maskiert (`escapeMarkdown()`, damit z. B. zensierte „f***“ nicht als
+  Kursivschrift gelesen werden) und öffnet sich im
+  [Editor](#liedtext-und-notizen); **eigener Liedtext** wird er erst mit ✓,
+  ✕ lässt einen vorhandenen eigenen Text unberührt, die offizielle Fassung
+  aus dem Import wird nie angefasst. Vor dem ersten Abruf weist ein Dialog darauf hin, was
   hinausgeht (Titel, Interpret, IP-Adresse), wer den Dienst betreibt
   (Privatperson in Vietnam, Anfragen über Cloudflare, keine
   Datenschutzerklärung) und dass Liedtexte meist geschützt sind
@@ -91,7 +95,136 @@ Menü mit zwei Wegen:
 
 Beide Wege laufen nur auf aktives Antippen, nie im Hintergrund.
 
+## Liedtext und Notizen
+
+Eigener Liedtext (meta-Typ `lyricsNote`) und Notiz (`note`) sind je ein
+Datensatz pro Song mit dem Feld `text`. Beide, und auch der offizielle
+Liedtext aus dem Import (`song.lyrics`), stehen in einer kleinen
+**Markdown-Teilmenge** (Parser/Renderer/Serializer in `app.js`, Abschnitt
+„LIEDTEXT-/NOTIZFORMAT“):
+
+- Inline `**fett**`, `*kursiv*` (lesend auch `_kursiv_`),
+  `<u>unterstrichen</u>` — nur genau diese beiden Tags, jedes andere `<…>`
+  bleibt Text. Markierungen gelten nur innerhalb einer Zeile, ein Öffner
+  steht vor, ein Schließer nach einem Nicht-Leerzeichen („5 * 3“ bleibt
+  Text), Unpaariges bleibt Text. Geschrieben wird mit fester Verschachtelung
+  `<u>` außen, dann `**`, dann Kursiv; Kursiv direkt neben `**` wird als
+  `_…_` geschrieben (`**_fett-kursiv_**`), sonst als `*…*` — so entstehen
+  nie mehrdeutige Sternchenfolgen.
+- Zeilen `- Text` (lesend auch `* Text`, `• Text`) bilden eine Aufzählung,
+  `N. Text` eine nummerierte Liste mit der Startzahl der ersten Zeile.
+  Keine Verschachtelung, keine Überschriften/Links/Code.
+- Jede Zeile bleibt eine Zeile, Leerzeilen bleiben stehen (Strophen) —
+  bewusst anders als CommonMark-Absätze. Text ohne Auszeichnung sieht aus
+  wie früher.
+- Escapes `\*`, `\_`, `\\`, `\<`, am Zeilenanfang `\-`, `\#`, `\•`, `1\.`.
+  Der Serializer maskiert alles, was sonst als Auszeichnung oder Liste
+  gelesen würde (exakte Rundreise Editor → Text → Editor); `escapeMarkdown()`
+  macht dasselbe für Fremdtext (LRCLIB, `.txt`-Liedtexte, alte Exporte).
+
+Angezeigt wird überall formatiert (`renderMarkdown()`, nur
+`createElement`/Textknoten): Lyrics- und Notizen-Reiter, Vorlesemodus,
+Drucken. In zentriertem Liedtext stehen Listenzeichen innen
+(`list-style-position: inside`), in linksbündigem Text (Notizen, Design
+„Serious“) außen.
+
+**Bearbeiten** läuft für beide Arten im Vollbild-Editor `#md-editor`
+(`openMarkdownEditor()`): eine Leiste in einer Zeile mit Fett, Kursiv,
+Unterstrichen, nummerierter Liste, Aufzählung sowie ✕ Verwerfen und
+✓ Speichern; darunter ein `contenteditable`, formatiert über
+`document.execCommand` (`styleWithCSS` aus). Die Formatknöpfe zeigen den
+Zustand an der Cursorstelle (`aria-pressed` über `queryCommandState`) und
+nehmen weder Fokus noch Auswahl weg. Einfügen und Ablegen nur als reiner
+Text. `serializeMdEditor()` versteht, was Chrome, Safari und Firefox beim
+Bearbeiten erzeugen (`b/strong`, `i/em`, `u`, `span` mit
+`font-weight`/`font-style`/`text-decoration`, `div`/`p`/`br`, `ul/ol/li`),
+alles Übrige zählt nur mit seinem Text. Die Höhe folgt `dvh` bzw.
+`visualViewport`. Schriftgröße wie im Lyrics-Reiter (`settings.lyricsFontSize`).
+
+- **Speichern (✓):** leer (nach `trim`) löscht den Datensatz, sonst wird er
+  über die Schreib-Warteschlangen `lyricsNoteWrite`/`noteWrite` geschrieben
+  (Leerzeilen am Ende fallen weg). Schlägt das fehl, bleibt der Editor offen.
+- **Verwerfen (✕, Escape, Zurück-Geste):** bei Änderungen Rückfrage, sonst
+  sofort zu. Der Editor legt beim Öffnen einen eigenen Verlaufseintrag an
+  (`history.state.mdEditor`), „zurück“ schließt deshalb nur ihn.
+- **Kein Autospeichern, aber Absturzschutz:** während der Bearbeitung liegt
+  ein Entwurf im Meta-Datensatz `editorDraft`
+  (`{ kind, songId, text, baseText, updatedAt }`, ohne `type`), entprellt
+  nach 1 s und sofort bei `visibilitychange`→hidden/`pagehide`; Speichern
+  und Verwerfen löschen ihn. Öffnet man denselben Text desselben Songs
+  wieder und der Entwurf weicht vom gespeicherten Text ab, fragt die App
+  „Ungespeicherte Änderungen wiederherstellen?“. Es gibt nur einen Entwurf;
+  ein neuer ersetzt einen älteren. Weil er keinen `type` hat, landet er
+  weder in Sicherung noch Song-Paket noch Export (die alle über
+  `metaByType()` sammeln).
+- **Lyrics-Reiter:** „Bearbeiten“ gilt auch beim offiziellen Text — ohne
+  eigenen Text öffnet er eine Kopie davon (eigener Text entsteht erst mit
+  ✓, danach Quelle „Eigener“), mit eigenem Text wechselt er auf „Eigener“.
+  Der +-Knopf im Leerzustand öffnet den Editor leer.
+- **Notizen-Reiter:** formatierte Lesesicht mit derselben
+  Bearbeiten-Pille, im Leerzustand der +-Knopf.
+
+**Offizielle Liedtexte** im Import (ZIP, Ordner, Dropbox-Abgleich) dürfen
+`.txt` oder `.md` sein (`TXT_RE`). Eine `.md` wird so übernommen, eine
+`.txt` gilt als reiner Text und wird beim Import maskiert.
+
+**Export/Import** (Einstellungen → Daten → Notizen und Liedtexte):
+„Als Datei exportieren“ schreibt eine `.md`-Datei
+(`text/markdown;charset=utf-8`, `printableToMarkdown()`): erste Zeile die
+Art-Kennung als HTML-Kommentar (`<!-- chor-app-export: note -->` bzw.
+`lyricsNote`), dann `# Überschrift`, Exportdatum und je Song `## Titel` mit
+dem Text darunter. Der Import (`parsePrintableText()`) liest dieses Format,
+fremde Markdown-Dateien nach ihren `## `-Überschriften und weiterhin das
+alte `.txt`-Format mit `=====`-Linien (dessen Texte werden maskiert).
+
+## Import
+
+Das +-Menü der Songs-Seite (`#songs-fab-menu`, `wireFabMenu`) hat drei
+Einträge, von oben nach unten — der häufigste Weg steht unten, am Daumen:
+
+1. **„Platzhalter hinzufügen“** — ein Song ganz ohne Aufnahme
+   (`createPlaceholderSong()`).
+2. **„Aufnahmen importieren“** — öffnet `#rec-import-input` (liegt auf
+   oberster Ebene, nicht mehr in den Einstellungen) für eigene REC-Exporte,
+   fremde Mitschnitte (MP3, M4A, AAC, WAV, WebM) und REC-Pakete, siehe
+   [Aufnahmen importieren](#aufnahmen-importieren).
+3. **„Songs importieren“** — öffnet die Import-Ansicht (`#import-view`) und
+   trägt die Zahl neuer Funde des [Dropbox-Abgleichs](#dropbox-abgleich)
+   (`.dropbox-sync-count`).
+
+In der Import-Ansicht stehen „Dropbox öffnen“, „Mit Dropbox abgleichen“
+(gekennzeichnet als „In Entwicklung“), **„Dateien auswählen“** und am Desktop
+„Stattdessen einen Ordner wählen“. „Dateien auswählen“ (`#import-files-input`,
+Mehrfachauswahl) sortiert selbst (`startFilesImport()`, reine Sortierung in
+`classifyImportFiles()` nach Endung, ohne Endung nach MIME-Typ):
+
+- **genau eine `.zip`** → der gewohnte ZIP-Import (`startZipImport()`);
+- **`.json`** → je Datei `importSongPackage()` (Song-Paket, siehe
+  [Song-Export/-Import](#song-export-import));
+- **Audiodateien** (Endungen aus `AUDIO_RE`) → ein Song aus losen Dateien
+  (`startLooseAudioImport()`): Titelvorschlag aus den Dateinamen
+  (`suggestSongTitleFromFiles()`: Endung und Stimmkürzel nach den Regeln von
+  `detectVoice()` weg, Schreibweise des Originals bleibt, häufigster Rest,
+  sonst der erste Dateiname), Rückfrage „Zu welchem Song gehören die
+  Dateien?“, dann dieselbe Kette wie der Ordner-Import: Größen-/Anzahlprüfung
+  (`validateImportSelection()`, gemeinsam mit `validateFolderImportSelection()`),
+  `scanFiles()` (die Dateien liegen im Wurzelverzeichnis, der Titel kommt als
+  Wurzeltitel), `ensureMyVoice()`, `analyzeAgainstLibrary()`, `openPicker()`.
+  Gibt es den Song schon (auch als Platzhalter), ergänzt bzw. ersetzt die
+  Auswahlmaske wie bei jedem Import;
+- **ZIP zusammen mit anderen Dateien oder mehrere ZIPs** → Meldung, es wird
+  nichts importiert; **unbekannte Endungen** werden im Banner genannt und
+  übersprungen.
+
+Song-Pakete und lose Dateien lassen sich in einer Auswahl mischen; sie
+laufen nacheinander.
+
 ## Dropbox-Abgleich
+
+Der Abgleich ist noch **in Entwicklung** und an beiden Einstiegen so
+gekennzeichnet (Badge „In Entwicklung“ am Knopf in der Import-Ansicht und an
+„Abgleich-Server“ in Einstellungen → Hilfe, als Teil des zugänglichen
+Namens).
 
 Statt die Dropbox als ZIP herunterzuladen, kann die App den geteilten
 Ordner über einen Cloudflare Worker des Chores abgleichen. Einrichtung von
@@ -110,9 +243,9 @@ Gerät).
   bräuchte dort und in `normalizeSyncWorkerUrl()` einen weiteren Eintrag.
   Läuft die App auf localhost, darf der Server zum Testen auch dort liegen
   (CSP der Testkopie entsprechend erweitern).
-- **Einstiege:** „Mit Dropbox abgleichen“ in der Import-Ansicht,
-  „Dropbox abgleichen“ im +-Menü der Songs, „Ansehen“ im Start-Banner
-  (`startDropboxSync()`). Alle holen nur die Liste und öffnen die gewohnte
+- **Einstiege:** „Mit Dropbox abgleichen“ in der Import-Ansicht (erreichbar
+  über „Songs importieren“ im +-Menü der Songs, das die Zahl neuer Funde
+  trägt) und „Ansehen“ im Start-Banner (`startDropboxSync()`). Alle holen nur die Liste und öffnen die gewohnte
   Auswahlmaske; geladen wird erst mit „Importieren“ (`entryBlob()`, Quelle
   `kind: 'dropbox'`). Vor dem ersten Abgleich einmaliger Hinweis mit Wahl
   „Auch beim Start nachsehen“ / „Nur auf Knopfdruck“
@@ -569,6 +702,71 @@ Drei Punkte dazu:
   Versatz-Regler nach Gehör ein. Er gilt geräteweit, weil die Latenz am
   Gerät und am Kopfhörer hängt, nicht am Lied.
 
+## Aufnahmen importieren
+
+„Aufnahmen importieren“ im +-Menü der Songs-Seite (`#rec-import-input`,
+`importRecordingFiles()`) nimmt `.mp3`, `.m4a`, `.aac`, `.wav` und `.webm`
+(Endung, ohne Endung der MIME-Typ, `recImportExt()`) sowie `.json`-REC-Pakete
+(siehe [REC-Pakete](#rec-pakete)). WebM ist das Aufnahmeformat der App in
+Chrome/Android: RECs, die für die MP3-Umwandlung zu lang sind, gehen beim
+Export so hinaus und müssen sich zurückholen lassen. Solche Dateien tragen oft
+keine Länge im Kopf; `probeAudioDuration()` springt dann einmal ans Ende, bis
+der Browser die Dauer kennt (höchstens 15 s). Andere Formate werden im Banner
+genannt und nicht importiert. Die Dateien laufen nacheinander; geprüft wird zuerst nur der
+Dateianfang (`inspectRecImportFile()`): Signatur (`looksLikeAudio()`, vor allem
+anderen — sonst zählt die Datei als „nicht als Audio erkannt“), ID3-Tags,
+Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
+(`probeAudioDuration()`).
+
+- **Eigene REC-Exporte** (ID3-Kennung `TXXX:ChorAppREC` oder Dateiname nach
+  `recFileBaseName()`, zerlegt von `parseRecExportName()`) ordnen sich wie
+  bisher selbst zu — fehlt der Song, wird er als Platzhalter angelegt. Name,
+  Stimme und Datum kommen aus Tags bzw. Dateinamen.
+- **Fremde Mitschnitte** (etwa ein Sprachmemo „Neue Aufnahme 12.m4a“) sammelt
+  der Durchlauf und fragt danach **einmal** für die ganze Auswahl „Zu welchem
+  Song gehören diese Aufnahmen?“ (`pickSongForRecordings()`): Dateinamen kurz
+  aufgelistet, Songliste mit Suchfeld, der beste Treffer oben und
+  vorausgewählt (`bestSongMatchForFiles()`: normalisierter Songtitel als ganze
+  Wortfolge im Dateinamen oder Album-Tag, die meisten Treffer gewinnen, bei
+  Gleichstand der längere Titel; ohne Treffer keine Vorauswahl), dazu „Neuer
+  Song …“ (Platzhalter). „Abbrechen“ importiert diese Dateien nicht; sie
+  zählen im Ergebnisbanner als übersprungen, nicht als Fehler. REC-Name ist
+  der Dateiname ohne Endung, Datum `file.lastModified`, keine Stimme;
+  `mimeType` kommt aus der Endung (`AUDIO_MIME`: m4a → `audio/mp4`, wav →
+  `audio/wav`, aac → `audio/aac`, mp3 → `audio/mpeg`).
+- **Komprimieren anbieten** (eigene wie fremde Aufnahmen,
+  `storeImportedRecording()`): wenn die Datei größer als 10 MB ist **und**
+  mehr als 200 kbit/s hat (`shouldOfferRecCompression()` — eine große, aber
+  schon komprimierte AAC/MP3 würde nur schlechter, nicht kleiner). Der Dialog
+  nennt Datei, Größe und die geschätzte Größe als MP3
+  (`estimateMp3Bytes()`, Dauer × 128 kbit/s); „Komprimieren“ ist der
+  Standard, „Original behalten“ speichert unverändert. Ergebnis ist eine
+  MP3 mit 128 kbit/s (`audio/mpeg`, `.mp3`), Mono bleibt Mono, mit
+  Fortschrittsbalken. **WAV** (PCM 16/24 Bit, 32 Bit Float, Mono/Stereo, eine
+  MP3-Abtastrate bis 48 kHz — `wavStreamable()`) läuft stückweise:
+  `readWavLayout()` findet `fmt `/`data`, `encodeWavToMp3()` liest den
+  data-Chunk in Stücken über `blob.slice()` und füttert lamejs blockweise —
+  kein `decodeAudioData`, damit keine Längengrenze. Alles andere (andere
+  WAVs, M4A/AAC, Apple Lossless) geht über `decodeToPcm()` +
+  `encodePcmToMp3()`, aber nur, wenn Dauer × 44 100 × Kanäle × 4 B unter
+  `REC_EXPORT_MAX_PCM_BYTES` bleibt (`recDecodeFits()`); sonst ein Hinweis,
+  und das Original wird gespeichert.
+- **Apple Lossless** (ALAC in `.m4a`, iPhone-Sprachmemos mit Audioqualität
+  „Verlustfrei“; Codec aus `inspectMp4Metadata()`): Kann das Gerät es nicht
+  dekodieren (`alacDecodable()`: `canPlayType('audio/mp4; codecs="alac"')`,
+  sonst ein echter Dekodierversuch — in Chrome/Android scheitert beides),
+  wird die Datei nicht importiert; die Meldung nennt den Tipp, in Sprachmemos
+  „Komprimiert“ zu wählen oder auf dem iPhone zu importieren. Kann es
+  dekodieren (Safari), kommt der Komprimier-Dialog unabhängig von der Größe,
+  mit dem Hinweis, dass das Original sonst nur auf Apple-Geräten spielt.
+
+Dateiendungen beim REC-Export (Originalformat bei zu langen RECs), beim
+Wiederherstellen aus einer Sicherung und beim Speichern eines Takes leitet
+`audioExtForMime()` aus dem MIME-Typ ab (mp4 → m4a, mpeg → mp3, wav → wav,
+aac → aac, ogg → ogg, webm → webm) — eine WAV-Aufnahme bekam vorher
+fälschlich `.webm`. Der normale REC-Export kodiert weiterhin jede Aufnahme,
+auch eine behaltene WAV, als MP3.
+
 ## REC-Pakete
 
 Wer einen Song in Teilen aufnimmt (Intro, Strophe, Refrain …), kann die RECs zu
@@ -599,7 +797,8 @@ kann.
 - **Export/Import:** „Exportieren“ im Paketmenü schreibt eine `.json` im Format
   der Sicherung (`BACKUP_FORMAT`, mit `"package":"recChain"`): die RECs mit
   Audio, Zuschnitt und Anker plus `recChains` mit der Reihenfolge. Importiert
-  wird über „REC importieren“ (akzeptiert `.mp3` und `.json`) oder „Sicherung
+  wird über „Aufnahmen importieren“ (`.json` neben einzelnen Aufnahmen, siehe
+  [Aufnahmen importieren](#aufnahmen-importieren)) oder „Sicherung
   einspielen“ — beides läuft durch `restoreBackup()`, ein fehlender Song wird beim
   Paketimport als Platzhalter angelegt, schon vorhandene RECs (Name + Song) nicht
   doppelt. Vollsicherungen enthalten die Pakete ebenfalls (`recChains`, RECs
@@ -620,9 +819,9 @@ weitergeben — etwa an andere Chormitglieder oder aufs neue Handy.
   über alle Audiodaten). Spuren/Noten laufen über `songAudioEntryParts()`, RECs
   über `recordingExportMeta()` — dieselben Bausteine wie `buildBackupParts()`.
   Alles hängt am Titel, nicht an der Gerätekennung.
-- **Importieren:** „+“-Menü der Songs-Seite → „Aus Paket“ oder Einstellungen →
-  „Daten & Sicherung“ → „Song importieren“
-  (`importSongPackage()`, nimmt nur `package: "song"`). Läuft durch
+- **Importieren:** „+“-Menü der Songs-Seite → „Songs importieren“ →
+  „Dateien auswählen“ und die `.json` wählen (`importSongPackage()`, nimmt
+  nur `package: "song"`; siehe [Import](#import)). Läuft durch
   `restoreBackup(…, { pkg: 'song' })`: Es wird nichts überschrieben und nichts
   doppelt angelegt (Loops/RECs nach Name + Song, Notizen und eigene Liedtexte
   eine je Song). Hat der Song hier schon Stimmen oder Noten, bleiben sie
@@ -766,6 +965,8 @@ Die standardmäßig ausgeschaltete Einstellung analysiert importierte Übungsspu
 Vor dem Decodieren gelten konservative Grenzen: höchstens 600 Sekunden, 60 MiB komprimierte Daten und ein PCM-*Budget* von 128 MiB (`Dauer × tatsächliche Analyse-Samplerate (≤ 32 kHz) × Kanäle × 4`) — seit der 32-kHz-Deckelung kosten 5-minütige Stereo-Aufnahmen bei 44,1 kHz und bei 48 kHz beide nur noch ≈ 73 MiB, weil beide für die Analyse auf dieselbe 32-kHz-Rate begrenzt werden; kein garantierter Gesamtspeicher-Ceiling für jedes Gerät, und das Limit wird bei einem Fehlschlag nie automatisch weiter angehoben. Unbekannte oder ungültige, nicht zur Quellenrevision gehörende Metadaten werden nicht als Null behandelt, sondern übersprungen. Zehn Minuten sind daher nur eine Obergrenze; kürzere Mehrkanal-/Hochratenaufnahmen können bereits das Budget überschreiten. Diese Grenzen reduzieren den Speicherbedarf, garantieren aber keine Browser-Spitzenspeichersicherheit. Die Offline-Decodierung ist nicht abbrechbar; ein einzelner serialisierter Worker wartet auf ihr Ende und verwirft veraltete Ergebnisse. Kooperative Unterbrechbarkeit (Wiedergabe/Aufnahme/Import/versteckte App) bleibt erhalten — geprüft wird nur seltener, alle 12 statt alle 3 ms Rechenzeit, was Yield-/Timer-Overhead deutlich senkt, ohne die UI-Reaktionsfähigkeit spürbar zu beeinträchtigen. Analyse läuft nur bei sichtbarer, inaktiver App und nicht über den Service Worker bei geschlossener App.
 
 Frisch importierte Spuren kommen ohne Dauer/Samplerate/Kanalzahl an (`durationSec: null`) — der Worker ermittelt das selbst, bevor er über Eignung entscheidet: begrenztes Kopf-Byte-Lesen (dieselbe Routine wie beim ersten Abspielen) plus ein kurzlebiges, timeout-gesichertes `<audio>`-Metadaten-Element (niemals das Wiedergabeelement, niemals ein AudioContext, niemals Wiedergabe). Gelingt das nicht, wird mit dem passenden Grund übersprungen — sobald echte Metadaten später auf anderem Weg eintreffen (z. B. beim tatsächlichen Abspielen), wird dieser Überspringen-Eintrag automatisch verworfen und die Spur erneut eingeplant, ohne dass Nutzer:innen etwas tun müssen. Analyseergebnisse werden atomar geschrieben: unmittelbar vor dem Schreiben wird die Spur anhand ihres Dateischlüssels neu gesucht (Songschlüssel ändern sich beim Umbenennen) und nur übernommen, wenn Song/Spur noch existieren und Dateischlüssel, Quellenrevision und Algorithmusversion noch zum Auftrag passen — ein zwischenzeitlich gelöschter oder ersetzter Song bekommt dadurch nie ein verspätetes Ergebnis angehängt. Durch Wiedergabe, Aufnahme, Import, das Verstecken der App oder eine Kompatibilitätsumschaltung unterbrochene Analysen gelten als vorübergehend pausiert, nicht als gescheitert — sie laufen bei der nächsten Gelegenheit automatisch weiter, ohne manuellen Neustart.
+
+**Kopfdaten je Container** (`inspectNormalizationMetadata()`): Samplerate und Kanalzahl liest jeder erkannte Container aus seinen eigenen Feldern — WAV (`fmt `-Chunk, auch hinter großen Chunks), MP4/M4A (`inspectMp4Metadata()`: Top-Level-Boxen über `blob.slice()` abgelaufen, `moov` vorne oder hinten, höchstens 8 MB davon gelesen; erste Tonspur `hdlr = soun` → `stsd`; bei `mp4a` aus `esds`/AudioSpecificConfig inklusive HE-AAC/SBR und PS, bei `alac` aus dessen Konfigurationsbox), FLAC (STREAMINFO), Ogg (Vorbis/Opus) und rohes ADTS-AAC (implizit signalisiertes HE-AAC zeigt dort nur die Grundrate). Nur ohne erkannten Container wird nach einem MP3-Frame gesucht — früher fand diese Suche in m4a-Dateien Zufallstreffer in den Audiodaten (AAC 44,1 kHz Mono wurde als 32 kHz gespeichert). Defekte oder abgeschnittene Dateien ergeben `null`, nie einen Wurf. Zusätzlich liefert die Funktion `codec` (z. B. `mp4a`, `alac`) für den Import von Aufnahmen; in den Track wandern über `normalizationTrackMetadata()` nur `sampleRate`/`channelCount` (`rememberDuration()` übernimmt sonst jeden Schlüssel). Früher falsch gespeicherte Werte überschreibt das nächste Laden der Spur.
 
 Die Eignungsprüfung (welche Grenzen gelten) trägt eine eigene `eligibilityPolicyVersion`, unabhängig von der unveränderten Analyse-Algorithmusversion. Steigt sie — etwa weil das PCM-Budget angehoben wurde —, bekommt jede zuvor wegen PCM übersprungene Spur beim nächsten Aktivieren/Abgleich genau eine automatische Neubewertung: passt sie jetzt unter das neue Limit, wird sie eingeplant; ist sie weiterhin zu groß, bleibt sie mit dem aktuellen Limit als Grund übersprungen. Alle anderen Übersprungen-/Fehlgeschlagen-Gründe und bereits erfolgreiche Analysen bleiben davon unberührt — es gibt keine pauschale Neuanalyse.
 
