@@ -1905,7 +1905,9 @@ async function storageInfo() {
 
 const AUDIO_RE = /\.(mp3|m4a|aac|wav|ogg|opus|flac)$/i;
 const PDF_RE   = /\.pdf$/i;
-const TXT_RE   = /\.txt$/i;
+// Liedtext eines Songs: .txt (reiner Text, wird beim Import maskiert) oder
+// .md (schon im Liedtext-Format, siehe parseMarkdown).
+const TXT_RE   = /\.(txt|md)$/i;
 
 /** ä→ae usw., danach alle übrigen Akzente auflösen. Reihenfolge ist wichtig. */
 function foldUmlauts(s) {
@@ -2456,6 +2458,8 @@ window.addEventListener('popstate', () => {
   // Eigener Rücksprung beim Schließen eines Tools bzw. beim Abgleich der
   // Tool-Ebenen (siehe popToolHistory/syncToolHistory).
   if (skipPops) { skipPops--; if (!skipPops) clearTimeout(skipPopsTimer); syncToolHistory(); return; }
+  // Zurück-Geste bei offenem Text-Editor: wie ✕ (Rückfrage bei Änderungen).
+  if (closeMarkdownEditorFromHistory()) return;
   // Zurück-Geste/-Taste bei offenem Tool: nur das Tool schließen.
   if (closeToolOverlayFromHistory()) return;
   applyRoute({ fromPop: true });
@@ -4067,26 +4071,14 @@ function lrclibPickDialog(song, candidates, { broad }) {
   });
 }
 
-/** Text als eigenen Liedtext übernehmen und zum Prüfen in der Bearbeitung öffnen. */
+/**
+ * LRCLIB-Treffer zum Prüfen im Editor öffnen. Der Text wird maskiert (z. B.
+ * zensierte „f***“ bleiben Sternchen statt Kursivschrift); eigener Liedtext
+ * wird er erst mit ✓ — ✕ lässt einen vorhandenen eigenen Text unberührt.
+ */
 async function applyLrclibLyrics(song, text) {
-  const current = (lyricsNoteEditing ? $('#lyrics-note-text').value : playerLyricsNote?.text) || '';
-  if (current.trim() && current.trim() !== text.trim()) {
-    const ok = await confirmDialog({
-      title: t('lyrics.lrclib.replaceTitle'),
-      text: t('lyrics.lrclib.replaceText'),
-      okLabel: t('lyrics.lrclib.replaceOk'),
-      danger: true,
-    });
-    if (!ok) return;
-  }
   if (playerSong !== song) return;
-  lyricsSource = 'private';
-  startLyricsNoteEditing();
-  if (!lyricsNoteEditing) return;
-  $('#lyrics-note-text').value = text;
-  await saveLyricsNote();
-  renderLyricsBlock();
-  banner(t('lyrics.lrclib.applied'), { kind: 'ok' });
+  await editPlayerLyrics({ text: escapeMarkdown(text), ignoreDraft: true });
 }
 
 let lrclibRunning = false; // läuft gerade eine Suche (siehe loadLyricsFromLrclib)
@@ -5192,10 +5184,6 @@ $('#btn-wipe').addEventListener('click', async () => {
     // Ab jetzt darf kein bereits eingeplanter Callback mehr Daten anlegen.
     dataGeneration++;
     recStartGeneration++;
-    clearTimeout(noteSaveTimer);
-    clearTimeout(lyricsNoteSaveTimer);
-    noteSaveTimer = null;
-    lyricsNoteSaveTimer = null;
     await Promise.allSettled([notePending, lyricsNotePending]);
     discardActiveRecording();
     pendingTake = null;
@@ -10039,7 +10027,10 @@ async function runImport() {
         try {
           const raw = await readTextBlob(await entryBlob(scan.lyricsEntry));
           const { artist, text } = splitLyricsHeader(raw);
-          song.lyrics = text;
+          // Gespeichert wird immer im Liedtext-Format: eine .txt ist reiner
+          // Text und wird maskiert („5 * 3“, „1. Strophe“ bleiben so stehen).
+          const lyrics = mdTrimTrailingLines(text);
+          song.lyrics = /\.md$/i.test(scan.lyricsEntry.name) ? lyrics : escapeMarkdown(lyrics);
           songGotContent = true;
           if (artist) song.artist = artist;
           if (scan.lyricsEntry.remoteVersion) song.lyricsRemoteVersion = scan.lyricsEntry.remoteVersion;
@@ -11666,14 +11657,6 @@ async function openPlayer(songId) {
     return;
   }
 
-  // Ebenso: ein Songwechsel lief bisher nicht über closePlayer(), das
-  // Notiz/Liedtext vorm Schließen sichert (siehe dort) — ohne diesen Aufruf
-  // hier ging eine noch nicht gespeicherte Änderung aus dem Debounce-Fenster
-  // beim schnellen Songwechsel (z.B. „Nächstes Lied" kurz nach dem Tippen)
-  // stillschweigend verloren.
-  flushNote();
-  flushLyricsNote();
-
   // Der Player ist ein dauerhafter Reiter — ein Songwechsel läuft nie über
   // closePlayer(), sondern direkt über einen erneuten openPlayer()-Aufruf.
   // Ohne diesen Abbruch würde eine laufende Aufnahme oder ein noch nicht
@@ -12196,9 +12179,6 @@ function closePlayer() {
   // überlebt das absichtlich, denn es begleitet ja gerade den Songwechsel.
   if (routine && routine.scope !== 'setlist') routineStop();
   if (recHost === 'player') recStartGeneration++;
-  // Zuerst sichern: gleich ist der Player zu und der Text nicht mehr erreichbar.
-  flushNote();
-  flushLyricsNote();
   audioReset();
   releaseScoreURLs();
   // Nur eine hier (im Player) laufende Aufnahme betrifft das Schließen des
@@ -16522,6 +16502,633 @@ function releaseScoreURLs() {
   scoreURLs = [];
 }
 
+/* ==========================================================================
+   LIEDTEXT-/NOTIZFORMAT — eine kleine Markdown-Teilmenge im Feld `text`
+   (ARBEITSANWEISUNG-IMPORT-UND-EDITOR.md, Teil D)
+
+   Inline: **fett**, *kursiv* (lesend auch _kursiv_), <u>unterstrichen</u>.
+   Blöcke: „- Text“ (lesend auch „* Text“, „• Text“) als Aufzählung,
+   „N. Text“ als nummerierte Liste mit Startzahl. Jede Zeile bleibt eine
+   Zeile, Leerzeilen bleiben stehen (Strophen) — bewusst keine
+   CommonMark-Absätze. Markierungen gelten nur innerhalb einer Zeile; ein
+   Öffner muss vor, ein Schließer nach einem Nicht-Leerzeichen stehen
+   („5 * 3“ bleibt Text), Unpaariges bleibt Text. Ein Text ohne Auszeichnung
+   sieht exakt aus wie früher.
+
+   Reine Funktionen (Selbsttests in runSelfTests()):
+   - parseMarkdown(text)       Text → Blöcke mit Läufen { text, f } (f = MD_B|MD_I|MD_U)
+   - renderMarkdown(text)      Text → DocumentFragment, nur createElement/Textknoten
+   - serializeMdEditor(root)   Editor-DOM (was Chrome/Safari/Firefox auch
+                               immer erzeugen) → Text
+   - escapeMarkdown(plain)     Fremdtext (LRCLIB, .txt) so maskieren, dass er
+                               als genau dieser Text gelesen wird
+   ========================================================================== */
+
+const MD_B = 1;
+const MD_I = 2;
+const MD_U = 4;
+/* Nach einem Backslash gilt jedes ASCII-Satzzeichen (und •) als maskiert,
+   wie in CommonMark. Der Serializer erzeugt selbst nur \\ \* \_ \< \- \# \• \. */
+const MD_ESCAPABLE_RE = /[!-/:-@[-`{-~•]/;
+const MD_UL_RE = /^[-*•] (.*)$/;
+const MD_OL_RE = /^(\d{1,9})\. (.*)$/;
+const MD_WS_RE = /\s/;
+const mdIsWs = (c) => c === undefined || MD_WS_RE.test(c);
+
+/** Eine Zeile → Läufe [{ text, f }]; benachbarte Läufe mit gleichen Flags verschmolzen. */
+function parseMdInline(src) {
+  const tokens = [];
+  let text = '';
+  const flush = () => { if (text) { tokens.push({ t: 'text', s: text }); text = ''; } };
+  for (let i = 0; i < src.length;) {
+    const c = src[i];
+    if (c === '\\' && i + 1 < src.length && MD_ESCAPABLE_RE.test(src[i + 1])) {
+      text += src[i + 1];
+      i += 2;
+      continue;
+    }
+    if (c === '*' || c === '_') {
+      let j = i;
+      while (src[j] === c) j++;
+      flush();
+      tokens.push({ t: 'delim', ch: c, len: j - i, rem: j - i, canOpen: !mdIsWs(src[j]), canClose: !mdIsWs(src[i - 1]), opens: [], closes: [] });
+      i = j;
+      continue;
+    }
+    if (c === '<') {
+      const m = /^<(\/?)u>/i.exec(src.slice(i, i + 4));
+      if (m) {
+        flush();
+        const len = m[0].length;
+        tokens.push(m[1]
+          ? { t: 'uc', raw: m[0], ok: !mdIsWs(src[i - 1]) }
+          : { t: 'uo', raw: m[0], ok: !mdIsWs(src[i + len]) });
+        i += len;
+        continue;
+      }
+    }
+    text += c;
+    i++;
+  }
+  flush();
+
+  // Paare finden: wie CommonMark der nächstgelegene passende Öffner; zwei
+  // Sternchen auf beiden Seiten = fett, sonst kursiv. „_“ ist immer kursiv.
+  const stack = [];
+  const uStack = [];
+  for (const tok of tokens) {
+    if (tok.t === 'delim') {
+      if (tok.canClose) {
+        while (tok.rem > 0) {
+          // „Dreierregel“ aus CommonMark: kann einer der beiden auch die
+          // andere Rolle spielen, passen sie nur, wenn die Längen zusammen
+          // kein Vielfaches von 3 sind — sonst schlösse in „**a*b***“ das
+          // innere „*“ das äußere „**“.
+          const fits = (op) => op.ch === tok.ch
+            && !((op.canClose || tok.canOpen) && (op.len + tok.len) % 3 === 0 && (op.len % 3 || tok.len % 3));
+          let j = stack.length - 1;
+          while (j >= 0 && !fits(stack[j])) j--;
+          if (j < 0) break;
+          const op = stack[j];
+          const use = tok.ch === '*' && op.rem >= 2 && tok.rem >= 2 ? 2 : 1;
+          const flag = use === 2 ? MD_B : MD_I;
+          op.rem -= use;
+          tok.rem -= use;
+          op.opens.push(flag);
+          tok.closes.push(flag);
+          // Öffner dazwischen bleiben unpaarig (also Text).
+          stack.length = op.rem > 0 ? j + 1 : j;
+        }
+      }
+      if (tok.rem > 0 && tok.canOpen) stack.push(tok);
+    } else if (tok.t === 'uo') {
+      if (tok.ok) uStack.push(tok);
+    } else if (tok.t === 'uc') {
+      if (tok.ok && uStack.length) { uStack.pop().matched = true; tok.matched = true; }
+    }
+  }
+
+  const runs = [];
+  const count = { [MD_B]: 0, [MD_I]: 0, [MD_U]: 0 };
+  const add = (s) => {
+    if (!s) return;
+    const f = (count[MD_B] ? MD_B : 0) | (count[MD_I] ? MD_I : 0) | (count[MD_U] ? MD_U : 0);
+    const last = runs[runs.length - 1];
+    if (last && last.f === f) last.text += s;
+    else runs.push({ text: s, f });
+  };
+  for (const tok of tokens) {
+    if (tok.t === 'text') add(tok.s);
+    else if (tok.t === 'delim') {
+      // Übrig gebliebene Zeichen stehen außerhalb der Formatierung.
+      for (const f of tok.closes) count[f]--;
+      add(tok.ch.repeat(tok.rem));
+      for (const f of tok.opens) count[f]++;
+    } else if (tok.matched) count[MD_U] += tok.t === 'uo' ? 1 : -1;
+    else add(tok.raw);
+  }
+  return runs;
+}
+
+/** Text → [{ type: 'p', runs } | { type: 'ul', items } | { type: 'ol', start, items }]. */
+function parseMarkdown(text) {
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const blocks = [];
+  for (const line of lines) {
+    const last = blocks[blocks.length - 1];
+    let m;
+    if ((m = MD_UL_RE.exec(line))) {
+      const runs = parseMdInline(m[1]);
+      if (last?.type === 'ul') last.items.push(runs);
+      else blocks.push({ type: 'ul', items: [runs] });
+    } else if ((m = MD_OL_RE.exec(line))) {
+      const runs = parseMdInline(m[2]);
+      if (last?.type === 'ol') last.items.push(runs);
+      else blocks.push({ type: 'ol', start: Number(m[1]), items: [runs] });
+    } else {
+      blocks.push({ type: 'p', runs: parseMdInline(line) });
+    }
+  }
+  return blocks;
+}
+
+function renderMdRuns(parent, runs) {
+  if (!runs.length) { parent.append(document.createElement('br')); return; }
+  for (const run of runs) {
+    let node = document.createTextNode(run.text);
+    // Feste Verschachtelung u > b > i — dieselbe Reihenfolge wie beim Schreiben.
+    for (const [flag, tag] of [[MD_I, 'i'], [MD_B, 'b'], [MD_U, 'u']]) {
+      if (!(run.f & flag)) continue;
+      const wrap = document.createElement(tag);
+      wrap.append(node);
+      node = wrap;
+    }
+    parent.append(node);
+  }
+}
+
+/**
+ * Text → DocumentFragment: je Zeile ein <div> (leere Zeile mit <br>, wie es
+ * auch contenteditable erzeugt), Listen als <ul>/<ol start>. Nur
+ * createElement/Textknoten — `<script>` im Text bleibt Text.
+ */
+function renderMarkdown(text) {
+  const frag = document.createDocumentFragment();
+  for (const block of parseMarkdown(text)) {
+    if (block.type === 'p') {
+      const line = document.createElement('div');
+      renderMdRuns(line, block.runs);
+      frag.append(line);
+      continue;
+    }
+    const list = document.createElement(block.type);
+    if (block.type === 'ol' && block.start !== 1) list.setAttribute('start', String(block.start));
+    for (const runs of block.items) {
+      const li = document.createElement('li');
+      renderMdRuns(li, runs);
+      list.append(li);
+    }
+    frag.append(list);
+  }
+  return frag;
+}
+
+/** Zeichen mit Flags → eine Zeile Markdown (ohne Zeilenanfangs-Maskierung). */
+function mdSerializeChars(chars) {
+  const n = chars.length;
+  const flags = chars.map(([, f]) => f);
+  // Markierungen dürfen nicht an Leerraum grenzen (sonst läsen sie sich als
+  // Text): Leerraum an den Rändern einer Spanne verliert die Formatierung.
+  // Außen (u) zuerst, damit die inneren Spannen innerhalb der äußeren liegen.
+  const levels = [MD_U, MD_B, MD_I];
+  let outer = 0;
+  for (const flag of levels) {
+    for (let i = 0; i < n;) {
+      if (!(flags[i] & flag)) { i++; continue; }
+      const scope = flags[i] & outer;
+      let end = i;
+      while (end < n && (flags[end] & flag) && (flags[end] & outer) === scope) end++;
+      let a = i;
+      let b = end;
+      while (a < b && mdIsWs(chars[a][0])) flags[a++] &= ~flag;
+      while (b > a && mdIsWs(chars[b - 1][0])) flags[--b] &= ~flag;
+      i = end;
+    }
+    outer |= flag;
+  }
+
+  // Erst die Folge aus Text und Markierungen (feste Verschachtelung u > b > i),
+  // dann je Kursiv-Stück das Zeichen: „*“, außer eine seiner Markierungen
+  // stößt direkt an ein „**“ — dann „_“, sonst entstünden mehrdeutige
+  // Sternchen-Folgen wie „***“ oder „****“.
+  const parts = [];
+  let cur = 0;
+  let segment = null;
+  const transition = (target) => {
+    if (target === cur) return;
+    const level = levels.findIndex((flag) => (cur & flag) !== (target & flag));
+    for (let k = levels.length - 1; k >= level; k--) {
+      if (cur & levels[k]) parts.push({ flag: levels[k], open: false, seg: levels[k] === MD_I ? segment : null });
+    }
+    for (let k = level; k < levels.length; k++) {
+      if (!(target & levels[k])) continue;
+      if (levels[k] === MD_I) segment = { ch: '*' };
+      parts.push({ flag: levels[k], open: true, seg: levels[k] === MD_I ? segment : null });
+    }
+    cur = target;
+  };
+  for (let i = 0; i < n; i++) {
+    transition(flags[i]);
+    const c = chars[i][0];
+    let s;
+    if (c === '\\' || c === '*' || c === '_') s = '\\' + c;
+    else if (c === '<' && /^\/?u>/i.test(chars.slice(i + 1, i + 4).map(([ch]) => ch).join(''))) s = '\\<';
+    else s = c;
+    parts.push({ text: s });
+  }
+  transition(0);
+  parts.forEach((part, k) => {
+    if (part.flag !== MD_I) return;
+    if (parts[k - 1]?.flag === MD_B || parts[k + 1]?.flag === MD_B) part.seg.ch = '_';
+  });
+  return parts.map((part) => {
+    if (part.text !== undefined) return part.text;
+    if (part.flag === MD_I) return part.seg.ch;
+    if (part.flag === MD_B) return '**';
+    return part.open ? '<u>' : '</u>';
+  }).join('');
+}
+
+/** Was am Zeilenanfang als Liste/Überschrift gelesen würde, maskieren. */
+function mdEscapeLineStart(line) {
+  if (/^[-•#]/.test(line)) return '\\' + line;
+  return line.replace(/^(\d{1,9})\. /, '$1\\. ');
+}
+
+/** Fremdtext (LRCLIB, .txt-Liedtext, alte Exporte) → Markdown, das genau diesen Text zeigt. */
+function escapeMarkdown(plain) {
+  return String(plain ?? '').replace(/\r\n?/g, '\n').split('\n')
+    .map((line) => mdEscapeLineStart(mdSerializeChars([...line].map((c) => [c, 0]))))
+    .join('\n');
+}
+
+const MD_BLOCK_TAGS = new Set(['div', 'p', 'li', 'ul', 'ol', 'blockquote', 'pre', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'section', 'article', 'header', 'footer', 'table', 'tr', 'dl', 'dt', 'dd', 'figure', 'hr']);
+
+/**
+ * Editor-DOM → Text. Versteht b/strong, i/em, u, span mit
+ * font-weight/font-style/text-decoration, div/p/br, ul/ol/li — Chrome,
+ * Safari und Firefox erzeugen beim Bearbeiten jeweils anderes. Alles Übrige
+ * zählt nur mit seinem Text.
+ */
+function serializeMdEditor(root) {
+  const lines = [];
+  let cur = null;
+  let list = null;   // { tag, el, start }
+  const open = () => {
+    if (!cur) { cur = { list, chars: [] }; lines.push(cur); }
+  };
+  const lineBreak = () => { open(); cur = null; };
+  const endBlock = () => { cur = null; };
+
+  const walk = (node, f) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      for (const c of node.data) {
+        if (c === '\n') lineBreak();
+        else if (c !== '\r') { open(); cur.chars.push([c, f]); }
+      }
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'br') { lineBreak(); return; }
+    if (tag === 'script' || tag === 'style' || tag === 'template') return;
+    let nf = f;
+    if (tag === 'b' || tag === 'strong') nf |= MD_B;
+    if (tag === 'i' || tag === 'em') nf |= MD_I;
+    if (tag === 'u') nf |= MD_U;
+    const st = node.style;
+    if (st) {
+      const w = st.fontWeight;
+      if (w) {
+        const num = Number(w);
+        if (w === 'bold' || w === 'bolder' || num >= 600) nf |= MD_B;
+        else if (w === 'normal' || w === 'lighter' || num > 0) nf &= ~MD_B;
+      }
+      const s = st.fontStyle;
+      if (s) {
+        if (/^(italic|oblique)/.test(s)) nf |= MD_I;
+        else if (s === 'normal') nf &= ~MD_I;
+      }
+      if (/underline/.test(`${st.textDecorationLine || ''} ${st.textDecoration || ''}`)) nf |= MD_U;
+    }
+    if (tag === 'ul' || tag === 'ol') {
+      const saved = list;
+      endBlock();
+      list = { tag, el: node, start: tag === 'ol' ? (parseInt(node.getAttribute('start'), 10) || 1) : 1 };
+      for (const child of node.childNodes) walk(child, nf);
+      endBlock();
+      list = saved;
+      return;
+    }
+    const block = MD_BLOCK_TAGS.has(tag);
+    if (block) endBlock();
+    for (const child of node.childNodes) walk(child, nf);
+    if (block) endBlock();
+  };
+  for (const child of root.childNodes) walk(child, 0);
+
+  const out = [];
+  for (const line of lines) {
+    const body = mdSerializeChars(line.chars);
+    if (!line.list) out.push(mdEscapeLineStart(body));
+    else if (line.list.tag === 'ul') out.push(`- ${body}`);
+    else {
+      line.list.count = line.list.count === undefined ? line.list.start : line.list.count + 1;
+      out.push(`${line.list.count}. ${body}`);
+    }
+  }
+  return out.join('\n');
+}
+
+/** Leere bzw. nur aus Leerraum bestehende Zeilen am Ende weg (linear, ohne Regex). */
+function mdTrimTrailingLines(text) {
+  const lines = String(text ?? '').split('\n');
+  while (lines.length > 1 && !lines[lines.length - 1].trim()) lines.pop();
+  return lines.join('\n');
+}
+
+/** Text so, wie der Editor ihn nach Öffnen und unverändertem Speichern schriebe. */
+function canonicalMarkdown(text) {
+  const host = document.createElement('div');
+  host.append(renderMarkdown(text));
+  return serializeMdEditor(host);
+}
+
+/* ---------- Vollbild-Editor für eigene Liedtexte und Notizen ------------
+
+   Eine Komponente für beide Arten (`lyricsNote`/`note`). Bearbeitet wird
+   WYSIWYG in einem contenteditable; gespeichert wird erst mit ✓ — es gibt
+   kein Autospeichern mehr. Als Absturzschutz liegt während der Bearbeitung
+   ein Entwurf im Meta-Datensatz `editorDraft` (ohne `type`: so sammeln ihn
+   weder Sicherung noch Song-Paket noch Export ein, die alle über
+   metaByType() lesen). Escape und die Zurück-Geste laufen wie ✕. */
+
+const EDITOR_DRAFT_KEY = 'editorDraft';
+const EDITOR_DRAFT_DELAY = 1000;
+
+const mdEditorLayer = $('#md-editor');
+const mdEditorArea = $('#md-editor-area');
+let mdEditorSession = null;   // { kind, song, stored, baseline, draftStored, onSaved }
+let mdEditorDraftTimer = null;
+
+function mdEditorText() {
+  return serializeMdEditor(mdEditorArea);
+}
+
+function mdEditorUpdateEmpty() {
+  mdEditorArea.classList.toggle('is-empty', !mdEditorArea.textContent && !mdEditorArea.querySelector('li'));
+}
+
+function mdEditorSelectionInside() {
+  const sel = document.getSelection();
+  return !!(sel && sel.rangeCount && mdEditorArea.contains(sel.anchorNode));
+}
+
+function mdEditorUpdateToolbar() {
+  if (!mdEditorSession) return;
+  const inside = mdEditorSelectionInside();
+  for (const btn of $$('#md-editor [data-md-cmd]')) {
+    let on = false;
+    if (inside) { try { on = document.queryCommandState(btn.dataset.mdCmd); } catch { on = false; } }
+    btn.setAttribute('aria-pressed', String(!!on));
+  }
+}
+
+/** Liefert den Entwurf, falls er zu dieser Art und diesem Song gehört. */
+async function readEditorDraft(kind, song) {
+  const draft = await DB.metaGet(EDITOR_DRAFT_KEY).catch(() => null);
+  return draft && draft.kind === kind && draft.songId === song.id && typeof draft.text === 'string' ? draft : null;
+}
+
+function deleteEditorDraft() {
+  return DB.metaDelete(EDITOR_DRAFT_KEY).catch((err) => console.warn('[editor] Entwurf löschen', err));
+}
+
+/** Entwurf sofort schreiben (bzw. wegräumen, wenn nichts geändert ist). */
+function writeEditorDraft() {
+  clearTimeout(mdEditorDraftTimer);
+  mdEditorDraftTimer = null;
+  const session = mdEditorSession;
+  if (!session) return;
+  const text = mdEditorText();
+  if (text === session.baseline) {
+    if (session.draftStored) { session.draftStored = false; deleteEditorDraft(); }
+    return;
+  }
+  session.draftStored = true;
+  DB.metaPut({
+    key: EDITOR_DRAFT_KEY, kind: session.kind, songId: session.song.id, songTitle: session.song.title,
+    text, baseText: session.stored, updatedAt: new Date().toISOString(),
+  }).catch((err) => console.warn('[editor] Entwurf sichern', err));
+}
+
+function scheduleEditorDraft() {
+  clearTimeout(mdEditorDraftTimer);
+  mdEditorDraftTimer = setTimeout(writeEditorDraft, EDITOR_DRAFT_DELAY);
+}
+
+// Leiste und Cursor über der Bildschirmtastatur halten: die Ebene folgt dem
+// sichtbaren Ausschnitt (iOS schiebt sonst die ganze Seite hoch).
+function mdEditorFitViewport() {
+  const vv = window.visualViewport;
+  if (!vv || mdEditorLayer.hidden) return;
+  mdEditorLayer.style.height = `${vv.height}px`;
+  mdEditorLayer.style.top = `${vv.offsetTop}px`;
+}
+
+/**
+ * Öffnet den Editor. `text` = Vorgabe statt des gespeicherten Texts (Kopie
+ * des offiziellen Liedtexts, LRCLIB-Treffer); `ignoreDraft` überspringt die
+ * Wiederherstellen-Frage (LRCLIB: frisch gewählter Text). `onSaved(text)`
+ * schreibt den Datensatz — wirft es, bleibt der Editor offen.
+ */
+async function openMarkdownEditor({ kind, song, stored, text = null, ignoreDraft = false, onSaved }) {
+  if (mdEditorSession || !song) return;
+  const initial = text ?? stored;
+  let startText = initial;
+  let fromDraft = false;
+  if (!ignoreDraft) {
+    const draft = await readEditorDraft(kind, song);
+    if (draft && draft.text !== canonicalMarkdown(stored)) {
+      const restore = await confirmDialog({
+        title: t('editor.restoreTitle'), text: t('editor.restoreText'),
+        okLabel: t('editor.restoreOk'), cancelLabel: t('editor.restoreDiscard'),
+      });
+      if (restore) { startText = draft.text; fromDraft = true; }
+      else await deleteEditorDraft();
+    }
+  }
+  if (mdEditorSession) return;
+
+  const isLyrics = kind === 'lyricsNote';
+  mdEditorLayer.setAttribute('aria-label', t(isLyrics ? 'lyrics.editorAria' : 'notes.editorAria'));
+  mdEditorArea.setAttribute('aria-label', t(isLyrics ? 'lyrics.editorAria' : 'notes.editorAria'));
+  mdEditorArea.dataset.placeholder = t(isLyrics ? 'lyrics.editorPlaceholder' : 'notes.editorPlaceholder');
+  mdEditorArea.classList.toggle('lyrics', isLyrics);
+  mdEditorArea.classList.toggle('note-display', !isLyrics);
+  mdEditorArea.style.fontSize = `${settings.lyricsFontSize || 17}px`;
+  mdEditorArea.replaceChildren(renderMarkdown(startText));
+  mdEditorSession = {
+    kind, song, stored,
+    // Vergleichsstand für „geändert?“: so, wie der Editor den Ausgangstext
+    // schriebe — sonst gälte schon das bloße Öffnen eines anders
+    // geschriebenen Texts (z. B. „* Punkt“) als Änderung.
+    baseline: canonicalMarkdown(initial),
+    draftStored: fromDraft,
+    onSaved,
+  };
+  mdEditorUpdateEmpty();
+  mdEditorLayer.hidden = false;
+  mdEditorLayer.style.height = '';
+  mdEditorLayer.style.top = '';
+  mdEditorFitViewport();
+  openModal(mdEditorLayer, { initialFocus: mdEditorArea, onEscape: () => requestEditorDiscard() });
+  try { document.execCommand('styleWithCSS', false, false); } catch { /* ältere Engines */ }
+  // Cursor ausdrücklich an den Anfang: eine neue Auswahl verwirft auch eine
+  // Schreib-Formatierung (fett/kursiv …), die Chrome sonst aus der letzten
+  // Sitzung in einen leeren Editor mitnähme.
+  const caret = document.createRange();
+  caret.setStart(mdEditorArea, 0);
+  caret.collapse(true);
+  const sel = document.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(caret);
+  // Eigener Verlaufseintrag: die Zurück-Geste schließt nur den Editor (siehe popstate).
+  history.pushState({ ...(history.state || {}), mdEditor: true }, '', location.href);
+  mdEditorUpdateToolbar();
+  if (fromDraft) scheduleEditorDraft();
+}
+
+function closeMarkdownEditor({ fromPop = false } = {}) {
+  const session = mdEditorSession;
+  if (!session) return;
+  clearTimeout(mdEditorDraftTimer);
+  mdEditorDraftTimer = null;
+  mdEditorSession = null;
+  if (session.draftStored) deleteEditorDraft();
+  if (mdEditorSelectionInside()) document.getSelection().removeAllRanges();
+  mdEditorLayer.hidden = true;
+  closeModal(mdEditorLayer);
+  mdEditorArea.replaceChildren();
+  if (!fromPop && history.state?.mdEditor) goToolHistory(-1);
+}
+
+async function requestEditorDiscard({ fromPop = false } = {}) {
+  const session = mdEditorSession;
+  if (!session) return;
+  if (mdEditorText() !== session.baseline) {
+    // Zurück-Geste: den Eintrag gleich wieder anlegen, damit ein „Abbrechen“
+    // den Editor geschützt offen lässt.
+    if (fromPop) history.pushState({ ...(history.state || {}), mdEditor: true }, '', location.href);
+    const ok = await confirmDialog({
+      title: t('editor.discardTitle'), text: t('editor.discardText'),
+      okLabel: t('editor.discardOk'), danger: true,
+    });
+    if (mdEditorSession !== session) return;
+    if (!ok) { mdEditorArea.focus(); return; }
+    closeMarkdownEditor();
+    return;
+  }
+  closeMarkdownEditor({ fromPop });
+}
+
+async function saveMarkdownEditor() {
+  const session = mdEditorSession;
+  if (!session || session.saving) return;
+  const text = mdTrimTrailingLines(mdEditorText());
+  session.saving = true;
+  try {
+    await session.onSaved(text);
+  } catch (err) {
+    bannerError(t(session.kind === 'note' ? 'msg.noteSaveFailed' : 'msg.lyricsSaveFailed'), 'EDITOR-SAVE', err);
+    return;
+  } finally {
+    session.saving = false;
+  }
+  if (mdEditorSession === session) closeMarkdownEditor();
+}
+
+/** Zurück-Geste bei offenem Editor: wie ✕. → true, wenn sie hier behandelt wurde. */
+function closeMarkdownEditorFromHistory() {
+  if (!mdEditorSession) return false;
+  requestEditorDiscard({ fromPop: true });
+  return true;
+}
+
+for (const btn of $$('#md-editor .md-tool')) {
+  // Weder Fokus noch Auswahl stehlen — sonst klappt die iOS-Tastatur zu.
+  btn.addEventListener('pointerdown', (e) => e.preventDefault());
+  btn.addEventListener('mousedown', (e) => e.preventDefault());
+}
+for (const btn of $$('#md-editor [data-md-cmd]')) {
+  btn.addEventListener('click', () => {
+    if (!mdEditorSession) return;
+    if (!mdEditorSelectionInside() || document.activeElement !== mdEditorArea) {
+      const sel = document.getSelection();
+      const range = mdEditorSelectionInside() ? sel.getRangeAt(0).cloneRange() : null;
+      mdEditorArea.focus({ preventScroll: true });
+      sel.removeAllRanges();
+      if (range) sel.addRange(range);
+      else {
+        const end = document.createRange();
+        end.selectNodeContents(mdEditorArea);
+        end.collapse(false);
+        sel.addRange(end);
+      }
+    }
+    document.execCommand(btn.dataset.mdCmd, false, null);
+    mdEditorUpdateEmpty();
+    mdEditorUpdateToolbar();
+    scheduleEditorDraft();
+  });
+}
+$('#md-editor-discard').addEventListener('click', () => requestEditorDiscard());
+$('#md-editor-save').addEventListener('click', () => saveMarkdownEditor());
+
+mdEditorArea.addEventListener('input', () => {
+  mdEditorUpdateEmpty();
+  scheduleEditorDraft();
+});
+// Einfügen und Ablegen nur als reiner Text — fremdes HTML kommt nie hinein.
+mdEditorArea.addEventListener('paste', (e) => {
+  e.preventDefault();
+  const text = e.clipboardData?.getData('text/plain') || '';
+  if (text) document.execCommand('insertText', false, text.replace(/\r\n?/g, '\n'));
+});
+mdEditorArea.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const text = e.dataTransfer?.getData('text/plain') || '';
+  if (!text) return;
+  const sel = document.getSelection();
+  let range = null;
+  if (document.caretRangeFromPoint) range = document.caretRangeFromPoint(e.clientX, e.clientY);
+  else if (document.caretPositionFromPoint) {
+    const pos = document.caretPositionFromPoint(e.clientX, e.clientY);
+    if (pos) { range = document.createRange(); range.setStart(pos.offsetNode, pos.offset); range.collapse(true); }
+  }
+  if (range && mdEditorArea.contains(range.startContainer)) { sel.removeAllRanges(); sel.addRange(range); }
+  mdEditorArea.focus({ preventScroll: true });
+  document.execCommand('insertText', false, text.replace(/\r\n?/g, '\n'));
+});
+document.addEventListener('selectionchange', () => { if (mdEditorSession) mdEditorUpdateToolbar(); });
+window.visualViewport?.addEventListener('resize', mdEditorFitViewport);
+window.visualViewport?.addEventListener('scroll', mdEditorFitViewport);
+window.addEventListener('pagehide', () => { if (mdEditorSession) writeEditorDraft(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && mdEditorSession) writeEditorDraft();
+});
+
 // Gilt für beide Quellen — offiziell wie privat —, damit die A−/A+-Knöpfe
 // unabhängig davon wirken, welcher Text gerade zu sehen ist.
 const LYRICS_FONT_MIN = 13;
@@ -16535,7 +17142,7 @@ function applyLyricsFontSize() {
   $('#btn-lyrics-bigger').disabled = px >= LYRICS_FONT_MAX;
   $('#lyrics-text').style.fontSize = size;
   $('#lyrics-note-display').style.fontSize = size;
-  $('#lyrics-note-text').style.fontSize = size;
+  $('#note-display').style.fontSize = size;
 }
 
 const stepFontSize = async (delta) => {
@@ -16552,19 +17159,12 @@ $('#btn-lyrics-bigger').addEventListener('click', () => stepFontSize(2));
  * unten), nur mit eigenem Typ `lyricsNote`, damit er nie mit einer
  * Übe-Notiz verwechselt wird (getrennte Anzeige, getrennter Export,
  * getrennte „ein Eintrag je Lied"-Prüfung beim Wiederherstellen). Sichtbar
- * ist er entweder alleine (keine offizielle Fassung vorhanden — dann
- * verhält sich der Reiter genau wie NOTIZEN) oder über den Schalter
- * „Cloud / Lokal" neben der offiziellen Fassung.
+ * ist er entweder alleine (keine offizielle Fassung vorhanden) oder über den
+ * Schalter „Chor / Eigener" neben der offiziellen Fassung. Bearbeitet wird
+ * im Vollbild-Editor (openMarkdownEditor), gespeichert erst mit ✓.
  */
-const LYRICS_NOTE_SAVE_DELAY = 900;
-
 let playerLyricsNote = null;     // eigener Liedtext des offenen Songs, null = keiner
-let lyricsNoteSaveTimer = null;
-const lyricsNotePersistedText = new WeakMap();
 let lyricsSource = 'official';   // nur relevant, wenn beide Fassungen existieren
-// Lesemodus (reiner Text wie die offizielle Fassung) vs. Bearbeitungsmodus
-// (Textfeld) — siehe renderLyricsBlock(). Ohne eigenen Eintrag irrelevant.
-let lyricsNoteEditing = false;
 
 let lyricsNotePending = Promise.resolve();
 function lyricsNoteWrite(run) {
@@ -16591,10 +17191,7 @@ function newLyricsNote(song) {
 }
 
 async function loadSongLyricsNote() {
-  clearTimeout(lyricsNoteSaveTimer);
-  lyricsNoteSaveTimer = null;
   playerLyricsNote = null;
-  lyricsNoteEditing = false;
   if (!playerSong) { renderLyricsBlock(); return; }
 
   const song = playerSong;
@@ -16613,7 +17210,6 @@ async function loadSongLyricsNote() {
         lyricsNoteWrite(() => DB.metaPut(found)).catch((err) => console.error('[liedtext]', err));
       }
       playerLyricsNote = found;
-      lyricsNotePersistedText.set(found, found.text || '');
     }
   }
 
@@ -16621,10 +17217,6 @@ async function loadSongLyricsNote() {
   lyricsSource = playerSong?.lyrics ? 'official' : 'private';
   renderLyricsBlock();
 }
-
-const LYRICS_EDIT_ICON = '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/>';
-// Der Knopf trägt jetzt die Beschriftung „Fertig" — ein Haken genügt als Icon.
-const LYRICS_DONE_ICON = '<path d="M5 12.5l4.5 4.5L19 7.5"/>';
 
 /** Welcher Text gerade sichtbar ist — genutzt fürs Ein-/Ausblenden des
  *  Vorlesemodus-Knopfs UND für dessen Inhalt (siehe openLyricsPresent). */
@@ -16635,19 +17227,19 @@ function lyricsPresentSourceText() {
 }
 
 /**
- * Zeigt offiziellen Text, eigenen Text (als reiner Lesetext) oder — beim
- * Bearbeiten — die Textbox. Die Leiste oben (Quelle/Schriftgröße/Stift)
- * bleibt sichtbar, solange ein Song offen ist.
+ * Zeigt offiziellen oder eigenen Text formatiert (renderMarkdown). Die
+ * Leiste oben (Quelle/Schriftgröße/Bearbeiten) bleibt sichtbar, solange ein
+ * Song offen ist; „Bearbeiten“ gilt für beide Quellen (siehe
+ * editPlayerLyrics).
  */
 function renderLyricsBlock() {
   const hasOfficial = !!playerSong?.lyrics;
   const hasPrivate = playerLyricsNote !== null;
-  // Der Schalter bleibt immer sichtbar (siehe Nutzerwunsch) — „Cloud"
+  // Der Schalter bleibt immer sichtbar (siehe Nutzerwunsch) — „Chor"
   // wird nur ausgegraut, wenn es (noch) keinen offiziellen Text gibt, statt
   // wie zuvor den ganzen Schalter zu verstecken.
   const activeSource = hasOfficial ? lyricsSource : 'private';
   const showOfficial = activeSource === 'official';
-  const editing = !showOfficial && lyricsNoteEditing;
 
   $('#lyrics-toolbar').hidden = !playerSong;
   $('#lyrics-source-switch').hidden = !playerSong;
@@ -16658,25 +17250,18 @@ function renderLyricsBlock() {
   officialBtn.disabled = !hasOfficial;
   officialBtn.setAttribute('aria-disabled', String(!hasOfficial));
 
-  // Stift/Fertig-Knopf gilt nur für den eigenen Text — die offizielle
-  // Fassung aus dem Import lässt sich nicht bearbeiten. Bleibt als Leerplatz
-  // stehen (slot-hidden), statt zu verschwinden — sonst rutschen A−/A+ beim
-  // Quellenwechsel hin und her.
-  $('#btn-lyrics-note-edit').classList.toggle('slot-hidden', showOfficial);
-  $('#lyrics-edit-icon').innerHTML = editing ? LYRICS_DONE_ICON : LYRICS_EDIT_ICON;
-  $('#lyrics-edit-label').textContent = t(editing ? 'lyrics.doneAria' : 'lyrics.editAria');
+  // Ohne irgendeinen Text bleibt der Platz des Knopfs reserviert
+  // (slot-hidden), statt dass A−/A+ springen — dort führt der +-Knopf in
+  // der Mitte zum Editor.
+  $('#btn-lyrics-note-edit').classList.toggle('slot-hidden', !hasOfficial && !hasPrivate);
 
   $('#lyrics-text').hidden = !showOfficial;
-  if (showOfficial) $('#lyrics-text').textContent = playerSong.lyrics;
+  $('#lyrics-text').replaceChildren(showOfficial ? renderMarkdown(playerSong.lyrics) : '');
 
   $('#lyrics-private-block').hidden = showOfficial;
-  if (!showOfficial) {
-    $('#lyrics-note-display').hidden = !hasPrivate || editing;
-    if (hasPrivate) $('#lyrics-note-display').textContent = playerLyricsNote.text || '';
-    $('#lyrics-note-empty-hint').hidden = hasPrivate || editing;
-    $('#lyrics-note-editor').hidden = !editing;
-    $('#lyrics-note-text').value = hasPrivate ? (playerLyricsNote.text || '') : '';
-  }
+  $('#lyrics-note-display').hidden = showOfficial || !hasPrivate;
+  $('#lyrics-note-display').replaceChildren(!showOfficial && hasPrivate ? renderMarkdown(playerLyricsNote.text || '') : '');
+  $('#lyrics-note-empty-hint').hidden = showOfficial || hasPrivate;
 
   applyLyricsFontSize();
   setTabHasContent('lyrics', hasOfficial || hasPrivate);
@@ -16705,7 +17290,7 @@ function updateLyricsPresentFab() {
 async function openLyricsPresent() {
   const text = lyricsPresentSourceText();
   if (!text.trim()) return;
-  $('#lyrics-present-text').textContent = text;
+  $('#lyrics-present-text').replaceChildren(renderMarkdown(text));
   const el = $('#lyrics-present');
   el.dataset.theme = settings.presentTheme === 'light' ? 'light' : 'dark';
   el.hidden = false;
@@ -16737,123 +17322,67 @@ $$('#lyrics-source-switch .preset').forEach((btn) => {
   });
 });
 
-// Ein Knopf für beides: ohne Eintrag legt er einen an und öffnet die
-// Bearbeitungsbox, mit Eintrag schaltet er zwischen Lesen und Bearbeiten um.
-// „Fertig" speichert automatisch — ein leer gelassener Text löscht sich dabei
-// gleich mit (siehe saveLyricsNote), eine eigene Lösch-Fläche ist so unnötig.
-/* Erst beim Speichern entsteht ein Datensatz (siehe saveLyricsNote): wer die
-   Bearbeitung nur öffnet und wieder verlässt, hinterlässt keinen leeren Text. */
-function startLyricsNoteEditing() {
-  if (!playerSong || lyricsNoteEditing) return;
-  if (!playerLyricsNote) playerLyricsNote = newLyricsNote(playerSong);
-  if (!lyricsNotePersistedText.has(playerLyricsNote)) lyricsNotePersistedText.set(playerLyricsNote, '');
-  lyricsNoteEditing = true;
-  renderLyricsBlock();
-  $('#lyrics-note-text').focus();
-}
-
-$('#btn-lyrics-note-edit').addEventListener('click', async () => {
-  if (!playerSong) return;
-  if (!lyricsNoteEditing) { startLyricsNoteEditing(); return; }
-  await saveLyricsNote({ finish: true });
-  lyricsNoteEditing = false;
-  renderLyricsBlock();
-});
-
-// Der +-Knopf im Leerzustand ist nur eine zweite, näherliegende Tür zu
-// derselben Bearbeitung wie der Stift oben.
-$('#btn-lyrics-note-start').addEventListener('click', () => startLyricsNoteEditing());
-
-$('#lyrics-note-text').addEventListener('input', () => {
-  if (!playerLyricsNote) return;
-  clearTimeout(lyricsNoteSaveTimer);
-  lyricsNoteSaveTimer = setTimeout(() => { saveLyricsNote(); }, LYRICS_NOTE_SAVE_DELAY);
-});
-
-$('#lyrics-note-text').addEventListener('blur', () => { if (lyricsNoteSaveTimer) saveLyricsNote(); });
-
-async function saveLyricsNote({ finish = false } = {}) {
-  clearTimeout(lyricsNoteSaveTimer);
-  lyricsNoteSaveTimer = null;
-  const note = playerLyricsNote;
-  if (!note) return;
-
-  const text = $('#lyrics-note-text').value;
-
-  // „Fertig" mit leerem Text: der Liedtext verschwindet still. Beim
-  // automatischen Speichern bleibt das Feld dagegen offen.
-  if (finish && !text.trim()) {
-    await deleteLyricsNote();
-    return;
+/**
+ * Speichert bzw. löscht (leer nach trim) den eigenen Liedtext eines Songs —
+ * auch wenn inzwischen ein anderer Song offen ist (z. B. „nächster Titel“
+ * vom Sperrbildschirm, während der Editor offen war). Wirft bei einem
+ * Schreibfehler; der Editor bleibt dann offen.
+ */
+async function commitLyricsNoteText(song, text) {
+  const isCurrent = () => playerSong?.id === song.id;
+  let note = isCurrent() ? playerLyricsNote : null;
+  if (!note) {
+    await lyricsNotePending.catch(() => {});
+    note = noteForSong(await DB.metaByType('lyricsNote').catch(() => []), song);
   }
-
-  note.text = text;
-  note.songTitle = playerSong?.title || note.songTitle;
-  note.updatedAt = new Date().toISOString();
-
-  try {
-    await lyricsNoteWrite(() => DB.metaPut(note));
-    lyricsNotePersistedText.set(note, text);
-  } catch (err) {
-    bannerError(t('msg.lyricsSaveFailed'), 'LYRICS-NOTE-SAVE', err);
-  }
-}
-
-/** @returns {Promise<boolean>} ob der eigene Liedtext tatsächlich gelöscht wurde. */
-async function deleteLyricsNote() {
-  clearTimeout(lyricsNoteSaveTimer);
-  lyricsNoteSaveTimer = null;
-  const note = playerLyricsNote;
-  const prevEditing = lyricsNoteEditing;
-  const prevSource = lyricsSource;
-  playerLyricsNote = null;
-  lyricsNoteEditing = false;
-  lyricsSource = playerSong?.lyrics ? 'official' : 'private';
-  renderLyricsBlock();
-  if (!note) return true;
-  try {
-    await lyricsNoteWrite(() => DB.metaDelete(note.key));
-    return true;
-  } catch (err) {
-    // Der Datensatz steht noch in der Datenbank — das darf nicht als
-    // „gelöscht" durchgehen, sonst ist der Liedtext nach dem nächsten Start
-    // unerwartet wieder da.
-    playerLyricsNote = note;
-    lyricsNoteEditing = prevEditing;
-    lyricsSource = prevSource;
-    renderLyricsBlock();
-    bannerError(t('msg.lyricsDeleteFailed'), 'LYRICS-NOTE-DELETE', err);
-    return false;
-  }
-}
-
-/** Beim Schließen des Players oder beim Wegwischen der App sichern. */
-function flushLyricsNote() {
-  const note = playerLyricsNote;
-  if (!note) return;
-  const text = $('#lyrics-note-text').value;
-
   if (!text.trim()) {
-    playerLyricsNote = null;
-    lyricsNoteEditing = false;
-    clearTimeout(lyricsNoteSaveTimer);
-    lyricsNoteSaveTimer = null;
-    renderLyricsBlock();
-    lyricsNoteWrite(() => DB.metaDelete(note.key))
-      .catch((err) => bannerError(t('msg.lyricsDeleteFailed'), 'LYRICS-NOTE-DELETE', err));
+    if (note) await lyricsNoteWrite(() => DB.metaDelete(note.key));
+    if (isCurrent()) {
+      playerLyricsNote = null;
+      lyricsSource = playerSong?.lyrics ? 'official' : 'private';
+      renderLyricsBlock();
+    }
     return;
   }
-  if (text === lyricsNotePersistedText.get(note) && !lyricsNoteSaveTimer) return;
-
-  clearTimeout(lyricsNoteSaveTimer);
-  lyricsNoteSaveTimer = null;
-  note.text = text;
-  note.updatedAt = new Date().toISOString();
-  const saved = { ...note };
-  lyricsNoteWrite(() => DB.metaPut(saved))
-    .then(() => lyricsNotePersistedText.set(note, text))
-    .catch((err) => bannerError(t('msg.lyricsSaveFailed'), 'LYRICS-NOTE-SAVE', err));
+  const record = { ...(note || newLyricsNote(song)) };
+  if (record.text === text && note) return;   // unverändert gespeichert
+  record.text = text;
+  record.songId = song.id;
+  record.songTitle = song.title || record.songTitle;
+  record.updatedAt = new Date().toISOString();
+  await lyricsNoteWrite(() => DB.metaPut(record));
+  if (isCurrent()) {
+    playerLyricsNote = record;
+    lyricsSource = 'private';
+    renderLyricsBlock();
+  }
 }
+
+/**
+ * Editor für den eigenen Liedtext öffnen. Ohne eigenen Text mit sichtbarer
+ * offizieller Fassung: eine Kopie davon (eigener Text entsteht erst mit ✓);
+ * mit eigenem Text: zur Quelle „Eigener“ wechseln und diesen öffnen.
+ * `text` überschreibt die Vorgabe (LRCLIB).
+ */
+async function editPlayerLyrics({ text = null, ignoreDraft = false } = {}) {
+  const song = playerSong;
+  if (!song) return;
+  const stored = playerLyricsNote?.text || '';
+  let preset = text;
+  if (preset === null && !playerLyricsNote && song.lyrics) {
+    const showsOfficial = lyricsSource === 'official';
+    if (showsOfficial) preset = song.lyrics;
+  }
+  if (playerLyricsNote && lyricsSource !== 'private') { lyricsSource = 'private'; renderLyricsBlock(); }
+  await openMarkdownEditor({
+    kind: 'lyricsNote', song, stored, text: preset, ignoreDraft,
+    onSaved: (value) => commitLyricsNoteText(song, value),
+  });
+}
+
+$('#btn-lyrics-note-edit').addEventListener('click', () => editPlayerLyrics());
+// Der +-Knopf im Leerzustand öffnet den Editor leer.
+$('#btn-lyrics-note-start').addEventListener('click', () => editPlayerLyrics());
 
 function iconPdf() {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -16876,10 +17405,6 @@ const PLAYER_TABS = ['loops', 'rec', 'lyrics', 'notes'];
 
 function setPlayerTab(tab) {
   if (!PLAYER_TABS.includes(tab)) return;
-  // Wer den Notizen-Reiter verlässt, hat nichts mehr zu speichern: Eingaben
-  // sofort sichern, eine leer gelassene Notiz verschwindet still.
-  if (tab !== 'notes' && $('#tab-btn-notes').getAttribute('aria-selected') === 'true') flushNote();
-  if (tab !== 'lyrics' && $('#tab-btn-lyrics').getAttribute('aria-selected') === 'true') flushLyricsNote();
   for (const name of PLAYER_TABS) {
     $(`#tab-btn-${name}`).setAttribute('aria-selected', String(name === tab));
     // Roving tabindex (F-08): nur der ausgewählte Reiter ist per Tab
@@ -17090,24 +17615,16 @@ $('#btn-scores-hint').addEventListener('click', openScoresModal);
 $('#scores-modal-close').addEventListener('click', closeScoresModal);
 
 /* ==========================================================================
-   NOTIZEN — freier Text je Lied (ohne Formatierung)
+   NOTIZEN — freier Text je Lied (Format wie der eigene Liedtext)
 
    Eigener Datensatz statt eines Feldes im Song: so übersteht eine Notiz das
    Löschen und erneute Importieren der Aufnahmen, genau wie ein Loop. Solange
-   es keine Notiz gibt, steht im Player nur ein Knopf — das Textfeld erscheint
-   erst, wenn es gebraucht wird.
-
-   Gespeichert wird automatisch, aber nicht bei jedem Tastendruck: eine kurze
-   Ruhepause reicht, danach ist es ein Schreibvorgang von wenigen hundert Byte.
-   Es gibt keinen Speichern- oder Löschen-Knopf: wer den Text leert und den
-   Reiter oder Song verlässt, dessen Notiz verschwindet still (flushNote).
+   es keine Notiz gibt, steht im Player nur ein +-Knopf. Bearbeitet wird im
+   Vollbild-Editor (openMarkdownEditor), gespeichert erst mit ✓; ✓ mit
+   leerem Text löscht die Notiz.
    ========================================================================== */
 
-const NOTE_SAVE_DELAY = 900;   // ms Tippruhe, bevor automatisch gespeichert wird
-
 let playerNote   = null;   // Notiz des offenen Songs, null = keine
-let noteSaveTimer = null;  // läuft nach dem Tippen
-const notePersistedText = new WeakMap();
 
 // Schreibvorgänge laufen nacheinander. Sonst liest das nächste Lied seine
 // Notiz, während die des vorherigen noch geschrieben wird.
@@ -17145,8 +17662,6 @@ function noteForSong(notes, song) {
 }
 
 async function loadSongNote() {
-  clearTimeout(noteSaveTimer);
-  noteSaveTimer = null;
   playerNote = null;
   renderNoteBlock();
   if (!playerSong) return;
@@ -17173,95 +17688,55 @@ async function loadSongNote() {
   }
 
   playerNote = found;
-  notePersistedText.set(found, found.text || '');
   renderNoteBlock();
 }
 
-/** Textfeld oder Knopf — je nachdem, ob es schon eine Notiz gibt. */
+/** Formatierte Lesesicht mit Bearbeiten-Knopf oder der +-Knopf. */
 function renderNoteBlock() {
   const has = playerNote !== null;
   $('#note-empty').hidden = has;
-  $('#note-editor').hidden = !has;
-  $('#note-text').value = has ? (playerNote.text || '') : '';
+  $('#note-toolbar').hidden = !has;
+  $('#note-display').hidden = !has;
+  $('#note-display').replaceChildren(has ? renderMarkdown(playerNote.text || '') : '');
+  $('#note-display').style.fontSize = `${settings.lyricsFontSize || 17}px`;
   setTabHasContent('notes', has);
 }
 
-$('#btn-note-add').addEventListener('click', () => {
-  if (!playerSong || playerNote) return;
-  // Erst beim Speichern entsteht ein Datensatz: wer den Knopf nur ausprobiert,
-  // hinterlässt keine leere Notiz.
-  playerNote = newNote(playerSong);
-  notePersistedText.set(playerNote, '');
-  renderNoteBlock();
-  $('#note-text').focus();
-});
-
-$('#note-text').addEventListener('input', () => {
-  if (!playerNote) return;
-  clearTimeout(noteSaveTimer);
-  noteSaveTimer = setTimeout(() => { saveNote(); }, NOTE_SAVE_DELAY);
-});
-
-// Wer das Feld verlässt, will nicht auf die Tippruhe warten.
-$('#note-text').addEventListener('blur', () => { if (noteSaveTimer) saveNote(); });
-
-async function saveNote() {
-  clearTimeout(noteSaveTimer);
-  noteSaveTimer = null;
-  const note = playerNote;
-  if (!note) return;
-
-  // Das Feld bleibt beim automatischen Speichern offen, auch wenn es leer ist
-  // — sonst verschwindet es unter den Händen, während jemand neu schreibt.
-  // Eine leere Notiz räumt erst flushNote weg (Reiter-/Songwechsel, Wegwischen).
-  const text = $('#note-text').value;
-  note.text = text;
-  note.songTitle = playerSong?.title || note.songTitle;
-  note.updatedAt = new Date().toISOString();
-
-  try {
-    await noteWrite(() => DB.metaPut(note));
-    notePersistedText.set(note, text);
-  } catch (err) {
-    bannerError(t('msg.noteSaveFailed'), 'NOTE-SAVE', err);
+/** Wie commitLyricsNoteText(), für die Notiz. */
+async function commitNoteText(song, text) {
+  const isCurrent = () => playerSong?.id === song.id;
+  let note = isCurrent() ? playerNote : null;
+  if (!note) {
+    await notePending.catch(() => {});
+    note = noteForSong(await DB.metaByType('note').catch(() => []), song);
   }
-}
-
-/**
- * Sichert, was noch offen ist: beim Schließen des Players, Songwechsel,
- * Reiterwechsel und Wegwischen der App. Liest den Text sofort — danach darf
- * der Player längst zu sein. Eine leer gelassene Notiz verschwindet dabei
- * still (kein Dialog), wie beim eigenen Liedtext.
- */
-function flushNote() {
-  const note = playerNote;
-  if (!note) return;
-  const text = $('#note-text').value;
-
   if (!text.trim()) {
-    playerNote = null;
-    clearTimeout(noteSaveTimer);
-    noteSaveTimer = null;
-    renderNoteBlock();
-    noteWrite(() => DB.metaDelete(note.key))
-      .catch((err) => bannerError(t('msg.noteDeleteFailed'), 'NOTE-DELETE', err));
+    if (note) await noteWrite(() => DB.metaDelete(note.key));
+    if (isCurrent()) { playerNote = null; renderNoteBlock(); }
     return;
   }
-  if (text === notePersistedText.get(note) && !noteSaveTimer) return;
-
-  clearTimeout(noteSaveTimer);
-  noteSaveTimer = null;
-  note.text = text;
-  note.updatedAt = new Date().toISOString();
-  const saved = { ...note };
-  noteWrite(() => DB.metaPut(saved))
-    .then(() => notePersistedText.set(note, text))
-    .catch((err) => bannerError(t('msg.noteSaveFailed'), 'NOTE-SAVE', err));
+  const record = { ...(note || newNote(song)) };
+  if (record.text === text && note) return;   // unverändert gespeichert
+  record.text = text;
+  record.songId = song.id;
+  record.songTitle = song.title || record.songTitle;
+  record.updatedAt = new Date().toISOString();
+  await noteWrite(() => DB.metaPut(record));
+  if (isCurrent()) { playerNote = record; renderNoteBlock(); }
 }
 
-// Auf dem Handy endet eine Sitzung selten mit einem Klick: der Bildschirm geht
-// aus oder die App wird weggewischt. Beides ist die letzte Gelegenheit.
-window.addEventListener('pagehide', () => { flushNote(); flushLyricsNote(); });
+function editPlayerNote() {
+  const song = playerSong;
+  if (!song) return;
+  openMarkdownEditor({
+    kind: 'note', song, stored: playerNote?.text || '',
+    onSaved: (value) => commitNoteText(song, value),
+  });
+}
+
+$('#btn-note-add').addEventListener('click', editPlayerNote);
+$('#btn-note-edit').addEventListener('click', editPlayerNote);
+
 // Das Mikrofon darf eine verlassene Seite nicht überleben: ein offener Stream
 // hielte bei Bluetooth-Kopfhörern den Telefonie-Modus (dumpfer Mono-Klang,
 // auch in anderen Apps). Eine laufende Aufnahme wird regulär beendet (der
@@ -17278,9 +17753,6 @@ window.addEventListener('pagehide', () => {
     recStream = null;
   }
   stopLevelMeter();
-});
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') { flushNote(); flushLyricsNote(); }
 });
 
 // Diagnose: die Page-Lifecycle-Ereignisse zeigen, ob der Browser die Seite
@@ -17420,51 +17892,62 @@ async function showPrintSelectionDialog(title, items) {
   });
 }
 
-/** Füllt #print-sheet und ruft den nativen Druckdialog auf. */
+/** Füllt #print-sheet (formatiert, siehe renderMarkdown) und ruft den nativen Druckdialog auf. */
 function printItems(heading, items) {
   const host = $('#print-sheet');
   host.textContent = '';
   host.append(el('h1', { text: heading }));
   for (const item of items) {
-    host.append(el('div', { class: 'print-entry' },
-      el('h2', { text: item.songTitle }),
-      el('div', { class: 'print-text', text: String(item.text).trimEnd() })));
+    const body = el('div', { class: 'print-text md-text' });
+    body.append(renderMarkdown(String(item.text).trimEnd()));
+    host.append(el('div', { class: 'print-entry' }, el('h2', { text: item.songTitle }), body));
   }
   window.print();
 }
 
-/** Baut aus den ausgewählten Einträgen einen menschenlesbaren Klartext. */
-function printableToText(kind, heading, items) {
+/* Maschinenlesbare Art-Kennung des Exports — ein HTML-Kommentar, den jede
+   Markdown-Anzeige verschluckt. Bewusst nicht übersetzt. */
+const PRINTABLE_MD_MARKER = 'chor-app-export';
+const PRINTABLE_OLD_RULE = '='.repeat(40);
+
+/**
+ * Baut aus den ausgewählten Einträgen gültiges, lesbares Markdown: Kennung,
+ * Überschrift, Datum, dann je Song „## Titel“ und darunter der Text (der
+ * ist schon im Liedtext-Format; eine eigene Zeile „## …“ kann er nicht
+ * enthalten, der Serializer maskiert „#“ am Zeilenanfang).
+ */
+function printableToMarkdown(kind, heading, items) {
   const lines = [
-    t('printable.exportHeader').replace('{kind}', kind),
-    heading,
+    `<!-- ${PRINTABLE_MD_MARKER}: ${kind} -->`,
+    `# ${heading}`,
+    '',
     t('printable.exportedOn').replace('{date}', new Date().toLocaleDateString(currentLocale())),
     '',
   ];
   for (const item of items) {
-    lines.push('='.repeat(40), item.songTitle, '='.repeat(40));
-    lines.push(String(item.text).trimEnd(), '');
+    lines.push(`## ${String(item.songTitle).replace(/\s+/g, ' ').trim()}`, '', String(item.text).trimEnd(), '');
   }
   return lines.join('\n');
 }
 
 /**
- * Speichert/verschickt die Auswahl als echte .txt-Datei — zum Weitergeben an
- * einen anderen Computer und dortigen Weiterbearbeiten. Reiner Text statt
- * RTF/OTF, weil das auf jedem Gerät ohne Zusatz-App lesbar und editierbar ist.
+ * Speichert/verschickt die Auswahl als .md-Datei — zum Weitergeben an einen
+ * anderen Computer und dortigen Weiterbearbeiten. Markdown ist reiner Text:
+ * auf jedem Gerät ohne Zusatz-App lesbar und editierbar.
  */
 async function exportPrintableFile(kind, heading, items) {
-  const text = printableToText(kind, heading, items);
+  const text = printableToMarkdown(kind, heading, items);
   const date = new Date().toISOString().slice(0, 10);
   const safeHeading = heading.replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'Export';
-  const fileName = `${safeHeading}-${date}.txt`;
-  const file = new File([text], fileName, { type: 'text/plain;charset=utf-8' });
+  const fileName = `${safeHeading}-${date}.md`;
+  const type = 'text/markdown;charset=utf-8';
+  const file = new File([text], fileName, { type });
 
   if (navigator.canShare?.({ files: [file] })) {
     try { await navigator.share({ files: [file], title: heading }); return; }
     catch (err) { if (err?.name === 'AbortError') return; }
   }
-  downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), fileName);
+  downloadBlob(new Blob([text], { type }), fileName);
 }
 
 async function printFlow(kind, label, heading, readErrorCode) {
@@ -17492,14 +17975,47 @@ const PRINTABLE_IMPORT_MAX_BYTES = 10 * 1024 * 1024;
 const PRINTABLE_IMPORT_MAX_ITEMS = 10000;
 
 /**
- * Liest genau das Klartextformat, das printableToText() erzeugt. Exporte aus
+ * Liest den Export von Notizen/eigenen Liedtexten: das Markdown-Format
+ * (printableToMarkdown) und das ältere Klartextformat mit „=====“-Linien
+ * (dessen Texte sind reiner Text und werden deshalb maskiert). Exporte aus
  * älteren App-Versionen ohne maschinenlesbare Kopfzeile bleiben kompatibel.
+ * → [{ songTitle, text }] im Liedtext-Format; wirft WRONG_KIND,
+ * INVALID_FORMAT oder TOO_MANY_ITEMS.
  */
 function parsePrintableText(text, expectedKind) {
   const normalized = String(text).replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
-  // Die Kopfzeile ist übersetzt (printable.exportHeader) — erkannt wird sie
-  // deshalb in jeder Sprache, sonst fiele die Artprüfung für Dateien aus der
-  // englischen oder polnischen Oberfläche stillschweigend weg.
+  const lines = normalized.split('\n');
+  const items = [];
+  const seenTitles = new Set();
+  const addItem = (songTitle, entryText) => {
+    if (!songTitle || !entryText.trim()) throw new Error('INVALID_FORMAT');
+    const normalizedTitle = normalizeTitle(songTitle);
+    if (seenTitles.has(normalizedTitle)) throw new Error('INVALID_FORMAT');
+    seenTitles.add(normalizedTitle);
+    items.push({ songTitle, text: entryText });
+    if (items.length > PRINTABLE_IMPORT_MAX_ITEMS) throw new Error('TOO_MANY_ITEMS');
+  };
+
+  if (!lines.includes(PRINTABLE_OLD_RULE)) {
+    const marker = normalized.match(/^[ \t]*<!--[ \t]*chor-app-export:[ \t]*(\w+)[ \t]*-->[ \t]*$/m);
+    if (marker && marker[1] !== expectedKind) throw new Error('WRONG_KIND');
+    const headingRe = /^##[ \t]+(.*\S)[ \t]*$/;
+    for (let i = 0; i < lines.length;) {
+      const m = headingRe.exec(lines[i]);
+      if (!m) { i++; continue; }
+      i++;
+      const content = [];
+      while (i < lines.length && !headingRe.test(lines[i])) content.push(lines[i++]);
+      if (content.length && !content[0].trim()) content.shift();   // Leerzeile nach der Überschrift
+      addItem(m[1].trim(), content.join('\n').trimEnd());
+    }
+    if (!items.length) throw new Error('INVALID_FORMAT');
+    return items;
+  }
+
+  // Altes Klartextformat. Die Kopfzeile ist übersetzt (printable.exportHeader)
+  // — erkannt wird sie deshalb in jeder Sprache, sonst fiele die Artprüfung
+  // für Dateien aus der englischen oder polnischen Oberfläche weg.
   const escRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const headers = [...new Set(Object.values(STRINGS).map((lang) => lang['printable.exportHeader']).filter(Boolean))]
     .map((h) => escRe(h).replace(escRe('{kind}'), '(note|lyricsNote)'));
@@ -17507,23 +18023,14 @@ function parsePrintableText(text, expectedKind) {
   const markerKind = marker ? marker.slice(1).find(Boolean) : null;
   if (markerKind && markerKind !== expectedKind) throw new Error('WRONG_KIND');
 
-  const lines = normalized.split('\n');
-  const items = [];
-  const seenTitles = new Set();
   for (let i = 0; i < lines.length;) {
-    if (lines[i] !== '='.repeat(40)) { i++; continue; }
-    if (i + 2 >= lines.length || lines[i + 2] !== '='.repeat(40)) throw new Error('INVALID_FORMAT');
+    if (lines[i] !== PRINTABLE_OLD_RULE) { i++; continue; }
+    if (i + 2 >= lines.length || lines[i + 2] !== PRINTABLE_OLD_RULE) throw new Error('INVALID_FORMAT');
     const songTitle = lines[i + 1].trim();
     i += 3;
     const content = [];
-    while (i < lines.length && lines[i] !== '='.repeat(40)) content.push(lines[i++]);
-    const entryText = content.join('\n').trimEnd();
-    if (!songTitle || !entryText) throw new Error('INVALID_FORMAT');
-    const normalizedTitle = normalizeTitle(songTitle);
-    if (seenTitles.has(normalizedTitle)) throw new Error('INVALID_FORMAT');
-    seenTitles.add(normalizedTitle);
-    items.push({ songTitle, text: entryText });
-    if (items.length > PRINTABLE_IMPORT_MAX_ITEMS) throw new Error('TOO_MANY_ITEMS');
+    while (i < lines.length && lines[i] !== PRINTABLE_OLD_RULE) content.push(lines[i++]);
+    addItem(songTitle, escapeMarkdown(content.join('\n').trimEnd()));
   }
   if (!items.length) throw new Error('INVALID_FORMAT');
   return items;
@@ -21516,7 +22023,7 @@ function runSelfTests() {
   // Zähler statt Handzählung — wächst automatisch mit jeder neuen Prüfung
   // unten mit, statt eine Summe von Hand nachpflegen zu müssen.
   let checks = 0;
-  const printableFixture = printableToText('note', 'Notizen', [
+  const printableFixture = printableToMarkdown('note', 'Notizen', [
     { songTitle: 'Erster Song', text: 'Zeile eins\nZeile zwei' },
     { songTitle: 'Zweiter Song', text: t('notes.another') },
   ]);
@@ -21526,6 +22033,136 @@ function runSelfTests() {
       || parsedPrintable[0].songTitle !== 'Erster Song'
       || parsedPrintable[0].text !== 'Zeile eins\nZeile zwei') {
     failed.push('Notiz-Export müsste sich verlustfrei wieder importieren lassen');
+  }
+  // Liedtext-Format (Markdown-Teilmenge): Parser, Renderer, Serializer, Escapes.
+  checks++;
+  {
+    const runsOf = (line) => parseMdInline(line).map((r) => `${r.f}:${r.text}`).join('|');
+    const inlineCases = [
+      ['**fett**', `${MD_B}:fett`],
+      ['*kursiv* und _auch_', `${MD_I}:kursiv|0: und |${MD_I}:auch`],
+      ['<u>unter</u>', `${MD_U}:unter`],
+      ['***beides***', `${MD_B | MD_I}:beides`],
+      ['<u>**_alle_**</u>', `${MD_B | MD_I | MD_U}:alle`],
+      ['5 * 3 = 15', '0:5 * 3 = 15'],
+      ['**offen', '0:**offen'],
+      ['a ** b **', '0:a ** b **'],
+      ['\\*kein\\* \\_x\\_ \\\\ \\<u>', '0:*kein* _x_ \\ <u>'],
+      ['<b>nein</b> <U>ja</U>', `0:<b>nein</b> |${MD_U}:ja`],
+      ['f***', '0:f***'],
+    ];
+    for (const [src, want] of inlineCases) {
+      if (runsOf(src) !== want) failed.push(`parseMdInline(${JSON.stringify(src)}) = ${runsOf(src)}, erwartet ${want}`);
+    }
+    const blocks = parseMarkdown('Strophe\n\n- a\n* b\n• c\n2. zwei\n7. drei\nEnde');
+    if (blocks.map((b) => b.type).join(',') !== 'p,p,ul,ol,p' || blocks[2].items.length !== 3
+        || blocks[3].start !== 2 || blocks[3].items.length !== 2 || blocks[1].runs.length !== 0) {
+      failed.push('parseMarkdown: Leerzeilen, Listen und Startzahl falsch erkannt');
+    }
+    // Rundreise Text → Editor-DOM → Text (kanonische Schreibweise).
+    const host = document.createElement('div');
+    const roundTrip = (text) => { host.replaceChildren(renderMarkdown(text)); return serializeMdEditor(host); };
+    const canonical = [
+      'Ganz normaler Text\nohne Auszeichnung\n\n\nmit Leerzeilen  und  Leerzeichen ',
+      '**fett** *kursiv* <u>unter</u> **_fk_** <u>**uf**</u> <u>*uk*</u> <u>**_ufk_**</u>',
+      '**fett *fett-kursiv* fett** *k* **_kf_** *k* <u>u **ub** u</u>',
+      '**_x_**_y_ **a_b_**_c_ _a_**b**_c_\\*\\**d*',
+      '- eins\n- **zwei**\n\n2. Start bei zwei\n3. weiter',
+      '\\- kein Punkt\n1\\. keine Liste\n\\# keine Überschrift\n\\• auch nicht',
+      '5 \\* 3 = 15, f\\*\\*\\*, a\\_b\\_c, C:\\\\Pfad, \\<u>kein Tag\\</u>',
+      '<script>alert(1)</script> <img src=x onerror=alert(2)>',
+      '',
+    ];
+    for (const text of canonical) {
+      const got = roundTrip(text);
+      if (got !== text) failed.push(`Editor-Rundreise: ${JSON.stringify(text)} → ${JSON.stringify(got)}`);
+    }
+    host.replaceChildren(renderMarkdown('<script>alert(1)</script> <img src=x onerror=alert(2)>'));
+    if (host.querySelector('script, img') || !host.textContent.includes('<script>')) {
+      failed.push('renderMarkdown: HTML im Text muss Text bleiben');
+    }
+    host.replaceChildren(renderMarkdown('2. b\n3. c'));
+    if (host.querySelector('ol')?.getAttribute('start') !== '2') failed.push('renderMarkdown: <ol start> fehlt');
+    // Andere Schreibweisen lesen sich gleich und werden kanonisch geschrieben.
+    const variants = [['_k_ * p', '*k* \\* p'], ['*k **kf** k*', '*k* **_kf_** *k*'], ['***fk***', '**_fk_**'], ['* a\n• b', '- a\n- b'], ['4. a\n9. b', '4. a\n5. b'], ['**x **', '\\*\\*x \\*\\*']];
+    for (const [src, want] of variants) {
+      if (canonicalMarkdown(src) !== want) failed.push(`canonicalMarkdown(${JSON.stringify(src)}) = ${JSON.stringify(canonicalMarkdown(src))}`);
+    }
+    // Was Browser beim Bearbeiten erzeugen (fester Testtext, kein Nutzerinhalt).
+    const tpl = document.createElement('template');
+    const fromHtml = (html) => { tpl.innerHTML = html; return serializeMdEditor(tpl.content); };
+    const domCases = [
+      ['erste<div>zweite</div><div><br></div><div>vierte<br></div>', 'erste\nzweite\n\nvierte'],
+      ['<p>a<br>b<br><br></p><p>c</p>', 'a\nb\n\nc'],
+      ['<strong>f</strong><em>k</em><span style="font-weight:700">s</span><span style="font-style:italic">t</span><span style="text-decoration:underline">u</span>',
+        '**f**_k_**s**_t_<u>u</u>'],
+      ['<b>a <span style="font-weight:normal">b</span> c</b>', '**a** b **c**'],
+      ['<b> fett </b>x', ' **fett** x'],
+      ['<ol start="3"><li>a</li><li><br></li></ol><ul><li><i>b</i></li></ul>', '3. a\n4. \n- *b*'],
+      ['<div><font color="red">rot</font> <a href="#">Link</a></div><table><tr><td>Zelle</td></tr></table>', 'rot Link\nZelle'],
+      ['<br>', ''],
+      ['- <b>x</b>', '\\- **x**'],
+    ];
+    for (const [html, want] of domCases) {
+      const got = fromHtml(html);
+      if (got !== want) failed.push(`serializeMdEditor(${JSON.stringify(html)}) = ${JSON.stringify(got)}, erwartet ${JSON.stringify(want)}`);
+    }
+    // Zufallsrundreise (fester Startwert): beliebige Zeichen mit beliebiger
+    // Formatierung → Text → wieder dieselben Zeichen; nur Leerraum am Rand
+    // einer Formatierung darf sie verlieren.
+    {
+      let seed = 20261205;
+      const rnd = (k) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return Math.floor((seed / 4294967296) * k); };
+      const alphabet = ['a', 'b', ' ', '*', '_', '\\', '<', 'u', '>', '/', '-', '1', '.', '#', '•'];
+      let bad = null;
+      for (let iter = 0; iter < 3000 && !bad; iter++) {
+        const chars = [];
+        let f = rnd(8);
+        for (let k = 1 + rnd(16); k > 0; k--) { if (!rnd(3)) f = rnd(8); chars.push([alphabet[rnd(alphabet.length)], f]); }
+        const md = mdSerializeChars(chars);
+        const back = parseMdInline(md).flatMap((r) => [...r.text].map((c) => [c, r.f]));
+        if (back.length !== chars.length || back.some(([c, g], k) => c !== chars[k][0] || (!/\s/.test(c) && g !== chars[k][1]))) bad = md;
+      }
+      if (bad !== null) failed.push(`Markdown-Zufallsrundreise: ${JSON.stringify(bad)} liest sich anders`);
+    }
+    // Escape: Fremdtext bleibt exakt dieser Text, Altbestand ohne Sonderzeichen unverändert.
+    for (const plain of ['f*** you', '- Strophe\n1. Mal\n# 3\n• x\n\\ <u>', 'Ganz normaler Text\n\nzwei Strophen']) {
+      const md = escapeMarkdown(plain);
+      host.replaceChildren(renderMarkdown(md));
+      const shown = [...host.children].map((d) => d.textContent).join('\n');
+      if (shown !== plain || host.querySelector('b, i, u, ul, ol')) failed.push(`escapeMarkdown(${JSON.stringify(plain)}) → ${JSON.stringify(md)}`);
+    }
+    if (escapeMarkdown('Ganz normaler Text\n\nzwei Strophen') !== 'Ganz normaler Text\n\nzwei Strophen') {
+      failed.push('escapeMarkdown darf Text ohne Sonderzeichen nicht verändern');
+    }
+  }
+  // Export/Import von Notizen und eigenen Liedtexten: neues Markdown und altes Klartextformat.
+  checks++;
+  {
+    const items = [
+      { songTitle: 'Lied A', text: '**fett**\n\n- Punkt\n\\## keine Überschrift\n2. ab zwei' },
+      { songTitle: 'Lied B', text: '\nmit Leerzeile vorn' },
+    ];
+    const md = printableToMarkdown('lyricsNote', 'Eigene Liedtexte', items);
+    const back = parsePrintableText(md, 'lyricsNote');
+    if (!md.startsWith('<!-- chor-app-export: lyricsNote -->\n# ') || back.length !== 2
+        || back[0].text !== items[0].text || back[1].text !== items[1].text || back[1].songTitle !== 'Lied B') {
+      failed.push('Markdown-Export müsste sich verlustfrei wieder importieren lassen');
+    }
+    try { parsePrintableText(md, 'note'); failed.push('Markdown-Export: falsche Art müsste abgelehnt werden'); }
+    catch (err) { if (err.message !== 'WRONG_KIND') failed.push('Markdown-Export: falsche Art nicht eindeutig erkannt'); }
+    const foreign = parsePrintableText('# Meine Notizen\n\nVorspann\n\n## Song X\nText *x*\n\n### Unterpunkt\n## Song Y\n\n- a\n', 'note');
+    if (foreign.length !== 2 || foreign[0].text !== 'Text *x*\n\n### Unterpunkt' || foreign[1].text !== '- a') {
+      failed.push('Fremde Markdown-Datei müsste nach „## Titel“ gelesen werden');
+    }
+    const rule = '='.repeat(40);
+    const old = `${STRINGS.en['printable.exportHeader'].replace('{kind}', 'note')}\nNotes\n\n${rule}\nAlter Song\n${rule}\n5 * 3\n- kein Punkt\n`;
+    const oldBack = parsePrintableText(old, 'note');
+    if (oldBack.length !== 1 || oldBack[0].songTitle !== 'Alter Song' || oldBack[0].text !== '5 \\* 3\n\\- kein Punkt') {
+      failed.push('Altes .txt-Exportformat müsste gelesen und maskiert werden');
+    }
+    try { parsePrintableText(old, 'lyricsNote'); failed.push('Altes Format: falsche Art müsste abgelehnt werden'); }
+    catch (err) { if (err.message !== 'WRONG_KIND') failed.push('Altes Format: falsche Art nicht eindeutig erkannt'); }
   }
   // LRCLIB: Zeitmarken raus, Dubletten/Instrumentals/Unbrauchbares weg.
   checks++;
@@ -21565,18 +22202,18 @@ function runSelfTests() {
     if (!b.stale) failed.push('latestRuns: invalidate() müsste auch den neuesten Lauf veralten lassen');
   }
   // ReDoS-Regression (SEC-FILE-9): String(...).replace(/\s+$/, '') war für
-  // sehr viel abschließenden Leerraum quadratisch — printableToText() nutzt
-  // jetzt trimEnd(). Laufzeitschutz statt Zeitmessung, siehe oben.
+  // sehr viel abschließenden Leerraum quadratisch — printableToMarkdown()
+  // nutzt jetzt trimEnd(). Laufzeitschutz statt Zeitmessung, siehe oben.
   checks++;
   const trimStart = Date.now();
-  const trimmedExport = printableToText('note', 'Notizen', [
+  const trimmedExport = printableToMarkdown('note', 'Notizen', [
     { songTitle: 'Song', text: 'Text' + ' '.repeat(200000) },
   ]);
   if (Date.now() - trimStart > 2000) {
-    failed.push('printableToText mit sehr viel Leerraum am Ende dauert zu lange (ReDoS?)');
+    failed.push('printableToMarkdown mit sehr viel Leerraum am Ende dauert zu lange (ReDoS?)');
   }
   if (trimmedExport.includes('Text' + ' '.repeat(200000))) {
-    failed.push('printableToText müsste abschließenden Leerraum entfernen (trimEnd)');
+    failed.push('printableToMarkdown müsste abschließenden Leerraum entfernen (trimEnd)');
   }
   checks++;
   try {

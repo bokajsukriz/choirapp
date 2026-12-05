@@ -2983,14 +2983,112 @@ input[type="checkbox"] {
 .pl-grip { color: var(--muted); cursor: grab; touch-action: none; }
 
 /* Bewusst ohne Kasten (Hintergrund/Rahmen) — der Text steht direkt auf dem
-   Seitenhintergrund, wie im Lesemodus gewünscht. Nur die Bearbeitungsbox
-   (.note-box) bekommt noch einen eigenen Kasten. */
+   Seitenhintergrund, wie im Lesemodus gewünscht. Bearbeitet wird im
+   Vollbild-Editor (.md-editor). */
 .lyrics {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   padding: 4px 6px 14px;
   line-height: 1.55;
   text-align: center;
+}
+
+/* ---------- Formatierter Text (Markdown-Teilmenge, renderMarkdown) -------
+   Je Zeile ein <div>, Listen als <ul>/<ol>. Im zentrierten Liedtext stehen
+   die Listenzeichen innen, damit sie mit der Zeile mitwandern; in
+   linksbündigem Text (Notizen, Design „Serious“) wie gewohnt außen. */
+.md-text ul, .md-text ol { margin: 0; padding: 0 0 0 1.6em; }
+.lyrics.md-text ul, .lyrics.md-text ol,
+.lyrics-present-text.md-text ul, .lyrics-present-text.md-text ol { padding: 0; list-style-position: inside; }
+.md-text li::marker { color: var(--accent-foreground, currentColor); font-weight: 700; }
+.lyrics-present-text.md-text li::marker { color: inherit; }
+.note-display {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 4px 6px 14px;
+  line-height: 1.55;
+}
+.note-toolbar { justify-content: flex-end; }
+
+/* ---------- Vollbild-Editor (#md-editor, openMarkdownEditor) ------------
+   Höhe folgt dem sichtbaren Ausschnitt (dvh, dazu visualViewport in
+   mdEditorFitViewport), damit Leiste und Cursor über der Tastatur bleiben.
+   Die Leiste passt mit 7 × 40 px auch auf 320 px Breite in eine Zeile. */
+.md-editor {
+  position: fixed;
+  left: 0; right: 0; top: 0;
+  height: 100vh;
+  height: 100dvh;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+}
+.md-editor[hidden] { display: none; }
+.md-editor-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: calc(6px + var(--safe-top)) calc(6px + var(--safe-right)) 6px calc(6px + var(--safe-left));
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.md-editor-spacer { flex: 1 1 auto; min-width: 4px; }
+.md-tool {
+  flex: 0 0 auto;
+  width: 40px; height: 40px; min-width: 40px; min-height: 40px;
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  -webkit-user-select: none; user-select: none;
+  touch-action: manipulation;
+}
+.md-tool svg { width: 22px; height: 22px; }
+.md-tool-glyph { font-size: 19px; line-height: 1; font-family: Georgia, 'Times New Roman', serif; }
+.md-tool-glyph--b { font-weight: 800; font-family: inherit; }
+.md-tool-glyph--i { font-style: italic; font-weight: 600; }
+.md-tool-glyph--u { text-decoration: underline; text-underline-offset: 3px; font-family: inherit; }
+.md-tool[aria-pressed="true"] {
+  background: rgba(var(--accent-rgb), .16);
+  border-color: rgba(var(--accent-rgb), .45);
+  color: var(--accent-foreground);
+}
+.md-tool:active { background: rgba(var(--accent-rgb), .22); }
+.md-tool--save { background: var(--accent); color: var(--accent-ink, #fff); margin-left: 4px; }
+.md-tool--save:active { background: var(--accent); filter: brightness(.92); }
+.md-editor-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 0 calc(var(--safe-right)) var(--safe-bottom) calc(var(--safe-left));
+}
+.md-editor-area {
+  position: relative;
+  min-height: 100%;
+  padding: 16px 16px 40vh;
+  outline: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+  -webkit-user-modify: read-write;
+  caret-color: var(--accent-foreground, currentColor);
+}
+.md-editor-area.lyrics { padding: 16px 16px 40vh; }
+.md-editor-area.is-empty::before {
+  content: attr(data-placeholder);
+  position: absolute;
+  left: 16px; right: 16px; top: 16px;
+  color: var(--muted);
+  pointer-events: none;
 }
 
 /* Vorlesemodus (siehe btn-lyrics-present): großer, heller Text auf
@@ -3226,23 +3324,6 @@ input[type="checkbox"] {
   border: 1px solid var(--line);
   border-radius: calc(var(--radius) - 4px);
   background: #fff;
-}
-
-/* Notizen — schlichtes Textfeld ohne Formatierung. Bewusst dieselbe Anmutung
-   wie der Liedtext daneben, nur eben beschreibbar. */
-.note-box {
-  display: block;
-  width: 100%;
-  min-height: 320px;
-  padding: 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--text);
-  font-family: inherit;
-  line-height: 1.55;
-  resize: vertical;
-  overflow-wrap: anywhere;
 }
 
 /* ---------- Meldungsbanner (ersetzt alert()) ---------------------------- */
@@ -3515,6 +3596,8 @@ input[type="checkbox"] {
   #print-sheet .print-entry:last-child { page-break-after: auto; }
   #print-sheet .print-entry h2 { font-size: 14pt; margin: 0 0 10pt; }
   #print-sheet .print-text { font-size: 11pt; line-height: 1.5; white-space: pre-wrap; }
+  #print-sheet .print-text ul, #print-sheet .print-text ol { margin: 0; padding-left: 1.6em; }
+  #print-sheet .print-text li::marker { color: #000; }
 }
 
 /* AP-C: Rückfall, falls app.js nicht lädt — von boot-guard.js eingeblendet
@@ -4413,6 +4496,22 @@ input[type="checkbox"] {
   position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
 }
 :root[data-design="serious"] .lyrics { font-size: 17px; line-height: 1.5; color: #17151F; text-align: left; padding: 4px 4px 70px; }
+:root[data-design="serious"] .lyrics.md-text ul, :root[data-design="serious"] .lyrics.md-text ol {
+  padding-left: 1.6em; list-style-position: outside;
+}
+:root[data-design="serious"] .note-display { font-size: 16px; line-height: 1.5; color: #17151F; padding: 4px 4px 70px; }
+:root[data-design="serious"] .md-editor { background: #F6F4FB; }
+:root[data-design="serious"] .md-editor-bar { background: #FFFFFF; border-bottom: 0; box-shadow: 0 1px 0 rgba(23,21,31,.08); }
+:root[data-design="serious"] .md-tool { border-radius: 20px; color: #17151F; }
+:root[data-design="serious"] .md-tool[aria-pressed="true"] { background: var(--sc-accent-tint); border-color: transparent; color: var(--sc-accent-dark); }
+:root[data-design="serious"] .md-tool--save { background: #17151F; color: #FFFFFF; }
+:root[data-design="serious"] .md-editor-area { color: #17151F; }
+:root[data-design="serious"] .md-editor-area.lyrics { text-align: left; }
+:root[data-design="serious"] .md-editor-area.lyrics,
+:root[data-design="serious"] .md-editor-area.note-display { padding: 16px 16px 40vh; font-size: 17px; }
+:root[data-design="serious"] .md-editor-area.lyrics ul, :root[data-design="serious"] .md-editor-area.lyrics ol {
+  padding-left: 1.6em; list-style-position: outside;
+}
 :root[data-design="serious"] .lyrics-present-fab {
   right: calc(16px + var(--safe-right));
   bottom: 6px;
@@ -4452,19 +4551,6 @@ input[type="checkbox"] {
 :root[data-design="serious"] #scores-hint-label { grid-area: title; font-size: 16px; font-weight: 700; }
 :root[data-design="serious"] .scores-hint-count { grid-area: count; display: block; font-size: 13px; font-weight: 400; color: #4A4656; }
 :root[data-design="serious"] .scores-hint-chevron { grid-area: chev; display: block; width: 18px; height: 18px; }
-:root[data-design="serious"] .note-box {
-  border: 0;
-  border-radius: 22px;
-  background: #FFFFFF;
-  padding: 16px 18px;
-  font-size: 16px;
-  line-height: 1.5;
-  min-height: 220px;
-  resize: none;
-  box-shadow: inset 0 0 0 2px var(--sc-accent-tint);
-}
-:root[data-design="serious"] .note-box:focus { outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
-:root[data-design="serious"] .sc-hint { margin: 6px 0 0 8px; font-size: 12px; color: #4A4656; }
 
 /* ---------- 7.1 Mini-Player --------------------------------------------- */
 :root[data-design="serious"] .mini-player {
@@ -4605,11 +4691,39 @@ input[type="checkbox"] {
   </div>
 </section>
 
+<!-- Vollbild-Editor für eigene Liedtexte und Notizen (openMarkdownEditor):
+     eine Leiste, eine Zeile, nur Symbole — links Fett/Kursiv/Unterstrichen/
+     nummerierte Liste/Aufzählung, rechts Verwerfen und Speichern. Gespeichert
+     wird als Markdown-Teilmenge (siehe serializeMdEditor). -->
+<div class="md-editor" id="md-editor" hidden role="dialog" aria-modal="true" aria-label="Text bearbeiten">
+  <div class="md-editor-bar" role="toolbar" aria-label="Formatierung" data-i18n-aria="editor.toolbarAria">
+    <button class="md-tool" type="button" data-md-cmd="bold" aria-pressed="false" aria-label="Fett" title="Fett" data-i18n-aria="editor.bold" data-i18n-title="editor.bold"><span class="md-tool-glyph md-tool-glyph--b" aria-hidden="true">B</span></button>
+    <button class="md-tool" type="button" data-md-cmd="italic" aria-pressed="false" aria-label="Kursiv" title="Kursiv" data-i18n-aria="editor.italic" data-i18n-title="editor.italic"><span class="md-tool-glyph md-tool-glyph--i" aria-hidden="true">I</span></button>
+    <button class="md-tool" type="button" data-md-cmd="underline" aria-pressed="false" aria-label="Unterstrichen" title="Unterstrichen" data-i18n-aria="editor.underline" data-i18n-title="editor.underline"><span class="md-tool-glyph md-tool-glyph--u" aria-hidden="true">U</span></button>
+    <button class="md-tool" type="button" data-md-cmd="insertOrderedList" aria-pressed="false" aria-label="Nummerierte Liste" title="Nummerierte Liste" data-i18n-aria="editor.orderedList" data-i18n-title="editor.orderedList">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 6h11M10 12h11M10 18h11"/><path d="M4 4.5l1.5-1V9" stroke-width="1.6"/><path d="M3.5 14.2c.3-.8 1-1.2 1.7-1.2.9 0 1.5.6 1.5 1.3 0 1.3-3.2 2.4-3.2 4.2h3.3" stroke-width="1.6"/></svg>
+    </button>
+    <button class="md-tool" type="button" data-md-cmd="insertUnorderedList" aria-pressed="false" aria-label="Aufzählung" title="Aufzählung" data-i18n-aria="editor.bulletList" data-i18n-title="editor.bulletList">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 6h11M10 12h11M10 18h11"/><circle cx="4.5" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1.4" fill="currentColor" stroke="none"/></svg>
+    </button>
+    <span class="md-editor-spacer" aria-hidden="true"></span>
+    <button class="md-tool md-tool--discard" id="md-editor-discard" type="button" aria-label="Verwerfen" title="Verwerfen" data-i18n-aria="editor.discard" data-i18n-title="editor.discard">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+    <button class="md-tool md-tool--save" id="md-editor-save" type="button" aria-label="Speichern" title="Speichern" data-i18n-aria="editor.save" data-i18n-title="editor.save">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+    </button>
+  </div>
+  <div class="md-editor-scroll">
+    <div class="md-editor-area md-text" id="md-editor-area" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="true" autocapitalize="sentences"></div>
+  </div>
+</div>
+
 <!-- Vorlesemodus für Lyrics: Vollbild, quer, groß, weiß auf schwarz — zum
      Hinlegen für Leute daneben, die mitlesen wollen (siehe btn-lyrics-present). -->
 <div class="lyrics-present" id="lyrics-present" hidden role="dialog" aria-modal="true" aria-label="Textanzeige für andere" data-i18n-aria="player.presentAria">
   <div class="lyrics-present-inner">
-    <p class="lyrics-present-text" id="lyrics-present-text"></p>
+    <div class="lyrics-present-text md-text" id="lyrics-present-text"></div>
   </div>
   <button class="lyrics-present-close" id="lyrics-present-close" type="button" aria-label="Schließen" data-i18n-aria="player.presentCloseAria">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
@@ -4971,22 +5085,21 @@ input[type="checkbox"] {
           <button class="preset lyrics-size-big" id="btn-lyrics-bigger" type="button" aria-label="Schrift größer" data-i18n-aria="lyrics.biggerAria">A</button>
         </div>
         <button class="btn lyrics-edit-pill slot-hidden" id="btn-lyrics-note-edit" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" id="lyrics-edit-icon"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-          <span id="lyrics-edit-label">Bearbeiten</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          <span data-i18n="lyrics.editAria">Bearbeiten</span>
         </button>
       </div>
 
-      <!-- Offizieller Liedtext aus dem Import — schreibgeschützt, reiner Text
-           ohne Kastenhintergrund (siehe .lyrics). -->
-      <div class="lyrics" id="lyrics-text" hidden></div>
+      <!-- Offizieller Liedtext aus dem Import — formatiert (renderMarkdown),
+           ohne Kastenhintergrund (siehe .lyrics). „Bearbeiten“ öffnet eine
+           Kopie als eigenen Liedtext. -->
+      <div class="lyrics md-text" id="lyrics-text" hidden></div>
 
-      <!-- Eigener Liedtext — wie die offizielle Fassung reiner Text auf dem
-           Hintergrund; die Bearbeitungsbox (mit eigenem Kasten) erscheint erst
-           über den Stift-Knopf oben. Speichern läuft automatisch im
-           Hintergrund; ein leer gelassener Text räumt sich beim Verlassen von
-           selbst weg (siehe flushLyricsNote) — eigene Lösch-Fläche unnötig. -->
+      <!-- Eigener Liedtext — wie die offizielle Fassung formatierter Text auf
+           dem Hintergrund; bearbeitet wird im Vollbild-Editor (#md-editor),
+           gespeichert erst mit ✓, ✓ mit leerem Text löscht ihn. -->
       <div id="lyrics-private-block" hidden>
-        <div class="lyrics" id="lyrics-note-display" hidden></div>
+        <div class="lyrics md-text" id="lyrics-note-display" hidden></div>
         <!-- Leerzustand: derselbe +-Gedanke wie in der Bibliothek, nur
              zurückhaltend (gestrichelter Kreis) und mittig in der freien
              Fläche statt als Satz oben am Rand. -->
@@ -4997,10 +5110,6 @@ input[type="checkbox"] {
             </svg>
           </button>
           <span class="empty-add-label" data-i18n="lyrics.addLabel">Eigener Liedtext</span>
-        </div>
-        <div id="lyrics-note-editor" hidden>
-          <textarea class="note-box" id="lyrics-note-text" rows="14" spellcheck="true"
-                    aria-label="Eigener Liedtext" data-i18n-aria="lyrics.editorAria" placeholder="Liedtext eintragen …" data-i18n-placeholder="lyrics.editorPlaceholder"></textarea>
         </div>
       </div>
     </div>
@@ -5025,12 +5134,15 @@ input[type="checkbox"] {
         </button>
         <span class="empty-add-label" data-i18n="notes.addLabel">Notiz</span>
       </div>
-      <div id="note-editor" hidden>
-        <textarea class="note-box" id="note-text" rows="12" spellcheck="true"
-                  aria-label="Notiz zu diesem Lied" data-i18n-aria="notes.editorAria"
-                  placeholder="z. B. Einsatz nach Takt 12 abwarten, zweite Strophe leiser" data-i18n-placeholder="notes.editorPlaceholder"></textarea>
-        <p class="sc-only sc-hint" data-i18n="notes.autosaveHint">Wird automatisch gespeichert.</p>
+      <!-- Notiz vorhanden: dieselbe Leiste/Pille wie im Lyrics-Reiter, darunter
+           die formatierte Lesesicht; bearbeitet wird im Vollbild-Editor. -->
+      <div class="lyrics-toolbar-extended note-toolbar" id="note-toolbar" hidden>
+        <button class="btn lyrics-edit-pill" id="btn-note-edit" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          <span data-i18n="lyrics.editAria">Bearbeiten</span>
+        </button>
       </div>
+      <div class="note-display md-text" id="note-display" hidden></div>
     </div>
 
     </div>
@@ -6092,8 +6204,8 @@ input[type="checkbox"] {
                 <span data-i18n="settings.data.importLyricsBtn">Liedtexte importieren</span>
               </button>
             </div>
-            <input class="visually-hidden" id="notes-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".txt,text/plain">
-            <input class="visually-hidden" id="lyrics-notes-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".txt,text/plain">
+            <input class="visually-hidden" id="notes-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".md,.txt,text/markdown,text/plain">
+            <input class="visually-hidden" id="lyrics-notes-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".md,.txt,text/markdown,text/plain">
           </div>
         </div>
 

@@ -23,7 +23,9 @@ Alles bleibt auf dem Gerät:
 
 - **IndexedDB (`chor-app`)** — Songs, Aufnahmen, Loops, Notizen, eigene
   Liedtexte, Setlisten und Einstellungen, jeweils in den Stores `files`
-  (Audio-/PDF-Bytes) und `meta` (alles Übrige). Dazu im Store `meta`: das
+  (Audio-/PDF-Bytes) und `meta` (alles Übrige). Dazu im Store `meta`: der
+  Entwurf eines gerade bearbeiteten Liedtexts bzw. einer Notiz
+  (`editorDraft`, siehe [Liedtext und Notizen](#liedtext-und-notizen)), das
   Stimmprofil fürs Üben (`settings.voiceProfile`), die Stände der Tools
   (Typ `toolState`) und der Übe-Fortschritt (Datensatz `progress`: nur
   Tagesaggregate der letzten 180 Tage, die letzten Aufgaben je Bereich für
@@ -80,16 +82,100 @@ Menü mit zwei Wegen:
   drei Zeilen. Passt keiner, zeigt „Weitere Treffer“ am Listenende erst die
   übrigen schon geladenen (LRCLIB liefert bis zu 20 je Suche), dann — falls
   bisher mit Interpret gesucht wurde — einmal die Suche nur nach dem Titel;
-  danach wird der Knopf zu „Bei Google suchen“. Der gewählte Text wird zum
-  **eigenen Liedtext** und öffnet sich zum Prüfen; ein vorhandener eigener
-  Text wird nur nach Rückfrage ersetzt, die offizielle Fassung aus dem Import
-  nie angefasst. Vor dem ersten Abruf weist ein Dialog darauf hin, was
+  danach wird der Knopf zu „Bei Google suchen“. Der gewählte Text wird
+  maskiert (`escapeMarkdown()`, damit z. B. zensierte „f***“ nicht als
+  Kursivschrift gelesen werden) und öffnet sich im
+  [Editor](#liedtext-und-notizen); **eigener Liedtext** wird er erst mit ✓,
+  ✕ lässt einen vorhandenen eigenen Text unberührt, die offizielle Fassung
+  aus dem Import wird nie angefasst. Vor dem ersten Abruf weist ein Dialog darauf hin, was
   hinausgeht (Titel, Interpret, IP-Adresse), wer den Dienst betreibt
   (Privatperson in Vietnam, Anfragen über Cloudflare, keine
   Datenschutzerklärung) und dass Liedtexte meist geschützt sind
   (`settings.lrclibNoticeShown`).
 
 Beide Wege laufen nur auf aktives Antippen, nie im Hintergrund.
+
+## Liedtext und Notizen
+
+Eigener Liedtext (meta-Typ `lyricsNote`) und Notiz (`note`) sind je ein
+Datensatz pro Song mit dem Feld `text`. Beide, und auch der offizielle
+Liedtext aus dem Import (`song.lyrics`), stehen in einer kleinen
+**Markdown-Teilmenge** (Parser/Renderer/Serializer in `app.js`, Abschnitt
+„LIEDTEXT-/NOTIZFORMAT“):
+
+- Inline `**fett**`, `*kursiv*` (lesend auch `_kursiv_`),
+  `<u>unterstrichen</u>` — nur genau diese beiden Tags, jedes andere `<…>`
+  bleibt Text. Markierungen gelten nur innerhalb einer Zeile, ein Öffner
+  steht vor, ein Schließer nach einem Nicht-Leerzeichen („5 * 3“ bleibt
+  Text), Unpaariges bleibt Text. Geschrieben wird mit fester Verschachtelung
+  `<u>` außen, dann `**`, dann Kursiv; Kursiv direkt neben `**` wird als
+  `_…_` geschrieben (`**_fett-kursiv_**`), sonst als `*…*` — so entstehen
+  nie mehrdeutige Sternchenfolgen.
+- Zeilen `- Text` (lesend auch `* Text`, `• Text`) bilden eine Aufzählung,
+  `N. Text` eine nummerierte Liste mit der Startzahl der ersten Zeile.
+  Keine Verschachtelung, keine Überschriften/Links/Code.
+- Jede Zeile bleibt eine Zeile, Leerzeilen bleiben stehen (Strophen) —
+  bewusst anders als CommonMark-Absätze. Text ohne Auszeichnung sieht aus
+  wie früher.
+- Escapes `\*`, `\_`, `\\`, `\<`, am Zeilenanfang `\-`, `\#`, `\•`, `1\.`.
+  Der Serializer maskiert alles, was sonst als Auszeichnung oder Liste
+  gelesen würde (exakte Rundreise Editor → Text → Editor); `escapeMarkdown()`
+  macht dasselbe für Fremdtext (LRCLIB, `.txt`-Liedtexte, alte Exporte).
+
+Angezeigt wird überall formatiert (`renderMarkdown()`, nur
+`createElement`/Textknoten): Lyrics- und Notizen-Reiter, Vorlesemodus,
+Drucken. In zentriertem Liedtext stehen Listenzeichen innen
+(`list-style-position: inside`), in linksbündigem Text (Notizen, Design
+„Serious“) außen.
+
+**Bearbeiten** läuft für beide Arten im Vollbild-Editor `#md-editor`
+(`openMarkdownEditor()`): eine Leiste in einer Zeile mit Fett, Kursiv,
+Unterstrichen, nummerierter Liste, Aufzählung sowie ✕ Verwerfen und
+✓ Speichern; darunter ein `contenteditable`, formatiert über
+`document.execCommand` (`styleWithCSS` aus). Die Formatknöpfe zeigen den
+Zustand an der Cursorstelle (`aria-pressed` über `queryCommandState`) und
+nehmen weder Fokus noch Auswahl weg. Einfügen und Ablegen nur als reiner
+Text. `serializeMdEditor()` versteht, was Chrome, Safari und Firefox beim
+Bearbeiten erzeugen (`b/strong`, `i/em`, `u`, `span` mit
+`font-weight`/`font-style`/`text-decoration`, `div`/`p`/`br`, `ul/ol/li`),
+alles Übrige zählt nur mit seinem Text. Die Höhe folgt `dvh` bzw.
+`visualViewport`. Schriftgröße wie im Lyrics-Reiter (`settings.lyricsFontSize`).
+
+- **Speichern (✓):** leer (nach `trim`) löscht den Datensatz, sonst wird er
+  über die Schreib-Warteschlangen `lyricsNoteWrite`/`noteWrite` geschrieben
+  (Leerzeilen am Ende fallen weg). Schlägt das fehl, bleibt der Editor offen.
+- **Verwerfen (✕, Escape, Zurück-Geste):** bei Änderungen Rückfrage, sonst
+  sofort zu. Der Editor legt beim Öffnen einen eigenen Verlaufseintrag an
+  (`history.state.mdEditor`), „zurück“ schließt deshalb nur ihn.
+- **Kein Autospeichern, aber Absturzschutz:** während der Bearbeitung liegt
+  ein Entwurf im Meta-Datensatz `editorDraft`
+  (`{ kind, songId, text, baseText, updatedAt }`, ohne `type`), entprellt
+  nach 1 s und sofort bei `visibilitychange`→hidden/`pagehide`; Speichern
+  und Verwerfen löschen ihn. Öffnet man denselben Text desselben Songs
+  wieder und der Entwurf weicht vom gespeicherten Text ab, fragt die App
+  „Ungespeicherte Änderungen wiederherstellen?“. Es gibt nur einen Entwurf;
+  ein neuer ersetzt einen älteren. Weil er keinen `type` hat, landet er
+  weder in Sicherung noch Song-Paket noch Export (die alle über
+  `metaByType()` sammeln).
+- **Lyrics-Reiter:** „Bearbeiten“ gilt auch beim offiziellen Text — ohne
+  eigenen Text öffnet er eine Kopie davon (eigener Text entsteht erst mit
+  ✓, danach Quelle „Eigener“), mit eigenem Text wechselt er auf „Eigener“.
+  Der +-Knopf im Leerzustand öffnet den Editor leer.
+- **Notizen-Reiter:** formatierte Lesesicht mit derselben
+  Bearbeiten-Pille, im Leerzustand der +-Knopf.
+
+**Offizielle Liedtexte** im Import (ZIP, Ordner, Dropbox-Abgleich) dürfen
+`.txt` oder `.md` sein (`TXT_RE`). Eine `.md` wird so übernommen, eine
+`.txt` gilt als reiner Text und wird beim Import maskiert.
+
+**Export/Import** (Einstellungen → Daten → Notizen und Liedtexte):
+„Als Datei exportieren“ schreibt eine `.md`-Datei
+(`text/markdown;charset=utf-8`, `printableToMarkdown()`): erste Zeile die
+Art-Kennung als HTML-Kommentar (`<!-- chor-app-export: note -->` bzw.
+`lyricsNote`), dann `# Überschrift`, Exportdatum und je Song `## Titel` mit
+dem Text darunter. Der Import (`parsePrintableText()`) liest dieses Format,
+fremde Markdown-Dateien nach ihren `## `-Überschriften und weiterhin das
+alte `.txt`-Format mit `=====`-Linien (dessen Texte werden maskiert).
 
 ## Import
 
