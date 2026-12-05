@@ -312,3 +312,207 @@ Die Testskripte liegen daneben (`t-parta.cjs`, `t-partb.cjs`,
   sollen, müsste `.webm` dazukommen; das ist zu entscheiden.
 - Abnahme auf einem iPhone (ALAC über Safari, Sprachmemo-Import) und auf
   einem Android-Gerät (große WAV, Speicher) steht noch aus.
+
+## Paket 2
+
+Teil D ist umgesetzt. Die Teile A bis C sind nicht angefasst.
+
+### Commits
+
+| Commit | Titel | `SW_VERSION` |
+|---|---|---|
+| `3262beb` | Liedtext und Notizen: Vollbild-Editor mit Formatierung, Markdown als Format | v580 → v581 |
+
+Dazu dieser Bericht in einem eigenen Commit. Er enthält keine Shell-Datei
+und deshalb keine neue `SW_VERSION`.
+
+### Umgesetzt
+
+- **Format** (`app.js`, Abschnitt „LIEDTEXT-/NOTIZFORMAT“): reine
+  Funktionen `parseMdInline()`/`parseMarkdown()`, `renderMarkdown()` (nur
+  `createElement`/Textknoten, je Zeile ein `<div>`, leere Zeile mit `<br>`,
+  `<ol start>`), `serializeMdEditor()` (Editor-DOM → Text),
+  `escapeMarkdown()`, `canonicalMarkdown()`. Die Regeln entsprechen der
+  Anweisung. Es gibt keine Migration und keinen Wechsel von
+  `DATA_VERSION`.
+- **Editor** `#md-editor` (`openMarkdownEditor()`): eine Komponente für
+  beide Arten. Die Leiste hat eine Zeile und nur Symbole: links B, I, U,
+  nummerierte Liste und Aufzählung, rechts ✕ und ✓. Jeder Knopf hat
+  `aria-label`/`title` in de/en/pl und `aria-pressed` über
+  `queryCommandState`; `pointerdown`/`mousedown` rufen `preventDefault` auf.
+  Die Formatierung läuft über `contenteditable` und `execCommand`
+  (`styleWithCSS` aus). Einfügen und Ablegen gehen nur als reiner Text. Die
+  Höhe folgt `dvh` und `visualViewport`, die Schriftgröße
+  `settings.lyricsFontSize`. ✕, Escape und die Zurück-Geste (eigener
+  Verlaufseintrag `mdEditor`, Zweig im `popstate`) fragen bei Änderungen
+  nach. ✓ mit leerem Text löscht den Datensatz. Schreibfehler halten den
+  Editor offen.
+- **Entwurf** in `editorDraft` (ohne `type`): entprellt nach 1 s, sofort bei
+  `visibilitychange`→hidden und `pagehide`. Speichern und Verwerfen löschen
+  ihn. Beim Öffnen fragt die App „Ungespeicherte Änderungen
+  wiederherstellen?“. Sicherung, Song-Paket und Export sammeln über
+  `metaByType()`, deshalb ist der Entwurf dort nicht dabei (im Export
+  geprüft).
+- Die alten Textareas, die Autospeicher- und Flush-Logik
+  (`save*`/`flush*`, Timer, Aufrufe beim Reiter-/Songwechsel, Schließen,
+  `pagehide`, Löschen aller Daten) und das CSS für `.note-box` sind
+  entfernt. Es schreiben nur noch `commitLyricsNoteText()`/`commitNoteText()`
+  über `lyricsNoteWrite`/`noteWrite`, auch für einen Song, der nicht mehr
+  offen ist.
+- **Einbindung:** Lesesicht, Vorlesemodus und Druck zeigen formatiert.
+  „Bearbeiten“ steht auch beim offiziellen Text und öffnet dort eine Kopie.
+  Der Notizen-Reiter hat eine Lesesicht mit derselben Pille, der Hinweis
+  „automatisch gespeichert“ ist weg. LRCLIB-Treffer öffnen maskiert im
+  Editor. `TXT_RE` nimmt `.txt|.md` an. Export als `.md`, Import liest neu,
+  fremd und alt, `accept` ist erweitert. README hat den neuen Abschnitt
+  „Liedtext und Notizen“, der LRCLIB-Satz und „Daten und Speicherorte“ sind
+  angepasst.
+
+### Eigene Entscheidungen und Abweichungen
+
+- **Kursiv neben Fett wird als `_…_` geschrieben** (`**_fett-kursiv_**`,
+  `**a**_b_`), sonst als `*…*`. Mit Sternchen allein entstanden mehrdeutige
+  Folgen wie `***`/`****`. Ein Zufallstest mit 1 Mio. Zeilen hat das
+  nachgewiesen: `**a*b***_c_` las sich falsch. Lesend gilt dazu die
+  CommonMark-„Dreierregel“. `_` kennt keine Wortinnen-Sperre, sonst ginge
+  `_` neben Buchstaben nicht. Folge: Ein fremdes `.md` mit `snake_case_wort`
+  wird kursiv. Eigener und LRCLIB-Text wird maskiert und ist davon nicht
+  betroffen.
+- **Leerraum am Rand einer Formatierung verliert sie** (`<b> fett </b>` →
+  ` **fett** `), denn Markierungen dürfen nicht an Leerraum grenzen. Das ist
+  unsichtbar, nur ein unterstrichenes Leerzeichen am Rand entfällt. Die
+  exakte Rundreise gilt Text → Editor → Text. In die Gegenrichtung ist sie
+  bis auf diesen Punkt exakt.
+- **Offizieller `.txt`-Liedtext wird beim Import maskiert** gespeichert,
+  `.md` bleibt, wie es ist. Leerzeilen am Ende fallen weg, beim Import und
+  beim Speichern (`mdTrimTrailingLines()`). Sonst stand in der Lesesicht
+  eine leere Zeile am Ende. Schon gespeicherte `.txt`-Texte werden nicht
+  umgestellt, weil die App noch nicht im Einsatz ist.
+- **LRCLIB:** Die Rückfrage „Eigenen Liedtext ersetzen?“ ist entfallen.
+  Ersetzt wird erst mit ✓, ✕ lässt den vorhandenen Text stehen. Die
+  Strings `lyrics.lrclib.replace*`, `lyrics.lrclib.applied`,
+  `lyrics.doneAria` und `notes.autosaveHint` sind entfernt;
+  `lyrics.lrclib.pickText` ist angepasst.
+- **„Geändert?“** vergleicht mit `canonicalMarkdown()` des Ausgangstexts.
+  Ein anders geschriebener Text (`* Punkt`) gilt beim bloßen Öffnen also
+  nicht als geändert. ✓ ohne Änderung an einem vorhandenen Text schreibt
+  nichts.
+- Es gibt **nur einen Entwurf**. Ein neuer Entwurf zu einem anderen Song
+  ersetzt den alten. Gelöscht wird er nur von der Sitzung, die ihn
+  geschrieben oder wiederhergestellt hat.
+- **Export-Format:** Zeile 1 `<!-- chor-app-export: note|lyricsNote -->`,
+  dann `# Überschrift`, das Datum und je Song `## Titel`, eine Leerzeile und
+  der Text. Der Import nimmt genau eine Leerzeile nach der Überschrift weg.
+  Ein Text mit eigener Leerzeile vorn bleibt deshalb erhalten. Altformat
+  (`=====`): Die Texte werden mit `escapeMarkdown()` maskiert, weil sie
+  reiner Text waren.
+- Einem Fehler in Chrome bin ich nebenbei begegnet: Nach „alles löschen“
+  nahm Chrome die Schreib-Formatierung in die nächste Sitzung mit. Der
+  Editor setzt den Cursor deshalb beim Öffnen ausdrücklich neu.
+- Abgelegt wird immer als Text, auch beim Verschieben innerhalb des Editors.
+  Formatierter Text wird beim Ziehen also kopiert und verliert seine
+  Formatierung. Das ist selten und bewusst einfach gehalten.
+
+### Getestet
+
+**Selbsttests** (`runSelfTests()`, alle bestanden, Chromium):
+
+- Parser-Fälle: alle Inline-Kombinationen, `5 * 3`, Unpaariges, Escapes,
+  `<b>` bleibt Text, `<U>` geht, `f***`.
+- Blöcke: Leerzeilen, `-`/`*`/`•`, Startzahl 2.
+- Rundreise Text → DOM → Text für 9 kanonische Texte, darunter Listen,
+  Escapes, `<script>`/`<img onerror>` und Text ohne Auszeichnung.
+- `renderMarkdown` erzeugt kein `script`/`img`.
+- Schreibvarianten → kanonisch.
+- Neun Browser-DOM-Varianten (`strong`/`em`/`span style`,
+  `font-weight:normal` in `b`, `p`/`div`/`br`, `ol start`, `font`/`a`/
+  `table`).
+- `escapeMarkdown`.
+- Zufallsrundreise mit 3000 Zeilen und festem Startwert.
+- Export/Import: neu, fremdes Markdown und alt, mit Artprüfung.
+
+Außerhalb der App lief zusätzlich ein Zufallstest in Node (je 1 Mio. bzw.
+300 000 Zeilen, 0 Fehler).
+
+**Browser** (Playwright, Chromium headless, 390 × 844), 46 Prüfungen in
+`t3.cjs`, alle OK:
+
+- ZIP mit `.txt`- und `.md`-Liedtext: maskiert bzw. unverändert gespeichert,
+  formatiert angezeigt.
+- Offizieller Text → Bearbeiten → Kopie; erst ✓ legt den eigenen Text an,
+  danach Quelle „Eigener“.
+- Leerzustand-+ öffnet leer. Wort markieren → B: `aria-pressed`, der Fokus
+  bleibt, ✓ speichert `Hallo **schöne** Welt`, die Lesesicht ist fett.
+- Erneut öffnen: das DOM ist identisch.
+- ✕ mit Änderung fragt nach; Abbrechen lässt offen, Verwerfen ändert nichts.
+  ✕ ohne Änderung schließt sofort, ebenso Escape. Die Zurück-Geste fragt
+  nach, Verwerfen schließt, der Player bleibt offen.
+- Aufzählung und nummerierte Liste im Liedtext (`- …`/`1. …`) und in der
+  Notiz (u/i, Liste, nummeriert).
+- HTML in der Zwischenablage (`<b>`, `<img onerror>`, `<script>`) landet als
+  reiner Text, nichts ausgeführt.
+- Der Vorlesemodus zeigt formatiert.
+- Leeren + ✓ löscht, für Liedtext und Notiz.
+- LRCLIB (Antwort gestubbt): Editor mit `f***`, `1.` und `-` als Text,
+  gespeichert erst mit ✓, maskiert.
+- Entwurf: Editor offen, `visibilitychange` → Entwurf geschrieben, neu
+  geladen, Editor geöffnet → Wiederherstellen-Frage → Text wieder da →
+  ✓ → Entwurf gelöscht.
+- `.md`-Export (ohne den Entwurf) und Re-Import.
+- Drucken formatiert (`window.print` abgefangen).
+- Import des alten `.txt`-Fixtures aus dem Skill.
+
+Die Leiste steht bei 390, 360 und 320 px in beiden Designs in einer Zeile.
+Die Konsole zeigt keine neuen Fehler. Eine Ausnahme: Bei
+`navigator.clipboard.write()` mit `<img onerror>` meldet Chrome selbst
+eine CSP-Verletzung. Die stammt aus dem Testaufbau (sie tritt schon ohne
+Einfügen auf) und ist kein App-Fehler.
+
+**Screenshots** (390 × 844, beide Designs):
+
+- Standarddesign:
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/konfetti-a-official.png`
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/konfetti-b-editor-390.png`
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/konfetti-c-editor-360.png`
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/konfetti-d-own-lyrics.png`
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/konfetti-e-present.png`
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/konfetti-f-note-editor.png`
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/konfetti-g-note-display.png`
+- Design „Serious“: dieselben Dateien mit `serious-` statt `konfetti-`.
+- Abläufe:
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/05-editor-bold.png`
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/07-discard-confirm.png`
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/08-editor-lists.png`
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/11-lrclib-pick.png`
+  - `/tmp/claude-0/s/603815908301/scratchpad/paket2/shots/15-restore-question.png`
+
+Die Testskripte liegen daneben (`t1.cjs` Selbsttests, `t3.cjs` Ablauf,
+`t6.cjs` Designs/Breiten, `t7.cjs` Druck/Altimport, `fuzz.mjs`).
+
+### Nicht getestet und bekannte Grenzen
+
+- **Am Gerät prüfen:**
+  - echte iOS-Tastatur: Leiste und Cursor über der Tastatur
+    (`visualViewport`), die Tastatur bleibt beim Tippen auf B/I/U offen;
+  - Safari- und Firefox-Eigenheiten beim Bearbeiten.
+
+  Der Serializer ist für deren DOM-Varianten nur mit synthetischen Bäumen
+  getestet. Getestet ist nur Chromium headless.
+- `execCommand` ist als veraltet markiert, funktioniert aber in allen
+  Engines und ist der einzige Weg ohne Abhängigkeit.
+- Zwei direkt aufeinanderfolgende nummerierte Listen verschmelzen beim
+  Speichern zu einer, weil der Text sie nicht trennen kann. Ein leerer
+  Listenpunkt bleibt als `- ` stehen.
+- Ein im Hintergrund wechselnder Song (Sperrbildschirm „nächster Titel“)
+  bei offenem Editor ist durch `commit*Text(song, …)` abgedeckt. Im Browser
+  habe ich das nicht ausgelöst.
+- Wenn der Lyrics-Reiter einen offiziellen Text zeigt, rutscht die
+  sichtbare „Bearbeiten“-Pille im Standarddesign bei 390 px in eine zweite
+  Zeile der Leiste. Der Platz war vorher schon reserviert (`slot-hidden`),
+  nur unsichtbar.
+
+### Offene Punkte
+
+- Abnahme auf iPhone (Tastatur, Safari-DOM) und Android.
+- Ob `_` neben `**` als Schreibweise gefällt; die Alternative wäre ein
+  anderer Trenner. Ob fremde `.md`-Liedtexte mit `snake_case` vorkommen.
