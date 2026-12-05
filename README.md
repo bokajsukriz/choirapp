@@ -186,7 +186,7 @@ Einträge, von oben nach unten — der häufigste Weg steht unten, am Daumen:
    (`createPlaceholderSong()`).
 2. **„Aufnahmen importieren“** — öffnet `#rec-import-input` (liegt auf
    oberster Ebene, nicht mehr in den Einstellungen) für eigene REC-Exporte,
-   fremde Mitschnitte (MP3, M4A, AAC, WAV) und REC-Pakete, siehe
+   fremde Mitschnitte (MP3, M4A, AAC, WAV, WebM) und REC-Pakete, siehe
    [Aufnahmen importieren](#aufnahmen-importieren).
 3. **„Songs importieren“** — öffnet die Import-Ansicht (`#import-view`) und
    trägt die Zahl neuer Funde des [Dropbox-Abgleichs](#dropbox-abgleich)
@@ -705,10 +705,14 @@ Drei Punkte dazu:
 ## Aufnahmen importieren
 
 „Aufnahmen importieren“ im +-Menü der Songs-Seite (`#rec-import-input`,
-`importRecordingFiles()`) nimmt `.mp3`, `.m4a`, `.aac` und `.wav` (Endung,
-ohne Endung der MIME-Typ, `recImportExt()`) sowie `.json`-REC-Pakete (siehe
-[REC-Pakete](#rec-pakete)). Andere Formate werden im Banner genannt und nicht
-importiert. Die Dateien laufen nacheinander; geprüft wird zuerst nur der
+`importRecordingFiles()`) nimmt `.mp3`, `.m4a`, `.aac`, `.wav` und `.webm`
+(Endung, ohne Endung der MIME-Typ, `recImportExt()`) sowie `.json`-REC-Pakete
+(siehe [REC-Pakete](#rec-pakete)). WebM ist das Aufnahmeformat der App in
+Chrome/Android: RECs, die für die MP3-Umwandlung zu lang sind, gehen beim
+Export so hinaus und müssen sich zurückholen lassen. Solche Dateien tragen oft
+keine Länge im Kopf; `probeAudioDuration()` springt dann einmal ans Ende, bis
+der Browser die Dauer kennt (höchstens 15 s). Andere Formate werden im Banner
+genannt und nicht importiert. Die Dateien laufen nacheinander; geprüft wird zuerst nur der
 Dateianfang (`inspectRecImportFile()`): Signatur (`looksLikeAudio()`, vor allem
 anderen — sonst zählt die Datei als „nicht als Audio erkannt“), ID3-Tags,
 Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer

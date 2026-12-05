@@ -2052,6 +2052,20 @@ input[type="checkbox"] {
   font-weight: 650;
 }
 .lyrics-edit-pill svg { width: 18px; height: 18px; flex: 0 0 auto; }
+/* Am Handy passt die Leiste mit „Bearbeiten“ als Text nicht in eine Zeile —
+   dort nur der Stift, die Beschriftung bleibt für Screenreader (wie im Design
+   „Serious Cartoonist“, siehe weiter unten). */
+@media (max-width: 440px) {
+  .lyrics-toolbar-extended > .lyrics-edit-pill {
+    position: relative;
+    width: 36px; min-width: 36px; height: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+  .lyrics-toolbar-extended > .lyrics-edit-pill > span:not([aria-hidden]) {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+  }
+}
 
 .lyrics-source-switch--extended {
   flex: 0 0 auto;
@@ -6459,7 +6473,7 @@ input[type="checkbox"] {
      #rec-import-input in app.js): auf oberster Ebene, damit der Menüeintrag
      nicht erst in die Einstellungen springen muss. Nimmt eigene REC-Exporte,
      fremde Mitschnitte und REC-Pakete (.json). -->
-<input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".mp3,.m4a,.aac,.wav,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,.json,application/json" multiple>
+<input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".mp3,.m4a,.aac,.wav,.webm,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/webm,.json,application/json" multiple>
 
 <!-- Dasselbe für die Setlisten (siehe btn-playlist-add-fab, unten rechts wie
      bei den Songs). „Eigene erstellen" steht unten, also am dichtesten am

@@ -5292,6 +5292,7 @@ const isWebKitBrowser = isIOSDevice || isDesktopSafari;
 const AUDIO_MIME = {
   mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac',
   wav: 'audio/wav', ogg: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
+  webm: 'audio/webm',
 };
 function mimeForTrack(track) {
   const ext = (track.fileName || '').split('.').pop()?.toLowerCase();
@@ -15353,9 +15354,32 @@ function probeAudioDuration(blob) {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('audio');
-    const cleanup = () => { URL.revokeObjectURL(url); a.remove(); };
-    a.addEventListener('loadedmetadata', () => { const d = a.duration; cleanup(); resolve(Number.isFinite(d) ? d : 0); });
-    a.addEventListener('error', () => { cleanup(); resolve(0); });
+    a.preload = 'metadata';
+    a.muted = true;
+    let settled = false;
+    let timer = 0;
+    const finish = (d) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      URL.revokeObjectURL(url);
+      a.removeAttribute('src');
+      a.remove();
+      resolve(Number.isFinite(d) && d > 0 ? d : 0);
+    };
+    const checkFinite = () => { if (Number.isFinite(a.duration)) finish(a.duration); };
+    a.addEventListener('loadedmetadata', () => {
+      if (Number.isFinite(a.duration)) { finish(a.duration); return; }
+      // WebM vom MediaRecorder (Chrome/Android) trägt keine Länge im Kopf —
+      // duration bleibt Infinity, bis der Browser einmal ans Ende gesprungen ist.
+      a.addEventListener('durationchange', checkFinite);
+      a.addEventListener('timeupdate', checkFinite);
+      a.addEventListener('seeked', checkFinite);
+      a.currentTime = 1e101;
+    });
+    a.addEventListener('error', () => finish(0));
+    // Bleibt jede Antwort aus, nicht ewig hängen (früher hing der Import dann).
+    timer = setTimeout(() => finish(a.duration), 15000);
     a.src = url;
     a.load();
   });
@@ -15545,14 +15569,17 @@ async function exportRecChain(chain, anchorBtn) {
    als MP3 zu verkleinern. */
 
 /** Endungen, die „Aufnahmen importieren" als einzelne Aufnahme annimmt (dazu .json-REC-Pakete). */
-const REC_IMPORT_EXTS = ['mp3', 'm4a', 'aac', 'wav'];
-const REC_IMPORT_EXT_RE = /\.(mp3|m4a|aac|wav)$/i;
+// WebM: das Aufnahmeformat der App in Chrome/Android. Zu lange RECs gehen beim
+// Export im Originalformat raus (siehe exportRecording) und müssen zurückkommen.
+const REC_IMPORT_EXTS = ['mp3', 'm4a', 'aac', 'wav', 'webm'];
+const REC_IMPORT_EXT_RE = /\.(mp3|m4a|aac|wav|webm)$/i;
 // Für Dateien ohne Endung (manche Teilen-Ziele liefern nur einen MIME-Typ).
 const REC_IMPORT_MIME_EXT = {
   'audio/mpeg': 'mp3', 'audio/mp3': 'mp3',
   'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/m4a': 'm4a',
   'audio/aac': 'aac', 'audio/x-aac': 'aac',
   'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/vnd.wave': 'wav',
+  'audio/webm': 'webm',
 };
 /** Komprimieren wird angeboten ab: Datei größer als 10 MB _und_ mehr als 200 kbit/s. */
 const REC_COMPRESS_MIN_BYTES = 10 * 1024 * 1024;
@@ -23277,7 +23304,7 @@ function runSelfTests() {
     }
     const importExtCases = [
       [{ name: 'Probe.MP3' }, 'mp3'], [{ name: 'Neue Aufnahme 12.m4a' }, 'm4a'], [{ name: 'x.aac' }, 'aac'],
-      [{ name: 'Gross.WAV' }, 'wav'], [{ name: 'x.ogg' }, null], [{ name: 'x.webm' }, null], [{ name: 'Paket.json' }, null],
+      [{ name: 'Gross.WAV' }, 'wav'], [{ name: 'x.ogg' }, null], [{ name: 'x.webm' }, 'webm'], [{ name: 'ohne', type: 'audio/webm' }, 'webm'], [{ name: 'Paket.json' }, null],
       [{ name: 'ohne', type: 'audio/x-m4a' }, 'm4a'], [{ name: 'ohne', type: 'audio/wav' }, 'wav'], [{ name: 'ohne', type: 'audio/ogg' }, null],
       [{ name: 'x.flac', type: 'audio/mpeg' }, null],
     ];
