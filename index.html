@@ -1335,6 +1335,10 @@ input[type="checkbox"] {
 
 .badge--changed { color: #a06600; border-color: #ffe6a3; background: #fff8e6; }
 .badge--new     { color: var(--ok-fg);   border-color: #b6ecd9; background: #e3f9f0; }
+/* „In Entwicklung" (Dropbox-Abgleich): bewusst zurückhaltend — gestrichelt
+   und grau, ein Hinweis, keine Warnung. Steht als Text im Knopf und ist damit
+   Teil seines zugänglichen Namens. */
+.badge--dev { border-style: dashed; font-weight: 600; margin-top: 0; vertical-align: 1px; white-space: nowrap; }
 
 /* Gruppe mehrerer Fassungen desselben Liedes */
 .version-group {
@@ -5106,8 +5110,8 @@ input[type="checkbox"] {
   </div>
 </section>
 
-<!-- Import: eigene Vollbild-Ansicht mit Zurück-Pfeil, erreichbar nur über den
-     Knopf oben in den Einstellungen (siehe #btn-open-import). -->
+<!-- Import: eigene Vollbild-Ansicht mit Zurück-Pfeil, erreichbar über
+     „Songs importieren" im +-Menü der Songs (siehe songs-fab-menu). -->
 <section class="player" id="import-view" hidden aria-labelledby="import-title">
   <div class="player-head">
     <button class="icon-btn" id="import-back" type="button" aria-label="Zurück zu den Einstellungen" data-i18n-aria="import.backAria">
@@ -5140,11 +5144,16 @@ input[type="checkbox"] {
            Auswahlmaske, lädt erst nach „Importieren". -->
       <button class="btn btn--block" id="btn-dropbox-sync" type="button" style="margin-top:10px">
         <span data-i18n="sync.btn">Mit Dropbox abgleichen</span>
+        <span class="badge badge--dev" data-i18n="sync.devBadge">In Entwicklung</span>
         <span class="badge badge--new dropbox-sync-count" hidden></span>
       </button>
-      <input class="visually-hidden" id="zip-input" type="file" tabindex="-1" aria-hidden="true" accept=".zip,application/zip,application/x-zip-compressed">
-      <button class="btn btn--primary btn--block" id="btn-zip" type="button" style="margin-top:10px" data-i18n="import.pickZipBtn">
-        ZIP-Datei auswählen
+      <!-- Ein Feld für alles, was zu Songs wird: eine ZIP aus der Dropbox,
+           Song-Pakete (.json) oder die Audiodateien eines Songs. Sortiert wird
+           in startFilesImport() (classifyImportFiles). -->
+      <input class="visually-hidden" id="import-files-input" type="file" tabindex="-1" aria-hidden="true" multiple
+             accept=".zip,application/zip,application/x-zip-compressed,.json,application/json,.mp3,.m4a,.aac,.wav,.ogg,.opus,.flac,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/ogg,audio/opus,audio/flac,audio/x-flac">
+      <button class="btn btn--primary btn--block" id="btn-import-files" type="button" style="margin-top:10px" data-i18n="import.pickFilesBtn">
+        Dateien auswählen
       </button>
       <!-- Der Ordner-Import ist bewusst nur auf dem Desktop sichtbar: auf iOS und
            Android arbeitet webkitdirectory nicht, meldet aber Unterstützung. -->
@@ -5650,10 +5659,9 @@ input[type="checkbox"] {
     </button>
 
     <!-- Import läuft über den +-Knopf auf der Songs-Übersicht (siehe
-         songs-fab-menu: „Aus der Dropbox" → #import-view, „Aus Recordings" →
-         klickt dieses versteckte Eingabefeld direkt an). Kein eigener
+         songs-fab-menu: „Songs importieren" → #import-view, „Aufnahmen
+         importieren" → #rec-import-input auf oberster Ebene). Kein eigener
          Einstieg mehr hier — das doppelte Angebot verwirrte mehr, als es half. -->
-    <input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".mp3,audio/mpeg,.json,application/json" multiple>
 
     <div class="settings-group">
       <p class="settings-group-label" data-i18n="settings.group.makeItYours">Make it yours</p>
@@ -6048,14 +6056,6 @@ input[type="checkbox"] {
         </button>
         <input class="visually-hidden" id="backup-input" type="file" tabindex="-1" aria-hidden="true" accept=".json,application/json">
 
-        <button class="setting-item setting-item--toggle" id="btn-song-import" type="button">
-          <span class="setting-main">
-            <span class="setting-label" data-i18n="song.import.btn">Song importieren</span>
-            <span class="setting-sub" data-i18n="song.import.sub">Ein exportierter Song mit Loops, Liedtexten und Notizen</span>
-          </span>
-          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
-        </button>
-
         <button class="setting-item setting-item--toggle setting-row-toggle" type="button"
                 aria-expanded="false" aria-controls="panel-notes-lyrics">
           <span class="setting-main">
@@ -6181,7 +6181,7 @@ input[type="checkbox"] {
 
         <button class="setting-item setting-item--toggle" id="btn-dropbox-worker" type="button">
           <span class="setting-main">
-            <span class="setting-label" data-i18n="sync.workerLabel">Abgleich-Server</span>
+            <span class="setting-label"><span data-i18n="sync.workerLabel">Abgleich-Server</span> <span class="badge badge--dev" data-i18n="sync.devBadge">In Entwicklung</span></span>
             <span class="setting-sub" id="dropbox-worker-sub" style="overflow-wrap:anywhere"></span>
             <span class="setting-sub" data-i18n="sync.workerSub">Für „Mit Dropbox abgleichen“. Die Adresse bekommst du vom Chor.</span>
           </span>
@@ -6311,7 +6311,9 @@ input[type="checkbox"] {
      Einfangen von Klicks außerhalb — muss wie #overlay ein direktes Kind von
      body sein, sonst würde openModal()s inert-Logik #main (und damit das Menü
      selbst) lahmlegen. Kein „Abbrechen" nötig: ein Klick auf den Backdrop
-     oder erneut auf den Knopf schließt es. -->
+     oder erneut auf den Knopf schließt es. Drei Einträge; der häufigste Weg
+     („Songs importieren" → #import-view, mit der Zahl des Dropbox-Abgleichs)
+     steht unten, am Daumen. -->
 <div class="fab-menu-backdrop" id="songs-fab-backdrop" hidden>
   <div class="fab-menu" id="songs-fab-menu" role="menu" aria-label="Songs importieren" data-i18n-aria="songs.importFabAria">
     <button class="fab-menu-item" type="button" role="menuitem" data-action="placeholder">
@@ -6324,34 +6326,22 @@ input[type="checkbox"] {
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21M9 21h6"/>
       </svg>
-      <span data-i18n="songs.fabFromRecordings">Aus Recordings</span>
+      <span data-i18n="songs.fabImportRecordings">Aufnahmen importieren</span>
     </button>
-    <button class="fab-menu-item" type="button" role="menuitem" data-action="package">
+    <button class="fab-menu-item" type="button" role="menuitem" data-action="songs">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M21 8l-9-5-9 5 9 5 9-5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/>
+        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6"/><path d="M9.5 13.5L12 16l2.5-2.5"/>
       </svg>
-      <span data-i18n="songs.fabFromPackage">Aus Paket</span>
-    </button>
-    <button class="fab-menu-item" type="button" role="menuitem" data-action="dropbox">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M7 3l5 3.2L7 9.4 2 6.2 7 3z"/><path d="M17 3l5 3.2-5 3.2-5-3.2L17 3z"/>
-        <path d="M2 12.6l5 3.2 5-3.2M12 12.6l5 3.2 5-3.2"/><path d="M7 19.8l5-3.2 5 3.2"/>
-      </svg>
-      <span data-i18n="songs.fabFromDropbox">Aus der Dropbox</span>
-    </button>
-    <button class="fab-menu-item" type="button" role="menuitem" data-action="dropbox-sync">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 3v5h5"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 21v-5h-5"/>
-      </svg>
-      <span data-i18n="sync.fabItem">Dropbox abgleichen</span>
+      <span data-i18n="songs.fabImportSongs">Songs importieren</span>
       <span class="badge badge--new dropbox-sync-count" hidden></span>
     </button>
   </div>
 </div>
-<!-- Dateiwahl für Song-Pakete (siehe importSongPackage): hier auf oberster
-     Ebene, weil sie von zwei Ansichten aus geöffnet wird — dem +-Menü der
-     Songs und „Song importieren" in den Einstellungen. -->
-<input class="visually-hidden" id="song-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".json,application/json" multiple>
+<!-- Dateiwahl für „Aufnahmen importieren" im +-Menü der Songs (siehe
+     #rec-import-input in app.js): auf oberster Ebene, damit der Menüeintrag
+     nicht erst in die Einstellungen springen muss. Nimmt eigene REC-Exporte,
+     fremde Mitschnitte und REC-Pakete (.json). -->
+<input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".mp3,audio/mpeg,.json,application/json" multiple>
 
 <!-- Dasselbe für die Setlisten (siehe btn-playlist-add-fab, unten rechts wie
      bei den Songs). „Eigene erstellen" steht unten, also am dichtesten am

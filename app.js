@@ -905,14 +905,13 @@ window.addEventListener('resize', () => {
   if (openFabMenu) placeFabMenu(openFabMenu.btn, openFabMenu.backdrop);
 });
 
-/* Bibliothek: gleichrangige Wege, an Songs zu kommen — ZIP aus der Dropbox
-   (#import-view), einzelne Recordings (#rec-import-input), ein exportierter
-   Song (#song-import-input) und ein Platzhalter ganz ohne Aufnahme. */
+/* Bibliothek: drei Wege, an Songs zu kommen — ein Platzhalter ganz ohne
+   Aufnahme, eigene Aufnahmen (#rec-import-input, liegt auf oberster Ebene)
+   und „Songs importieren" (#import-view: ZIP, Audiodateien eines Songs,
+   Song-Paket, Dropbox-Abgleich). Der letzte trägt die Zahl des Abgleichs. */
 wireFabMenu('#btn-songs-import-fab', '#songs-fab-backdrop', async (action) => {
-  if (action === 'dropbox') { navigate('#import'); return; }
-  if (action === 'dropbox-sync') { startDropboxSync(); return; }
-  if (action === 'recordings') { navigate('#settings'); $('#rec-import-input').click(); return; }
-  if (action === 'package') { $('#song-import-input').click(); return; }
+  if (action === 'songs') { navigate('#import'); return; }
+  if (action === 'recordings') { $('#rec-import-input').click(); return; }
   if (action === 'placeholder') {
     const title = await promptDialog({
       title: t('songs.placeholderTitle'),
@@ -5008,9 +5007,9 @@ function renderDropboxSyncUi() {
   const worker = dropboxSyncWorker();
   $('#dropbox-worker-sub').textContent = worker ? worker.replace(/^https:\/\//, '') : t('dropbox.linkNone');
   // Ein Hauptknopf je Karte: mit eingetragenem Server ist das der Abgleich,
-  // sonst bleibt es die ZIP-Auswahl.
+  // sonst bleibt es die Dateiauswahl.
   $('#btn-dropbox-sync').classList.toggle('btn--primary', !!worker);
-  $('#btn-zip').classList.toggle('btn--primary', !worker);
+  $('#btn-import-files').classList.toggle('btn--primary', !worker);
   $('#btn-dropbox-sync-start').setAttribute('aria-checked', settings.dropboxCheckOnStart ? 'true' : 'false');
   renderDropboxSyncBadge(worker ? settings.dropboxNewsCount : 0);
 }
@@ -9532,7 +9531,15 @@ async function startZipImport(file) {
  * @returns {string|null} Fehlermeldung oder null, wenn die Auswahl unbedenklich ist.
  */
 function validateFolderImportSelection(fileList) {
-  if (fileList.length > IMPORT_MAX_ENTRIES) {
+  return validateImportSelection(fileList.map((f) => ({ path: f.webkitRelativePath || f.name || '', size: f.size })));
+}
+
+/**
+ * Gemeinsamer Kern für Ordner und lose Dateien (startLooseAudioImport): je
+ * Eintrag `{ path, size }`, der Pfad so, wie er später in scanFiles() landet.
+ */
+function validateImportSelection(entries) {
+  if (entries.length > IMPORT_MAX_ENTRIES) {
     return t('import.folderTooManyFiles');
   }
 
@@ -9541,8 +9548,8 @@ function validateFolderImportSelection(fileList) {
   // Objekt) als auch einen Überlauf oberhalb von Number.MAX_SAFE_INTEGER ab,
   // bevor die Summe selbst unplausibel würde.
   let totalBytes = 0;
-  for (const f of fileList) {
-    const path = f.webkitRelativePath || f.name || '';
+  for (const f of entries) {
+    const path = f.path || '';
     if (path.length > IMPORT_MAX_PATH_LENGTH) {
       return t('import.folderPathTooLong').replace('{path}', path.slice(0, 60));
     }
@@ -9603,6 +9610,137 @@ async function startFolderImport(fileList) {
   } catch (err) {
     close();
     bannerError(t('import.folderReadFailed'), 'IMPORT-FOLDER', err);
+  }
+}
+
+/* ---------- „Dateien auswählen": ZIP, Song-Pakete oder lose Audiodateien ---------- */
+
+const ZIP_FILE_RE = /\.zip$/i;
+const JSON_FILE_RE = /\.json$/i;
+
+/**
+ * Sortiert eine Auswahl aus „Dateien auswählen" nach Art — über die Endung,
+ * ohne Endung über den MIME-Typ. Reine Funktion (Objekte mit `name`/`type`).
+ * → `{ zips, packages, audio, unknown }`, je in der Reihenfolge der Auswahl.
+ */
+function classifyImportFiles(files) {
+  const out = { zips: [], packages: [], audio: [], unknown: [] };
+  for (const f of files) {
+    const name = String(f?.name || '');
+    const type = String(f?.type || '').toLowerCase();
+    const hasExt = /\.[^./]+$/.test(name);
+    if (ZIP_FILE_RE.test(name) || (!hasExt && /zip/.test(type))) out.zips.push(f);
+    else if (JSON_FILE_RE.test(name) || (!hasExt && type === 'application/json')) out.packages.push(f);
+    else if (AUDIO_RE.test(name) || (!hasExt && type.startsWith('audio/'))) out.audio.push(f);
+    else out.unknown.push(f);
+  }
+  return out;
+}
+
+/** Kurze Dateiliste für Meldungen: die ersten `max` Namen, dann „und N weitere". */
+function fileNamesPreview(names, max = 4) {
+  const list = names.slice(0, max).join(', ');
+  return names.length > max
+    ? t('import.moreFiles').replace('{list}', list).replace('{n}', String(names.length - max))
+    : list;
+}
+
+/**
+ * Titelvorschlag für eine Datei: Endung und Stimmkürzel weg (dieselben
+ * Regeln wie detectVoice(), nur die Ränder), Groß-/Kleinschreibung und
+ * Satzzeichen des Originals bleiben. „Blaue_Augen_Full_Mix.mp3" → „Blaue Augen".
+ */
+function looseAudioTitle(fileName) {
+  const base = String(fileName).replace(/\.[^.]+$/, '');
+  const tidy = (s) => cleanFolderTitle(s.replace(/_+/g, ' ').replace(/[\s.\-]+$/, '').replace(/\s+/g, ' ').trim());
+  const { voice, rest } = detectVoice(String(fileName), '');
+  if (!voice) return tidy(base);
+  const keep = rest ? rest.split(' ').length : 0;
+  if (!keep) return '';
+  // Dieselbe Wortgrenze wie tokenizeName(): Trenner sind Leerraum, _, - und .;
+  // Wörter, die normalisiert leer wären („&", „–"), zählen nicht mit.
+  const wordRe = /[^\s_.\-]+/g;
+  let count = 0, cut = base.length, m;
+  while ((m = wordRe.exec(base))) {
+    if (!normalizeTitle(m[0])) continue;
+    if (count === keep) { cut = m.index; break; }
+    count++;
+  }
+  return tidy(base.slice(0, cut));
+}
+
+/** Häufigster Titelvorschlag über alle Dateien einer Auswahl; sonst der erste Dateiname. */
+function suggestSongTitleFromFiles(fileNames) {
+  const groups = new Map();
+  for (const name of fileNames) {
+    const title = looseAudioTitle(name);
+    const norm = normalizeTitle(title);
+    if (!norm) continue;
+    if (!groups.has(norm)) groups.set(norm, { title, count: 0 });
+    groups.get(norm).count++;
+  }
+  let best = null;
+  for (const g of groups.values()) if (!best || g.count > best.count) best = g;
+  if (best) return best.title;
+  const first = String(fileNames[0] || '').replace(/\.[^.]+$/, '');
+  return cleanFolderTitle(first.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim());
+}
+
+/**
+ * „Dateien auswählen" in der Import-Ansicht: sortiert selbst. Genau eine ZIP
+ * → ZIP-Import; .json → Song-Paket je Datei; Audiodateien → ein Song aus
+ * losen Dateien. ZIP zusammen mit anderem (oder mehrere ZIPs) wird nicht
+ * geraten, sondern abgelehnt; Unbekanntes wird genannt und übersprungen.
+ */
+async function startFilesImport(files) {
+  const { zips, packages, audio, unknown } = classifyImportFiles(files);
+  dlog('import:files', { zips: zips.length, packages: packages.length, audio: audio.length, unknown: unknown.length });
+  if (zips.length > 1) { banner(t('import.multipleZips'), { kind: 'error' }); return; }
+  if (zips.length && (packages.length || audio.length)) { banner(t('import.zipNotAlone'), { kind: 'error' }); return; }
+  if (unknown.length) {
+    const usable = zips.length + packages.length + audio.length;
+    banner(t('import.unknownFiles').replace('{files}', fileNamesPreview(unknown.map((f) => f.name))),
+      usable ? { kind: 'info', timeout: 12000 } : { kind: 'error' });
+  }
+  if (zips.length) { await startZipImport(zips[0]); return; }
+  for (const file of packages) await importSongPackage(file);
+  if (audio.length) await startLooseAudioImport(audio);
+}
+
+/**
+ * Die Audiodateien eines Songs, ohne Ordner: Titel erfragen (vorbelegt aus
+ * den Dateinamen), dann dieselbe Kette wie der Ordner-Import. Die Dateien
+ * liegen dabei im Wurzelverzeichnis, der Titel kommt als Wurzeltitel in
+ * scanFiles() — wie bei einem ZIP mit losen Dateien. So kann auch ein „/" im
+ * Titel keinen Sammelordner vortäuschen. Gibt es den Song schon (auch als
+ * Platzhalter), ergänzt bzw. ersetzt die Auswahlmaske wie gewohnt.
+ */
+async function startLooseAudioImport(files) {
+  files = files.filter((f) => !isJunkPath(f.name));
+  if (!files.length) { banner(t('import.noSongsInFiles'), { kind: 'error' }); return; }
+  const names = files.map((f) => f.name);
+  const title = await promptDialog({
+    title: t('import.looseTitle'),
+    text: t('import.looseText').replace('{files}', fileNamesPreview(names)),
+    value: suggestSongTitleFromFiles(names),
+    placeholder: t('songs.titlePlaceholder'),
+    okLabel: t('common.next'),
+  });
+  if (!title || !title.trim()) return;
+  const items = files.map((f) => ({ path: f.name, size: f.size, blob: f }));
+  const selectionError = validateImportSelection(items);
+  if (selectionError) { banner(selectionError, { kind: 'error' }); return; }
+  dlog('import:loose:begin', { files: items.length });
+  try {
+    const { songs, notes } = scanFiles(items, title.trim().replace(/\s+/g, ' '));
+    if (!songs.length) { banner(t('import.noSongsInFiles'), { kind: 'error' }); return; }
+    await ensureMyVoice();
+    await analyzeAgainstLibrary(songs);
+    const foundFiles = songs.reduce((n, s) => n + s.tracks.length, 0);
+    const foundBytes = songs.reduce((n, s) => n + s.tracks.reduce((m, tr) => m + tr.size, 0), 0);
+    await openPicker({ songs, notes, skipped: [], source: { kind: 'files' }, foundFiles, foundBytes });
+  } catch (err) {
+    bannerError(t('import.folderReadFailed'), 'IMPORT-FILES', err);
   }
 }
 
@@ -10877,12 +11015,12 @@ function renderImportReport() {
 
 /* ---------- Bedienelemente des Imports ---------------------------------- */
 
-$('#btn-zip').addEventListener('click', () => $('#zip-input').click());
+$('#btn-import-files').addEventListener('click', () => $('#import-files-input').click());
 
-$('#zip-input').addEventListener('change', async (e) => {
-  const file = e.target.files[0];
+$('#import-files-input').addEventListener('change', async (e) => {
+  const files = [...e.target.files];
   e.target.value = '';   // damit dieselbe Datei erneut gewählt werden kann
-  if (file) await startZipImport(file);
+  if (files.length) await startFilesImport(files);
 });
 
 $('#btn-folder').addEventListener('click', () => $('#folder-input').click());
@@ -19812,15 +19950,8 @@ async function exportSong(song, anchorBtn) {
   }
 }
 
-$('#btn-song-import').addEventListener('click', () => $('#song-import-input').click());
-
-$('#song-import-input').addEventListener('change', async (e) => {
-  const files = [...e.target.files];
-  e.target.value = '';
-  for (const file of files) await importSongPackage(file);
-});
-
-/** Spielt eine Song-Paketdatei ein (siehe buildSongPackageParts). */
+/** Spielt eine Song-Paketdatei ein (siehe buildSongPackageParts). Läuft über
+ *  „Dateien auswählen" in der Import-Ansicht (startFilesImport). */
 async function importSongPackage(file) {
   let data, resolveAudioBase64;
   try {
@@ -22015,6 +22146,58 @@ function runSelfTests() {
     ];
     if (validateFolderImportSelection(files) !== null) {
       failed.push('validateFolderImportSelection: ein normaler Ordnerimport müsste durchgehen');
+    }
+  }
+  // Lose Dateien haben keinen webkitRelativePath — der Name zählt.
+  checks++;
+  if (validateFolderImportSelection([{ size: 1, name: 'a'.repeat(IMPORT_MAX_PATH_LENGTH + 1) }]) === null
+      || validateImportSelection([{ size: 10, path: 'Blaue Augen SOP.m4a' }]) !== null) {
+    failed.push('validateImportSelection: lose Dateien werden nicht über ihren Namen geprüft');
+  }
+
+  // „Dateien auswählen": Sortierung nach Art (Teil A der Import-Neuordnung).
+  checks++;
+  {
+    const sel = classifyImportFiles([
+      { name: 'Chor.ZIP' }, { name: 'Song.json' }, { name: 'A SOP.m4a' }, { name: 'B.wav' },
+      { name: 'Noten.pdf' }, { name: 'ohne-endung', type: 'audio/mpeg' }, { name: 'paket', type: 'application/json' },
+      { name: 'x', type: 'application/zip' }, { name: 'liesmich.txt', type: 'text/plain' },
+    ]);
+    const names = (list) => list.map((f) => f.name).join('|');
+    if (names(sel.zips) !== 'Chor.ZIP|x' || names(sel.packages) !== 'Song.json|paket'
+        || names(sel.audio) !== 'A SOP.m4a|B.wav|ohne-endung' || names(sel.unknown) !== 'Noten.pdf|liesmich.txt') {
+      failed.push(`classifyImportFiles: ${JSON.stringify({ z: names(sel.zips), p: names(sel.packages), a: names(sel.audio), u: names(sel.unknown) })}`);
+    }
+  }
+
+  // Titelvorschlag für lose Audiodateien: Stimmkürzel weg, Schreibweise bleibt.
+  {
+    const titleCases = [
+      ['Testlied SOP.m4a', 'Testlied'],
+      ['Blaue_Augen_Full_Mix.mp3', 'Blaue Augen'],
+      ['Rock & Roll ALT.wav', 'Rock & Roll'],
+      ['Don\'t Stop Me Now - Tenor 1.mp3', 'Don\'t Stop Me Now'],
+      ['Neue Aufnahme 12.m4a', 'Neue Aufnahme 12'],
+      ['Alt wie ein Baum.mp3', 'Alt wie ein Baum'],
+      ['Alt wie ein Baum ALT.mp3', 'Alt wie ein Baum'],
+      ['ÄRGER bass.m4a', 'ÄRGER'],
+      ['SOP.m4a', ''],
+    ];
+    for (const [file, want] of titleCases) {
+      checks++;
+      const got = looseAudioTitle(file);
+      if (got !== want) failed.push(`looseAudioTitle("${file}") = "${got}", erwartet "${want}"`);
+    }
+    const suggestCases = [
+      [['Testlied SOP.m4a', 'Testlied ALT.m4a'], 'Testlied'],
+      [['blaue augen SOP.mp3', 'Blaue Augen ALT.mp3', 'Blaue Augen TEN.mp3', 'Probe.mp3'], 'blaue augen'],
+      [['SOP.m4a', 'ALT.m4a'], 'SOP'],
+      [['Probe.m4a'], 'Probe'],
+    ];
+    for (const [files, want] of suggestCases) {
+      checks++;
+      const got = suggestSongTitleFromFiles(files);
+      if (got !== want) failed.push(`suggestSongTitleFromFiles(${JSON.stringify(files)}) = "${got}", erwartet "${want}"`);
     }
   }
 

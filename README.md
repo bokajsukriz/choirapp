@@ -91,7 +91,53 @@ Menü mit zwei Wegen:
 
 Beide Wege laufen nur auf aktives Antippen, nie im Hintergrund.
 
+## Import
+
+Das +-Menü der Songs-Seite (`#songs-fab-menu`, `wireFabMenu`) hat drei
+Einträge, von oben nach unten — der häufigste Weg steht unten, am Daumen:
+
+1. **„Platzhalter hinzufügen“** — ein Song ganz ohne Aufnahme
+   (`createPlaceholderSong()`).
+2. **„Aufnahmen importieren“** — öffnet `#rec-import-input` (liegt auf
+   oberster Ebene, nicht mehr in den Einstellungen) für exportierte RECs und
+   REC-Pakete, siehe [REC-Pakete](#rec-pakete).
+3. **„Songs importieren“** — öffnet die Import-Ansicht (`#import-view`) und
+   trägt die Zahl neuer Funde des [Dropbox-Abgleichs](#dropbox-abgleich)
+   (`.dropbox-sync-count`).
+
+In der Import-Ansicht stehen „Dropbox öffnen“, „Mit Dropbox abgleichen“
+(gekennzeichnet als „In Entwicklung“), **„Dateien auswählen“** und am Desktop
+„Stattdessen einen Ordner wählen“. „Dateien auswählen“ (`#import-files-input`,
+Mehrfachauswahl) sortiert selbst (`startFilesImport()`, reine Sortierung in
+`classifyImportFiles()` nach Endung, ohne Endung nach MIME-Typ):
+
+- **genau eine `.zip`** → der gewohnte ZIP-Import (`startZipImport()`);
+- **`.json`** → je Datei `importSongPackage()` (Song-Paket, siehe
+  [Song-Export/-Import](#song-export-import));
+- **Audiodateien** (Endungen aus `AUDIO_RE`) → ein Song aus losen Dateien
+  (`startLooseAudioImport()`): Titelvorschlag aus den Dateinamen
+  (`suggestSongTitleFromFiles()`: Endung und Stimmkürzel nach den Regeln von
+  `detectVoice()` weg, Schreibweise des Originals bleibt, häufigster Rest,
+  sonst der erste Dateiname), Rückfrage „Zu welchem Song gehören die
+  Dateien?“, dann dieselbe Kette wie der Ordner-Import: Größen-/Anzahlprüfung
+  (`validateImportSelection()`, gemeinsam mit `validateFolderImportSelection()`),
+  `scanFiles()` (die Dateien liegen im Wurzelverzeichnis, der Titel kommt als
+  Wurzeltitel), `ensureMyVoice()`, `analyzeAgainstLibrary()`, `openPicker()`.
+  Gibt es den Song schon (auch als Platzhalter), ergänzt bzw. ersetzt die
+  Auswahlmaske wie bei jedem Import;
+- **ZIP zusammen mit anderen Dateien oder mehrere ZIPs** → Meldung, es wird
+  nichts importiert; **unbekannte Endungen** werden im Banner genannt und
+  übersprungen.
+
+Song-Pakete und lose Dateien lassen sich in einer Auswahl mischen; sie
+laufen nacheinander.
+
 ## Dropbox-Abgleich
+
+Der Abgleich ist noch **in Entwicklung** und an beiden Einstiegen so
+gekennzeichnet (Badge „In Entwicklung“ am Knopf in der Import-Ansicht und an
+„Abgleich-Server“ in Einstellungen → Hilfe, als Teil des zugänglichen
+Namens).
 
 Statt die Dropbox als ZIP herunterzuladen, kann die App den geteilten
 Ordner über einen Cloudflare Worker des Chores abgleichen. Einrichtung von
@@ -110,9 +156,9 @@ Gerät).
   bräuchte dort und in `normalizeSyncWorkerUrl()` einen weiteren Eintrag.
   Läuft die App auf localhost, darf der Server zum Testen auch dort liegen
   (CSP der Testkopie entsprechend erweitern).
-- **Einstiege:** „Mit Dropbox abgleichen“ in der Import-Ansicht,
-  „Dropbox abgleichen“ im +-Menü der Songs, „Ansehen“ im Start-Banner
-  (`startDropboxSync()`). Alle holen nur die Liste und öffnen die gewohnte
+- **Einstiege:** „Mit Dropbox abgleichen“ in der Import-Ansicht (erreichbar
+  über „Songs importieren“ im +-Menü der Songs, das die Zahl neuer Funde
+  trägt) und „Ansehen“ im Start-Banner (`startDropboxSync()`). Alle holen nur die Liste und öffnen die gewohnte
   Auswahlmaske; geladen wird erst mit „Importieren“ (`entryBlob()`, Quelle
   `kind: 'dropbox'`). Vor dem ersten Abgleich einmaliger Hinweis mit Wahl
   „Auch beim Start nachsehen“ / „Nur auf Knopfdruck“
@@ -620,9 +666,9 @@ weitergeben — etwa an andere Chormitglieder oder aufs neue Handy.
   über alle Audiodaten). Spuren/Noten laufen über `songAudioEntryParts()`, RECs
   über `recordingExportMeta()` — dieselben Bausteine wie `buildBackupParts()`.
   Alles hängt am Titel, nicht an der Gerätekennung.
-- **Importieren:** „+“-Menü der Songs-Seite → „Aus Paket“ oder Einstellungen →
-  „Daten & Sicherung“ → „Song importieren“
-  (`importSongPackage()`, nimmt nur `package: "song"`). Läuft durch
+- **Importieren:** „+“-Menü der Songs-Seite → „Songs importieren“ →
+  „Dateien auswählen“ und die `.json` wählen (`importSongPackage()`, nimmt
+  nur `package: "song"`; siehe [Import](#import)). Läuft durch
   `restoreBackup(…, { pkg: 'song' })`: Es wird nichts überschrieben und nichts
   doppelt angelegt (Loops/RECs nach Name + Song, Notizen und eigene Liedtexte
   eine je Song). Hat der Song hier schon Stimmen oder Noten, bleiben sie
