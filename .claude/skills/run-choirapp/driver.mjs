@@ -48,6 +48,15 @@ const COMMANDS = {
   // after launch, before navigating anywhere.
   async 'dismiss-overlays'() {
     const p = requirePage(); if (!p) return;
+    // A fresh (empty) profile first asks whether to restore a backup
+    // (startFirstRun in app.js) — answer "Neu starten" (#dlg-cancel).
+    const fresh = p.locator('#overlay:not([hidden]) #dlg-cancel');
+    await fresh.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+    if (await fresh.isVisible().catch(() => false)) {
+      await fresh.click();
+      await p.waitForSelector('#onb-skip', { state: 'visible', timeout: 5000 }).catch(() => {});
+      console.log('dismissed welcome question');
+    }
     const skip = p.locator('#onb-skip');
     if (await skip.isVisible().catch(() => false)) {
       await skip.click();

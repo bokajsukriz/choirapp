@@ -39,13 +39,66 @@ Alles bleibt auf dem Gerät:
 - **Cache Storage** — die App-Shell (`index.html`, alle Skripte, `manifest.json`,
   Icons; maßgeblich ist `SHELL_REQUIRED`/`SHELL_OPTIONAL` in `sw.js`), verwaltet
   vom Service Worker.
+- **Sicherungsordner (optional)** — ein selbst gewählter Ordner auf dem Gerät,
+  in den die [automatische Sicherung](#sicherung) schreibt. Der Zugriff darauf
+  (Ordner-Handle) liegt im Store `meta` unter `autoBackupDir` (ohne `type`,
+  also in keiner Sicherung).
 
 „Alle Daten löschen“ in den Einstellungen leert beide IndexedDB-Speicher vollständig
 sowie Fehler- und Diagnoseprotokoll — damit auch Stimmprofil, Tool-Stände
 und Übe-Fortschritt (`progress`), ebenso die Einstellungen des
-Dropbox-Abgleichs samt Merkliste gelöschter Songs. Dateien in der Dropbox
-bleiben davon unberührt — die App liest dort nur (über ZIP-Archive oder den
-Dropbox-Abgleich) und schreibt oder löscht nie etwas.
+Dropbox-Abgleichs samt Merkliste gelöschter Songs und den Zugriff auf den
+Sicherungsordner. Dateien in der Dropbox und im Sicherungsordner bleiben
+davon unberührt — die App liest in der Dropbox nur (über ZIP-Archive oder den
+Dropbox-Abgleich) und schreibt oder löscht dort nie etwas.
+
+## Sicherung
+
+Einstellungen → Daten & Sicherung. Format überall dasselbe (`BACKUP_FORMAT`,
+eine `.json`, Audio als Base64; gebaut von `buildBackupParts()`); was hinein
+soll, wählt `showBackupOptionsDialog()` — Voreinstellung „Nur Nutzerdaten“:
+RECs, Loops, Notizen, eigene Liedtexte, Setlisten, Einstellungen, Übungen,
+aber nicht die Song-Audiodateien und Noten (liegen ohnehin in der Dropbox;
+eingespielt entstehen die Songs als Platzhalter, die der nächste Import
+befüllt).
+
+- **„Sicherung“** — von Hand, als Datei zum Teilen bzw. Herunterladen.
+- **„Automatisch sichern“** (`runAutoBackup()`, nur wo es
+  `showDirectoryPicker` gibt: Chrome/Edge auf Android ab 132 und am Desktop;
+  sonst „Auf diesem Gerät nicht möglich“). Einmal einen Ordner wählen
+  (`mode: 'readwrite'`) und den Umfang, dann schreibt die App von selbst —
+  aber nur, solange sie offen ist: Prüfung 15 s nach dem Start, alle 2 min
+  und beim Verlassen (`visibilitychange` → hidden), nicht während Aufnahme
+  oder Wiedergabe. Geschrieben wird nur, wenn sich der Fingerabdruck geändert
+  hat (`backupFingerprint()`: dieselbe Sicherung im Trockenlauf, Ton nur als
+  Kennung + Größe, SHA-256), höchstens alle 5 min (große Sicherungen
+  seltener, beim Verlassen kleine schon nach 1 min; `autoBackupDue()`), nach
+  einem Fehlschlag erst wieder nach 15 min. Die Datei wird direkt in den
+  Ordner gestreamt (`sink` in `buildBackupParts()`), nie im Ganzen im Speicher.
+- **Dateien im Ordner:** jede Sicherung ist eine neue Datei
+  `chor-app-sicherung-JJJJ-MM-TT-hhmmss.json`; erst wenn sie vollständig
+  geschrieben und ihre Größe geprüft ist, räumt `autoBackupRotation()` ältere
+  ab. Es bleiben der neueste Stand und der neueste von einem früheren Tag.
+  Gelöscht werden nur Dateien, die diese Installation selbst geschrieben hat
+  (`settings.autoBackupFiles`) — so überschreibt nach einem Datenverlust
+  keine fast leere neue Sicherung die alte. Leere eigene Dateien (abgebrochener
+  Lauf) werden mit aufgeräumt. Zwei offene Tabs schreiben nicht gleichzeitig
+  (Web Lock `chor-auto-backup`).
+- **Erlaubnis:** ob sie einen Neustart übersteht, entscheidet der Browser
+  (Chrome am Desktop: installierte App oder „Bei jedem Besuch zulassen“; auf
+  Android nicht verlässlich dokumentiert). Fehlt sie, wartet die Sicherung —
+  nur wenn es Ungesichertes gibt — mit einem Hinweis auf der Songs-Seite
+  (`#backup-reminder`, „Erlauben und sichern“) und in der Statuszeile; ebenso
+  bei verschwundenem Ordner oder vollem Speicher.
+- **Wiederherstellen** (`startBackupRestore()`): wo möglich zuerst die Wahl
+  „Ordner wählen“ (die neueste lesbare Sicherung darin, auch von Hand
+  abgelegte `chor-app-backup-*.json`; danach Angebot, dort weiter automatisch
+  zu sichern) oder „Datei wählen“. Erreichbar über Einstellungen →
+  Wiederherstellen, den Leerzustand der Songliste und beim ersten Start:
+  Ist die App ganz leer (keine Songs, keine RECs, Ersteinrichtung nicht
+  abgeschlossen — neu installiert oder alle Daten weg), fragt
+  `startFirstRun()` vor der Ersteinrichtung „Sicherung wiederherstellen“ oder
+  „Neu starten“. Eingespielt wird immer zusammenführend (`restoreBackup()`).
 
 ## Externe Liedsuche
 

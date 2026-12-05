@@ -6180,6 +6180,16 @@ input[type="checkbox"] {
           <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
         </button>
 
+        <!-- Automatische Sicherung in einen einmal gewählten Ordner (runAutoBackup);
+             Statuszeile und Ablauf setzt app.js. -->
+        <button class="setting-item setting-item--toggle" id="btn-auto-backup" type="button">
+          <span class="setting-main">
+            <span class="setting-label" data-i18n="settings.data.autoBackupTitle">Automatisch sichern</span>
+            <span class="setting-sub" id="auto-backup-status"></span>
+          </span>
+          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+
         <button class="setting-item setting-item--toggle" id="btn-backup-import" type="button">
           <span class="setting-main">
             <span class="setting-label" data-i18n="settings.data.restoreBtn">Wiederherstellen</span>

@@ -1367,6 +1367,16 @@ const DEFAULT_SETTINGS = {
   dropboxNewsCount: 0,           // Zahl am Knopf „Mit Dropbox abgleichen" bis zum nächsten Abgleich
   dropboxUnauthorizedSig: null,  // für welchen Link „passt nicht mehr" schon kam
   dropboxIgnoredSongs: [],       // normTitle von Hand gelöschter Songs (rememberDeletedForSync)
+  // Automatische Sicherung in einen gewählten Ordner (siehe runAutoBackup).
+  // Gerätegebunden, deshalb nicht in der Sicherung; der Ordner-Handle selbst
+  // liegt als eigener meta-Datensatz (AUTO_BACKUP_DIR_KEY).
+  autoBackupEnabled: false,
+  autoBackupScope: null,         // Auswahl wie im Sicherungsdialog; null = „Nur Nutzerdaten“
+  autoBackupFolder: '',          // Name des Ordners, nur zur Anzeige
+  autoBackupAt: null,            // letzte erfolgreich geschriebene Sicherung
+  autoBackupSig: null,           // Fingerabdruck der Daten darin (backupFingerprint)
+  autoBackupBytes: 0,            // ihre Größe
+  autoBackupFiles: [],           // [{ name, at }] selbst geschriebene Dateien, die noch liegen
 };
 
 let settings = { ...DEFAULT_SETTINGS };
@@ -1693,6 +1703,7 @@ async function loadSettings() {
   if (typeof settings.normalizationEnabled !== 'boolean') settings.normalizationEnabled = false;
   if (!Array.isArray(settings.dropboxIgnoredSongs)) settings.dropboxIgnoredSongs = [];
   settings.dropboxIgnoredSongs = settings.dropboxIgnoredSongs.filter((n) => typeof n === 'string');
+  if (!Array.isArray(settings.autoBackupFiles)) settings.autoBackupFiles = [];
 
   // Den Reiter „Sheets" gibt es nicht mehr (siehe PLAYER_TABS) — die
   // Vorschau der Noten läuft jetzt über einen Hinweis im Notes-Reiter
@@ -2619,7 +2630,10 @@ async function renderSongs() {
     host.append(el('div', { class: 'empty' },
       iconEmptyNote(),
       el('h2', { text: t('songs.emptyTitle') }),
-      el('p', { class: 'small', text: t('songs.emptyText') })
+      el('p', { class: 'small', text: t('songs.emptyText') }),
+      // Nach einem Datenverlust der naheliegende Weg zurück.
+      el('button', { class: 'btn', type: 'button', text: t('songs.emptyRestore'),
+        onclick: () => startBackupRestore().catch((err) => bannerError(t('backup.restoreIncomplete'), 'BACKUP-RESTORE', err)) })
     ));
     return;
   }
@@ -3248,6 +3262,7 @@ async function renderSettings() {
   renderNotificationState();
   await renderStorage();
   renderBackupAge();
+  renderAutoBackupUi();
   renderDropboxSetting();
   await renderExportCount();
   await renderStorageManager();
@@ -20240,14 +20255,17 @@ function recordingExportMeta(r, songTitle) {
  * "Song-Audiodateien"). Blob-Teilstücke wie metaWithAudioParts(); `null`,
  * wenn der Song weder Spuren noch Noten mit Datei hat.
  */
-async function songAudioEntryParts(s, reportProgress) {
+async function songAudioEntryParts(s, reportProgress, dry = false) {
   const trackParts = [];
   let trackCount = 0, scoreCount = 0;
   for (const t of s.tracks) {
-    const rec = await DB.fileGet(t.fileKey);
-    if (!rec) continue;
-    const blob = recordBlob(rec, mimeForTrack(t));
-    const base64 = await blobToBase64(blob);
+    // Trockenlauf (backupFingerprint): statt des Tons nur Kennung und Größe.
+    let base64 = `${t.fileKey}:${t.size || 0}`;
+    if (!dry) {
+      const rec = await DB.fileGet(t.fileKey);
+      if (!rec) continue;
+      base64 = await blobToBase64(recordBlob(rec, mimeForTrack(t)));
+    }
     const meta = { voice: t.voice, fileName: t.fileName, mimeType: mimeForTrack(t) };
     if (trackParts.length) trackParts.push(',');
     trackParts.push(...metaWithAudioParts(meta, base64));
@@ -20256,10 +20274,12 @@ async function songAudioEntryParts(s, reportProgress) {
   }
   const scoreParts = [];
   for (const sc of s.scores || []) {
-    const rec = await DB.fileGet(sc.fileKey);
-    if (!rec) continue;
-    const blob = recordBlob(rec, 'application/pdf');
-    const base64 = await blobToBase64(blob);
+    let base64 = `${sc.fileKey}:${sc.size || 0}`;
+    if (!dry) {
+      const rec = await DB.fileGet(sc.fileKey);
+      if (!rec) continue;
+      base64 = await blobToBase64(recordBlob(rec, 'application/pdf'));
+    }
     if (scoreParts.length) scoreParts.push(',');
     scoreParts.push(...metaWithAudioParts({ fileName: sc.fileName }, base64));
     reportProgress?.(sc.size);
@@ -20415,14 +20435,18 @@ async function restorePracticeData(practice, exportedAt) {
   return result;
 }
 
-async function buildBackupParts(opts, onProgress) {
+async function buildBackupParts(opts, onProgress, { sink = null, dry = false, exportedAt = null } = {}) {
   const [songs, loops, playlists, notes, lyricsNotes, recordings] = await Promise.all([
     DB.metaByType('song'), DB.metaByType('loop'), DB.metaByType('playlist'),
     DB.metaByType('note'), DB.metaByType('lyricsNote'), DB.metaByType('recording'),
   ]);
   const byId = new Map(songs.map((s) => [s.id, s]));
   const counts = {};
+  // Ohne `sink` sammeln sich die Teilstücke in `parts` (Teilen/Herunterladen
+  // als ein File); mit `sink` gehen sie gleich in die Datei der automatischen
+  // Sicherung, ohne dass je alle Audiodaten zugleich im Speicher liegen.
   const parts = [];
+  const emit = sink ? (...chunks) => sink(chunks) : (...chunks) => { parts.push(...chunks); };
   // Fortschritt in denselben *1,34-hochgerechneten Bytes wie die Schätzung
   // im Auswahl-Dialog, damit der Balken am Ende auch wirklich bei 100% ankommt.
   let doneBytes = 0;
@@ -20431,8 +20455,8 @@ async function buildBackupParts(opts, onProgress) {
     onProgress?.(doneBytes);
   };
 
-  parts.push(`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())}`);
-  parts.push(`,"songs":${JSON.stringify(songs
+  await emit(`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(dry ? '' : (exportedAt || new Date().toISOString()))}`);
+  await emit(`,"songs":${JSON.stringify(songs
     .sort((a, b) => collator.compare(a.title, b.title))
     .map((s) => ({
       title: s.title, voices: s.tracks.map((t) => t.voice),
@@ -20440,7 +20464,7 @@ async function buildBackupParts(opts, onProgress) {
     })))}`);
 
   if (opts.settings) {
-    parts.push(`,"settings":${JSON.stringify({
+    await emit(`,"settings":${JSON.stringify({
       myVoices: settings.myVoices, lyricsFontSize: settings.lyricsFontSize,
       defaultPlayerTab: settings.defaultPlayerTab, accentColor: settings.accentColor, language: settings.language,
       design: settings.design, seriousAccent: settings.seriousAccent,
@@ -20461,7 +20485,7 @@ async function buildBackupParts(opts, onProgress) {
   if (opts.practice) {
     const practice = await practiceBackupData();
     if (practice) {
-      parts.push(`,"practice":${JSON.stringify(practice)}`);
+      await emit(`,"practice":${JSON.stringify(practice)}`);
       counts.practiceTools = Object.keys(practice.tools).length;
     }
   }
@@ -20470,12 +20494,12 @@ async function buildBackupParts(opts, onProgress) {
       songTitle: byId.get(l.songId)?.title || l.songTitle || '',
       name: l.name, start: l.start, end: l.end,
     })).filter((l) => l.songTitle);
-    parts.push(`,"loops":${JSON.stringify(arr)}`);
+    await emit(`,"loops":${JSON.stringify(arr)}`);
     counts.loops = arr.length;
   }
   if (opts.playlists) {
     const arr = playlists.map((p) => ({ name: p.name, songTitles: p.songTitles || [] }));
-    parts.push(`,"playlists":${JSON.stringify(arr)}`);
+    await emit(`,"playlists":${JSON.stringify(arr)}`);
     counts.playlists = arr.length;
   }
   if (opts.notes) {
@@ -20484,7 +20508,7 @@ async function buildBackupParts(opts, onProgress) {
       text: n.text || '',
       updatedAt: n.updatedAt || null,
     })).filter((n) => n.songTitle && n.text.trim());
-    parts.push(`,"notes":${JSON.stringify(arr)}`);
+    await emit(`,"notes":${JSON.stringify(arr)}`);
     counts.notes = arr.length;
   }
   if (opts.lyricsNotes) {
@@ -20493,7 +20517,7 @@ async function buildBackupParts(opts, onProgress) {
       text: n.text || '',
       updatedAt: n.updatedAt || null,
     })).filter((n) => n.songTitle && n.text.trim());
-    parts.push(`,"lyricsNotes":${JSON.stringify(arr)}`);
+    await emit(`,"lyricsNotes":${JSON.stringify(arr)}`);
     counts.lyricsNotes = arr.length;
   }
 
@@ -20521,55 +20545,58 @@ async function buildBackupParts(opts, onProgress) {
       return null;
     }).filter(Boolean);
     if (arr.length) {
-      parts.push(`,"routines":${JSON.stringify(arr)}`);
+      await emit(`,"routines":${JSON.stringify(arr)}`);
       counts.routines = arr.length;
     }
   }
   if (opts.recordings) {
-    parts.push(',"recordings":[');
+    await emit(',"recordings":[');
     let first = true, n = 0;
     for (const r of recordings) {
-      const rec = await DB.fileGet(r.fileKey);
-      if (!rec) continue;
-      const blob = recordBlob(rec, r.mimeType);
-      const base64 = await blobToBase64(blob);
+      // Trockenlauf (backupFingerprint): statt des Tons nur Kennung und Größe.
+      let base64 = `${r.fileKey}:${r.size || 0}`;
+      if (!dry) {
+        const rec = await DB.fileGet(r.fileKey);
+        if (!rec) continue;
+        base64 = await blobToBase64(recordBlob(rec, r.mimeType));
+      }
       const meta = recordingExportMeta(r, byId.get(r.songId)?.title || r.songTitle || '');
-      if (!first) parts.push(',');
+      if (!first) await emit(',');
       first = false;
-      parts.push(...metaWithAudioParts(meta, base64));
+      await emit(...metaWithAudioParts(meta, base64));
       reportProgress(r.size);
       n++;
     }
-    parts.push(']');
+    await emit(']');
     counts.recordings = n;
     const chains = (await DB.metaByType('recChain').catch(() => []))
       .filter((c) => Array.isArray(c.recIds) && c.recIds.length >= 2)
       .map((c) => ({ name: c.name, createdAt: c.createdAt, recs: c.recIds }));
     if (chains.length) {
-      parts.push(`,"recChains":${JSON.stringify(chains)}`);
+      await emit(`,"recChains":${JSON.stringify(chains)}`);
       counts.recChains = chains.length;
     }
   }
 
   if (opts.songAudio) {
-    parts.push(',"songAudio":[');
+    await emit(',"songAudio":[');
     let firstSong = true, trackCount = 0, scoreCount = 0;
     for (const s of songs) {
-      const entry = await songAudioEntryParts(s, reportProgress);
+      const entry = await songAudioEntryParts(s, reportProgress, dry);
       if (!entry) continue;
-      if (!firstSong) parts.push(',');
+      if (!firstSong) await emit(',');
       firstSong = false;
-      parts.push(...entry.parts);
+      await emit(...entry.parts);
       trackCount += entry.trackCount;
       scoreCount += entry.scoreCount;
     }
-    parts.push(']');
+    await emit(']');
     counts.songAudioTracks = trackCount;
     counts.songScores = scoreCount;
   }
 
-  parts.push('}');
-  return { parts, counts };
+  await emit('}');
+  return { parts: sink ? null : parts, counts };
 }
 
 /**
@@ -20578,11 +20605,14 @@ async function buildBackupParts(opts, onProgress) {
  * daher fest angehakt; Audio ist optional, weil groß. Gibt die gewählten
  * Optionen zurück oder `null`, wenn abgebrochen wurde.
  */
-async function showBackupOptionsDialog() {
+async function showBackupOptionsDialog({ auto = false, initial = null } = {}) {
   const est = await backupSizeEstimate();
-  const opts = {
+  // Die automatische Sicherung nimmt RECs auch dann mit, wenn es noch keine
+  // gibt — die erste Aufnahme soll ja gleich mitgesichert werden.
+  const recDefault = auto || est.recCount > 0;
+  const opts = initial ? { ...initial } : {
     loops: true, notes: true, lyricsNotes: true, playlists: true, settings: true, practice: true,
-    recordings: est.recCount > 0,
+    recordings: recDefault,
     songAudio: false,
   };
 
@@ -20612,9 +20642,9 @@ async function showBackupOptionsDialog() {
 
     let presetBtnUser, presetBtnFull;
     const isUserDataPreset = () => !opts.songAudio && opts.loops && opts.notes && opts.lyricsNotes
-      && opts.playlists && opts.settings && opts.practice && opts.recordings === (est.recCount > 0);
+      && opts.playlists && opts.settings && opts.practice && opts.recordings === recDefault;
     const isFullPreset = () => opts.songAudio && opts.loops && opts.notes && opts.lyricsNotes
-      && opts.playlists && opts.settings && opts.practice && opts.recordings === (est.recCount > 0);
+      && opts.playlists && opts.settings && opts.practice && opts.recordings === recDefault;
     const updatePresetHighlight = () => {
       presetBtnUser.setAttribute('aria-pressed', isUserDataPreset() ? 'true' : 'false');
       presetBtnFull.setAttribute('aria-pressed', isFullPreset() ? 'true' : 'false');
@@ -20622,7 +20652,7 @@ async function showBackupOptionsDialog() {
 
     const applyPreset = (full) => {
       opts.songAudio = full;
-      opts.recordings = est.recCount > 0;
+      opts.recordings = recDefault;
       opts.loops = opts.notes = opts.lyricsNotes = opts.playlists = opts.settings = opts.practice = true;
       for (const [key, cb] of Object.entries(checkboxes)) cb.checked = opts[key];
       updateTotal();
@@ -20647,8 +20677,8 @@ async function showBackupOptionsDialog() {
     });
 
     const box = el('div', { class: 'dialog' },
-      el('h2', { text: t('backup.createTitle') }),
-      el('p', { text: t('backup.scopeHint') }),
+      el('h2', { text: t(auto ? 'autoBackup.scopeTitle' : 'backup.createTitle') }),
+      el('p', { text: t(auto ? 'autoBackup.scopeHint' : 'backup.scopeHint') }),
       el('div', { class: 'preset-row', style: 'grid-template-columns:repeat(2,1fr); margin-bottom:10px' },
         presetBtnUser = el('button', { class: 'preset', type: 'button', 'aria-pressed': 'false', text: t('backup.presetUserOnly'), onclick: () => applyPreset(false) }),
         presetBtnFull = el('button', { class: 'preset', type: 'button', 'aria-pressed': 'false', text: t('backup.presetAll'), onclick: () => applyPreset(true) })),
@@ -20657,7 +20687,7 @@ async function showBackupOptionsDialog() {
         el('span', { text: t('backup.estimatedSize') }), totalLabel),
       el('div', { class: 'dialog-actions' },
         el('button', { class: 'btn', type: 'button', text: t('common.cancel'), onclick: () => done(null) }),
-        el('button', { class: 'btn btn--primary', type: 'button', text: t('backup.createTitle'), onclick: () => done({ ...opts, estimatedBytes: currentTotalBytes }) })));
+        el('button', { class: 'btn btn--primary', type: 'button', text: t(auto ? 'autoBackup.scopeOk' : 'backup.createTitle'), onclick: () => done({ ...opts, estimatedBytes: currentTotalBytes }) })));
 
     updateTotal();
     updatePresetHighlight();
@@ -20734,34 +20764,660 @@ $('#btn-backup-export').addEventListener('click', async () => {
   }
 });
 
-$('#btn-backup-import').addEventListener('click', () => $('#backup-input').click());
+$('#btn-backup-import').addEventListener('click', () => {
+  startBackupRestore().catch((err) => bannerError(t('backup.restoreIncomplete'), 'BACKUP-RESTORE', err));
+});
 
+// Wartet startBackupRestore() gerade auf eine Datei (pickBackupFile), geht
+// die Auswahl dorthin; sonst (direkt befülltes Feld) wird gleich eingespielt.
+let backupFileWaiter = null;
 $('#backup-input').addEventListener('change', async (e) => {
-  const file = e.target.files[0];
+  const file = e.target.files[0] || null;
   e.target.value = '';
-  if (!file) return;
+  if (backupFileWaiter) {
+    const resolve = backupFileWaiter;
+    backupFileWaiter = null;
+    resolve(file);
+    return;
+  }
+  if (file) await restoreBackupFile(file);
+});
+$('#backup-input').addEventListener('cancel', () => {
+  const resolve = backupFileWaiter;
+  backupFileWaiter = null;
+  resolve?.(null);
+});
 
+/**
+ * Eine Sicherungsdatei per Auswahldialog; null bei Abbruch. Das `cancel`-
+ * Ereignis kennen alle aktuellen Browser — bei älteren bleibt das Promise
+ * offen, bis die nächste Auswahl es ablöst.
+ */
+function pickBackupFile() {
+  backupFileWaiter?.(null);
+  return new Promise((resolve) => {
+    backupFileWaiter = resolve;
+    $('#backup-input').click();
+  });
+}
+
+/**
+ * Liest eine Sicherungsdatei und prüft Format und Version.
+ * @returns {Promise<{ data: object, resolveAudioBase64: Function } | { error: string, err?: Error }>}
+ *   `error` ist der Schlüssel der passenden Meldung.
+ */
+async function readBackupCandidate(file) {
   let data, resolveAudioBase64;
   try {
     ({ data, resolveAudioBase64 } = await readBackupFile(file));
   } catch (err) {
-    bannerError(t('backup.invalidFile'), 'BACKUP-IMPORT', err);
-    return;
+    return { error: 'backup.invalidFile', err };
   }
-  if (!data || data.format !== BACKUP_FORMAT) {
-    banner(t('backup.foreignFile'), { kind: 'error' });
-    return;
+  if (!data || data.format !== BACKUP_FORMAT) return { error: 'backup.foreignFile' };
+  if (typeof data.version === 'number' && data.version > BACKUP_FORMAT_VERSION) return { error: 'backup.newerVersion' };
+  return { data, resolveAudioBase64 };
+}
+
+/**
+ * Liest eine Sicherungsdatei und spielt sie nach Rückfrage ein (Einstellungen
+ * → Wiederherstellen, Ordner der automatischen Sicherung, Willkommensfrage).
+ * @returns {Promise<{ ok: boolean, data?: object }>} `ok` nur, wenn wirklich
+ *   eingespielt wurde; `data` (das Grundgerüst), sobald die Datei lesbar war.
+ */
+async function restoreBackupFile(file, candidate = null) {
+  const read = candidate || await readBackupCandidate(file);
+  if (read.error) {
+    if (read.err) bannerError(t(read.error), 'BACKUP-IMPORT', read.err);
+    else banner(t(read.error), { kind: 'error' });
+    return { ok: false };
   }
-  if (typeof data.version === 'number' && data.version > BACKUP_FORMAT_VERSION) {
-    banner(t('backup.newerVersion'), { kind: 'error' });
-    return;
-  }
+  const { data, resolveAudioBase64 } = read;
   try {
-    await restoreBackup(data, resolveAudioBase64);
+    const ok = await restoreBackup(data, resolveAudioBase64);
+    if (ok) await Promise.all([renderSongs(), renderStorageManager(), renderImportStats()]).catch(() => {});
+    return { ok, data };
   } catch (err) {
     bannerError(backupPartialTallyText(err.backupPartialTally), 'BACKUP-RESTORE', err);
+    return { ok: false, data };
   }
+}
+
+/* ==========================================================================
+   AUTOMATISCHE SICHERUNG — einmal einen Ordner wählen, danach schreibt die
+   App die Sicherung von selbst dorthin
+
+   Grund: Auf Android hat das System bei vollem Speicher schon einmal die
+   kompletten App-Daten gelöscht. Ein Ordner außerhalb des Browsers (File
+   System Access, `showDirectoryPicker`) überlebt das; die Dateien darin sind
+   gewöhnliche Sicherungen (BACKUP_FORMAT) und lassen sich auch über
+   „Wiederherstellen" oder auf einem anderen Gerät einspielen.
+
+   - Nur, solange die App offen ist: eine Web-App kann geschlossen nichts
+     schreiben. Geprüft wird beim Start, alle paar Minuten und beim Verlassen
+     (`visibilitychange` → hidden). Geschrieben wird nur, wenn sich der
+     Fingerabdruck der Daten (backupFingerprint: dieselbe Sicherung im
+     Trockenlauf, Ton nur als Kennung + Größe) seit dem letzten Mal geändert
+     hat — und nicht während einer Aufnahme oder Wiedergabe.
+   - Jede Sicherung ist eine neue Datei mit Zeitstempel im Namen; ältere
+     eigene Stände werden erst gelöscht, wenn die neue vollständig geschrieben
+     und ihre Größe geprüft ist (autoBackupRotation). Es bleiben der neueste
+     Stand und der neueste vom Tag davor. Dateien, die diese Installation
+     nicht selbst geschrieben hat (`settings.autoBackupFiles`), rührt sie nie
+     an — nach einem Datenverlust überschreibt also keine fast leere neue
+     Sicherung die alte, aus der man gerade wiederherstellen will.
+   - Der Ordner-Handle liegt im meta-Store unter AUTO_BACKUP_DIR_KEY (ohne
+     `type`, also in keiner Sicherung). Ob die Schreib-Erlaubnis einen
+     Neustart übersteht, entscheidet der Browser; sonst wartet die Sicherung
+     auf einen Fingertipp (autoBackup.needsPermission → Hinweis auf der
+     Songs-Seite und in den Einstellungen).
+   ========================================================================== */
+
+const AUTO_BACKUP_DIR_KEY = 'autoBackupDir';
+const AUTO_BACKUP_FILE_PREFIX = 'chor-app-sicherung-';
+// Eigene Dateien und von Hand gesicherte (chor-app-backup-JJJJ-MM-TT.json).
+const AUTO_BACKUP_FILE_RE = /^chor-app-(?:sicherung|backup)-.*\.json$/i;
+const AUTO_BACKUP_PICKER_ID = 'chor-sicherung';
+const AUTO_BACKUP_START_DELAY_MS = 15 * 1000;
+const AUTO_BACKUP_CHECK_MS = 2 * 60 * 1000;
+const AUTO_BACKUP_RETRY_MS = 15 * 60 * 1000; // Pause nach einem Fehlschlag
+const AUTO_BACKUP_WRITE_CHUNK = 1024 * 1024; // Teilstücke bündeln: jedes write() ist ein Umweg über den Browser
+const AUTO_BACKUP_DEFAULT_SCOPE = {
+  recordings: true, loops: true, notes: true, lyricsNotes: true,
+  playlists: true, settings: true, practice: true, songAudio: false,
+};
+
+const autoBackup = {
+  running: false,         // ein Lauf (Prüfen und ggf. Schreiben) ist unterwegs
+  writing: false,         // … und schreibt gerade wirklich (für die Statuszeile)
+  needsPermission: false, // Ordner braucht erneut eine Erlaubnis (nur per Fingertipp)
+  lastError: null,        // null | 'notFound' | 'quota' | 'failed'
+  failedAt: 0,            // Zeitpunkt des letzten Fehlschlags (AUTO_BACKUP_RETRY_MS)
+  dir: undefined,         // zwischengespeicherter Handle; undefined = noch nicht gelesen
+};
+
+function autoBackupSupported() {
+  return typeof window.showDirectoryPicker === 'function';
+}
+
+/** Gewählter Umfang, auf bekannte Schalter beschränkt. */
+function autoBackupScope() {
+  const out = { ...AUTO_BACKUP_DEFAULT_SCOPE };
+  const raw = isPlainObject(settings.autoBackupScope) ? settings.autoBackupScope : {};
+  for (const k of Object.keys(out)) if (typeof raw[k] === 'boolean') out[k] = raw[k];
+  return out;
+}
+
+/** `chor-app-sicherung-2026-12-05-143210.json` — Ortszeit, sortiert sich von selbst. */
+function autoBackupFileName(date) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${AUTO_BACKUP_FILE_PREFIX}${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}`
+    + `-${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}.json`;
+}
+
+/** Kalendertag (Ortszeit) eines ISO-Zeitpunkts als vergleichbarer Text. */
+function autoBackupDay(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/**
+ * Welche eigenen Sicherungsdateien bleiben, welche werden gelöscht — rein,
+ * ohne Dateisystem (Selbsttest). Behalten: die neue und die neueste von einem
+ * früheren Tag; gibt es noch keine von einem früheren Tag, die vorige von
+ * heute, damit nie nur eine einzige Datei übrig ist.
+ * @param {{name: string, at: string}[]} files bisher geschriebene Stände
+ * @param {{name: string, at: string}} fresh  der gerade geschriebene
+ * @returns {{ keep: object[], remove: object[] }} keep: neueste zuerst
+ */
+function autoBackupRotation(files, fresh) {
+  const older = (Array.isArray(files) ? files : [])
+    .filter((f) => f && typeof f.name === 'string' && AUTO_BACKUP_FILE_RE.test(f.name)
+      && typeof f.at === 'string' && f.name !== fresh.name)
+    .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  const today = autoBackupDay(fresh.at);
+  const previous = older.find((f) => autoBackupDay(f.at) < today) || older[0] || null;
+  return {
+    keep: previous ? [fresh, previous] : [fresh],
+    remove: older.filter((f) => f !== previous),
+  };
+}
+
+/**
+ * Ist eine automatische Sicherung fällig? Rein (Selbsttest). Große
+ * Sicherungen (mit Song-Audio) kommen seltener: je 10 MB eine Minute
+ * Abstand, mindestens 5 Minuten, höchstens 6 Stunden. Beim Verlassen der App
+ * reicht bei kleinen Sicherungen eine Minute Abstand — da ist der Moment,
+ * in dem frische Änderungen am ehesten verloren gingen.
+ */
+function autoBackupDue({ reason, lastAt, bytes, now }) {
+  if (reason === 'manual') return true;
+  const last = Date.parse(lastAt || '');
+  if (!Number.isFinite(last)) return true;
+  const since = now - last;
+  const gap = Math.min(6 * 3600e3, Math.max(5 * 60e3, ((bytes || 0) / (10 * 1024 * 1024)) * 60e3));
+  if (reason === 'hidden' && (bytes || 0) < 50 * 1024 * 1024) return since >= 60e3;
+  return since >= gap;
+}
+
+/** Fingerabdruck der zu sichernden Daten: die Sicherung im Trockenlauf, gehasht. */
+async function backupFingerprint(opts) {
+  const { parts } = await buildBackupParts(opts, null, { dry: true });
+  const bytes = new TextEncoder().encode(JSON.stringify(opts) + parts.join(''));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest).slice(0, 16)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function autoBackupDirHandle() {
+  if (autoBackup.dir === undefined) {
+    const rec = await DB.metaGet(AUTO_BACKUP_DIR_KEY).catch(() => null);
+    autoBackup.dir = rec?.handle || null;
+  }
+  return autoBackup.dir;
+}
+
+function autoBackupErrorKind(err) {
+  if (err?.name === 'NotFoundError') return 'notFound';
+  if (err?.name === 'QuotaExceededError') return 'quota';
+  if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') return 'permission';
+  return 'failed';
+}
+
+/**
+ * Schreibt eine Sicherung als neue Datei in `dir`, prüft ihre Größe und
+ * räumt erst danach ältere eigene Stände ab. Schlägt etwas fehl, bleibt die
+ * angefangene Datei nicht liegen und die bisherigen Stände unberührt.
+ * @returns {Promise<{ bytes: number, files: object[] }>}
+ */
+async function writeAutoBackup(dir, opts, onProgress) {
+  const now = new Date();
+  const fresh = { name: autoBackupFileName(now), at: now.toISOString() };
+  const fileHandle = await dir.getFileHandle(fresh.name, { create: true });
+  let writable = null;
+  let bytes = 0;
+  try {
+    writable = await fileHandle.createWritable();
+    let pending = [], pendingLen = 0;
+    const flush = async () => {
+      if (!pending.length) return;
+      const blob = new Blob(pending);
+      pending = []; pendingLen = 0;
+      bytes += blob.size;
+      await writable.write(blob);
+    };
+    await buildBackupParts(opts, onProgress, {
+      exportedAt: fresh.at,
+      sink: async (chunks) => {
+        for (const c of chunks) { pending.push(c); pendingLen += c.length; }
+        if (pendingLen >= AUTO_BACKUP_WRITE_CHUNK) await flush();
+      },
+    });
+    await flush();
+    await writable.close();
+    writable = null;
+    const written = await fileHandle.getFile();
+    if (written.size !== bytes) throw new Error(`Sicherung unvollständig geschrieben (${written.size} statt ${bytes} Byte).`);
+  } catch (err) {
+    if (writable) await writable.abort().catch(() => {});
+    await dir.removeEntry(fresh.name).catch(() => {});
+    throw err;
+  }
+  const { keep, remove } = autoBackupRotation(settings.autoBackupFiles, fresh);
+  for (const f of remove) {
+    await dir.removeEntry(f.name).catch((err) => console.warn('[auto-backup] alter Stand nicht gelöscht', err?.name));
+  }
+  // Leere eigene Dateien sind Reste eines abgebrochenen Laufs (getFileHandle
+  // legt die Datei schon vor dem ersten Byte an) — fremde Dateien und alles
+  // mit Inhalt bleiben unangetastet.
+  try {
+    for await (const [name, handle] of dir.entries()) {
+      if (handle.kind !== 'file' || name === fresh.name || !name.startsWith(AUTO_BACKUP_FILE_PREFIX)) continue;
+      const file = await handle.getFile().catch(() => null);
+      if (file && file.size === 0) await dir.removeEntry(name).catch(() => {});
+    }
+  } catch (err) {
+    console.warn('[auto-backup] Aufräumen übersprungen', err?.name);
+  }
+  return { bytes, files: keep };
+}
+
+/**
+ * Prüft und schreibt bei Bedarf. `reason`: 'start' | 'interval' | 'hidden'
+ * (automatisch, still) oder 'manual' (Fingertipp: fragt nach der Erlaubnis,
+ * schreibt immer, zeigt Fortschritt und Ergebnis).
+ * @returns {Promise<string>} 'written' | 'unchanged' | 'later' | 'permission' | 'off' | 'busy' | 'failed'
+ */
+async function runAutoBackup(reason) {
+  if (!settings.autoBackupEnabled || !autoBackupSupported()) return 'off';
+  if (autoBackup.running) return 'busy';
+  // Zwei offene Tabs sollen nicht gleichzeitig in denselben Ordner schreiben.
+  if (!navigator.locks?.request) return runAutoBackupLocked(reason);
+  return navigator.locks.request('chor-auto-backup', { ifAvailable: true },
+    (lock) => (lock ? runAutoBackupLocked(reason) : 'busy'));
+}
+
+// Was ein anderer Tab inzwischen gesichert hat, steht nur in der Datenbank.
+const AUTO_BACKUP_SETTING_KEYS = ['autoBackupEnabled', 'autoBackupScope', 'autoBackupFolder', 'autoBackupAt', 'autoBackupSig', 'autoBackupBytes', 'autoBackupFiles'];
+
+async function runAutoBackupLocked(reason) {
+  if (autoBackup.running) return 'busy';
+  autoBackup.running = true;
+  try {
+    return await autoBackupPass(reason);
+  } finally {
+    autoBackup.running = false;
+    autoBackup.writing = false;
+    renderAutoBackupUi();
+  }
+}
+
+async function autoBackupPass(reason) {
+  const stored = settingsLoadFailed ? null : await DB.metaGet(SETTINGS_KEY).catch(() => null);
+  if (stored) for (const k of AUTO_BACKUP_SETTING_KEYS) if (k in stored) settings[k] = stored[k];
+  if (!settings.autoBackupEnabled) return 'off';
+  const manual = reason === 'manual';
+  if (!manual) {
+    // Nicht mitten in eine Aufnahme oder Wiedergabe hinein: Kodieren und
+    // Schreiben großer Dateien kann auf schwachen Geräten den Ton stören.
+    if (recMediaRecorder?.state === 'recording' || (Audio.el && !Audio.el.paused)) return 'later';
+    if (!autoBackupDue({ reason, lastAt: settings.autoBackupAt, bytes: settings.autoBackupBytes, now: Date.now() })) return 'later';
+    // Nach einem Fehlschlag (Speicher voll …) nicht alle zwei Minuten
+    // dieselbe große Datei anfangen.
+    if (autoBackup.failedAt && Date.now() - autoBackup.failedAt < AUTO_BACKUP_RETRY_MS) return 'later';
+  }
+  const before = `${autoBackup.needsPermission}|${autoBackup.lastError}`;
+  let outcome = 'failed';
+  let progress = null, closeBanner = null;
+  try {
+    const dir = await autoBackupDirHandle();
+    if (!dir) {
+      autoBackup.lastError = 'notFound';
+      if (manual) banner(autoBackupErrorText('notFound'), { kind: 'error' });
+      return outcome;
+    }
+    const mode = { mode: 'readwrite' };
+    // Die Erlaubnis zuerst: requestPermission() braucht den Fingertipp noch frisch.
+    let permission = await dir.queryPermission(mode);
+    if (permission !== 'granted' && manual) permission = await dir.requestPermission(mode);
+    const opts = autoBackupScope();
+    const sig = await backupFingerprint(opts);
+    if (!manual && sig === settings.autoBackupSig) {
+      autoBackup.needsPermission = false;
+      outcome = 'unchanged';
+      return outcome;
+    }
+    if (permission !== 'granted') {
+      autoBackup.needsPermission = true;
+      if (manual) banner(t('autoBackup.failedPermission'), { kind: 'error' });
+      outcome = 'permission';
+      return outcome;
+    }
+    autoBackup.needsPermission = false;
+    autoBackup.writing = true;
+    renderAutoBackupUi();
+    if (manual) {
+      const est = await backupSizeEstimate();
+      const estimated = est.textBytes + (opts.recordings ? est.recAudioBytes : 0) + (opts.songAudio ? est.songAudioBytes : 0);
+      if (estimated > BACKUP_PROGRESS_THRESHOLD) progress = showBackupProgressDialog(estimated);
+      else closeBanner = banner(t('autoBackup.running'), { timeout: 0 });
+    }
+    dlog('autoBackup:start', { reason });
+    const { bytes, files } = await writeAutoBackup(dir, opts, (done) => progress?.update(done));
+    const at = new Date().toISOString();
+    autoBackup.lastError = null;
+    autoBackup.failedAt = 0;
+    await saveSettings({ autoBackupAt: at, autoBackupSig: sig, autoBackupBytes: bytes, autoBackupFiles: files, lastBackupAt: at });
+    dlog('autoBackup:done', { reason, bytes });
+    progress?.close(); progress = null;
+    closeBanner?.(); closeBanner = null;
+    if (manual) banner(t('autoBackup.done').replace('{folder}', settings.autoBackupFolder).replace('{size}', fmtBytes(bytes)), { kind: 'ok' });
+    outcome = 'written';
+    return outcome;
+  } catch (err) {
+    const kind = autoBackupErrorKind(err);
+    if (kind === 'permission') autoBackup.needsPermission = true;
+    else autoBackup.lastError = kind;
+    autoBackup.failedAt = Date.now();
+    logAppError('AUTO-BACKUP', err);
+    dlog('autoBackup:failed', { reason, kind });
+    progress?.close(); progress = null;
+    closeBanner?.(); closeBanner = null;
+    if (manual) banner(autoBackupErrorText(kind), { kind: 'error' });
+    return outcome;
+  } finally {
+    progress?.close();
+    closeBanner?.();
+    // Hinweis auf der Songs-Seite nur nachziehen, wenn sich etwas getan hat.
+    if (outcome === 'written') renderBackupAge();
+    if (outcome === 'written' || before !== `${autoBackup.needsPermission}|${autoBackup.lastError}`) {
+      updateBackupReminder().catch(() => {});
+    }
+  }
+}
+
+function autoBackupErrorText(kind) {
+  if (kind === 'permission') return t('autoBackup.failedPermission');
+  if (kind === 'notFound') return t('autoBackup.failedNotFound').replace('{folder}', settings.autoBackupFolder || '');
+  if (kind === 'quota') return t('autoBackup.failedQuota');
+  return t('autoBackup.failed');
+}
+
+/** Statuszeile unter „Automatisch sichern" in den Einstellungen. */
+function autoBackupStatusText() {
+  if (!autoBackupSupported()) return t('autoBackup.statusUnsupported');
+  if (!settings.autoBackupEnabled) return t('autoBackup.statusOff');
+  if (autoBackup.writing) return t('autoBackup.statusRunning');
+  if (autoBackup.needsPermission) return t('autoBackup.statusPermission');
+  if (autoBackup.lastError) return autoBackupErrorText(autoBackup.lastError);
+  const folder = settings.autoBackupFolder || '';
+  const at = settings.autoBackupAt ? new Date(settings.autoBackupAt) : null;
+  if (!at || Number.isNaN(at.getTime())) return t('autoBackup.statusNever').replace('{folder}', folder);
+  const locale = currentLocale();
+  const day = autoBackupDay(settings.autoBackupAt) === autoBackupDay(new Date().toISOString())
+    ? t('autoBackup.today')
+    : at.toLocaleDateString(locale, { day: 'numeric', month: 'numeric', year: 'numeric' });
+  return t('autoBackup.statusOn')
+    .replace('{folder}', folder)
+    .replace('{date}', day)
+    .replace('{time}', at.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' }))
+    .replace('{size}', fmtBytes(settings.autoBackupBytes || 0));
+}
+
+function renderAutoBackupUi() {
+  const sub = $('#auto-backup-status');
+  if (!sub) return;
+  sub.textContent = autoBackupStatusText();
+  const problem = settings.autoBackupEnabled && (autoBackup.needsPermission || !!autoBackup.lastError);
+  sub.style.color = problem ? 'var(--warn)' : '';
+}
+
+/** Ordnerwahl; null bei Abbruch. Braucht einen frischen Fingertipp. */
+async function pickBackupDir() {
+  try {
+    return await window.showDirectoryPicker({ id: AUTO_BACKUP_PICKER_ID, mode: 'readwrite', startIn: 'documents' });
+  } catch (err) {
+    if (err?.name === 'AbortError') return null;
+    bannerError(t('autoBackup.pickFailed'), 'AUTO-BACKUP-ORDNER', err);
+    return null;
+  }
+}
+
+/**
+ * Sicherungsdateien in einem Ordner, neueste zuerst (nach Änderungszeit,
+ * nicht nach Namen — so zählen auch von Hand dort abgelegte Sicherungen).
+ * @returns {Promise<{ name: string, file: File }[]>}
+ */
+async function backupFilesInDir(dir) {
+  const out = [];
+  for await (const [name, handle] of dir.entries()) {
+    if (handle.kind !== 'file' || !AUTO_BACKUP_FILE_RE.test(name)) continue;
+    const file = await handle.getFile().catch(() => null);
+    if (file && file.size > 0) out.push({ name, file });
+  }
+  return out.sort((a, b) => (b.file.lastModified - a.file.lastModified) || (a.name < b.name ? 1 : -1));
+}
+
+/** Ordner als Ziel der automatischen Sicherung festhalten und einschalten. */
+async function adoptAutoBackupDir(dir, scope) {
+  const previous = await autoBackupDirHandle();
+  const sameDir = previous ? await previous.isSameEntry(dir).catch(() => false) : false;
+  await DB.metaPut({ key: AUTO_BACKUP_DIR_KEY, handle: dir });
+  autoBackup.dir = dir;
+  autoBackup.needsPermission = false;
+  autoBackup.lastError = null;
+  await saveSettings({
+    autoBackupEnabled: true,
+    autoBackupScope: scope,
+    autoBackupFolder: dir.name,
+    autoBackupSig: null,
+    // Nur im selben Ordner kennt diese Installation ihre Dateien noch.
+    autoBackupFiles: sameDir ? (settings.autoBackupFiles || []) : [],
+  });
+}
+
+/**
+ * Liegt im gewählten Ordner eine Sicherung, die nicht von hier stammt (etwa
+ * vom alten Handy oder von vor einem Datenverlust)? Dann zuerst anbieten,
+ * sie einzuspielen.
+ */
+async function offerRestoreFromDir(dir) {
+  const own = new Set((settings.autoBackupFiles || []).map((f) => f.name));
+  const found = (await backupFilesInDir(dir).catch(() => [])).filter((f) => !own.has(f.name));
+  if (!found.length) return;
+  const newest = found[0];
+  const ok = await confirmDialog({
+    title: t('autoBackup.foundTitle'),
+    text: t('autoBackup.foundText')
+      .replace('{folder}', dir.name)
+      .replace('{date}', new Date(newest.file.lastModified).toLocaleString(currentLocale(), { dateStyle: 'medium', timeStyle: 'short' })),
+    okLabel: t('autoBackup.foundRestore'),
+    cancelLabel: t('autoBackup.foundSkip'),
+  });
+  if (ok) await restoreBackupFile(newest.file);
+}
+
+/** Einrichten: erklären, Ordner wählen, Umfang wählen, gleich die erste Sicherung schreiben. */
+async function setupAutoBackup() {
+  const ok = await confirmDialog({
+    title: t('autoBackup.setupTitle'),
+    text: t('autoBackup.setupText'),
+    okLabel: t('autoBackup.chooseFolder'),
+  });
+  if (!ok) return;
+  await chooseAutoBackupFolder();
+}
+
+async function chooseAutoBackupFolder() {
+  const dir = await pickBackupDir();
+  if (!dir) return;
+  const result = await showBackupOptionsDialog({ auto: true, initial: autoBackupScope() });
+  if (!result) return;
+  const { estimatedBytes, ...scope } = result;
+  await offerRestoreFromDir(dir);
+  await adoptAutoBackupDir(dir, scope);
+  renderAutoBackupUi();
+  await runAutoBackup('manual');
+}
+
+/** Tippen auf „Automatisch sichern" in den Einstellungen. */
+async function openAutoBackupSettings() {
+  if (!autoBackupSupported()) {
+    banner(t('autoBackup.unsupported'), { timeout: 10000 });
+    return;
+  }
+  if (!settings.autoBackupEnabled) {
+    await setupAutoBackup();
+    return;
+  }
+  const choice = await choiceDialog({
+    title: t('autoBackup.manageTitle'),
+    text: autoBackupStatusText(),
+    options: [
+      { value: 'now', label: autoBackup.needsPermission ? t('autoBackup.allow') : t('autoBackup.backupNow'), primary: true },
+      { value: 'scope', label: t('autoBackup.changeScope') },
+      { value: 'folder', label: t('autoBackup.changeFolder') },
+      { value: 'off', label: t('autoBackup.turnOff'), danger: true },
+    ],
+  });
+  if (choice === 'now') await runAutoBackup('manual');
+  else if (choice === 'folder') await chooseAutoBackupFolder();
+  else if (choice === 'scope') {
+    const result = await showBackupOptionsDialog({ auto: true, initial: autoBackupScope() });
+    if (!result) return;
+    const { estimatedBytes, ...scope } = result;
+    await saveSettings({ autoBackupScope: scope, autoBackupSig: null });
+    await runAutoBackup('manual');
+  } else if (choice === 'off') {
+    await saveSettings({ autoBackupEnabled: false, autoBackupSig: null });
+    autoBackup.needsPermission = false;
+    autoBackup.lastError = null;
+    renderAutoBackupUi();
+    updateBackupReminder();
+    banner(t('autoBackup.turnedOff'), { kind: 'ok' });
+  }
+}
+
+$('#btn-auto-backup').addEventListener('click', () => {
+  openAutoBackupSettings().catch((err) => bannerError(t('autoBackup.failed'), 'AUTO-BACKUP', err));
 });
+
+/* ---- Wiederherstellen: aus dem Ordner der automatischen Sicherung oder
+   einer einzelnen Datei — aus den Einstellungen, der leeren Songliste und
+   der Willkommensfrage beim ersten Start. ---------------------------------- */
+
+/** Neueste lesbare Sicherung aus einem gewählten Ordner einspielen. */
+async function restoreFromBackupDir() {
+  const dir = await pickBackupDir();
+  if (!dir) return false;
+  const found = await backupFilesInDir(dir).catch((err) => { logAppError('AUTO-BACKUP-ORDNER', err); return []; });
+  if (!found.length) {
+    banner(t('restore.noneInFolder').replace('{folder}', dir.name), { kind: 'error' });
+    return false;
+  }
+  // Die neueste lesbare: eine beim Schreiben abgebrochene Datei (App im
+  // Hintergrund beendet) soll die Wiederherstellung nicht blockieren.
+  let pick = null, firstProblem = null;
+  for (const f of found) {
+    const read = await readBackupCandidate(f.file);
+    if (!read.error) { pick = { file: f.file, read }; break; }
+    firstProblem ||= read;
+  }
+  if (!pick) {
+    await restoreBackupFile(null, firstProblem);
+    return false;
+  }
+  const { ok, data } = await restoreBackupFile(pick.file, pick.read);
+  if (!ok) return false;
+  if (!settings.autoBackupEnabled) {
+    const resume = await confirmDialog({
+      title: t('restore.continueTitle'),
+      text: t('restore.continueText').replace('{folder}', dir.name),
+      okLabel: t('restore.continueOk'),
+      cancelLabel: t('restore.continueNo'),
+    });
+    if (resume) {
+      // Umfang wie in der eingespielten Datei: mit Song-Audio nur, wenn sie
+      // welches hatte. Die erste neue Sicherung schreibt der nächste
+      // Prüflauf von selbst — gleich danach wäre sie nur eine Kopie.
+      await adoptAutoBackupDir(dir, { ...AUTO_BACKUP_DEFAULT_SCOPE, songAudio: Array.isArray(data?.songAudio) && data.songAudio.length > 0 });
+      renderAutoBackupUi();
+    }
+  }
+  return true;
+}
+
+/** Wiederherstellen anstoßen: Ordner (wo möglich) oder einzelne Datei. */
+async function startBackupRestore() {
+  let source = 'file';
+  if (autoBackupSupported()) {
+    source = await choiceDialog({
+      title: t('restore.title'),
+      text: t('restore.text'),
+      options: [
+        { value: 'folder', label: t('restore.folder'), primary: true },
+        { value: 'file', label: t('restore.file') },
+      ],
+    });
+    if (!source) return false;
+  }
+  if (source === 'folder') return restoreFromBackupDir();
+  const file = await pickBackupFile();
+  if (!file) return false;
+  return (await restoreBackupFile(file)).ok;
+}
+
+/**
+ * Erster Start mit leerer App (neu installiert — oder alle Daten weg): vor
+ * der Ersteinrichtung fragen, ob eine Sicherung zurückgeholt werden soll.
+ */
+async function startFirstRun() {
+  try {
+    const [songs, recordings] = await Promise.all([DB.metaByType('song'), DB.metaByType('recording')]);
+    if (!songs.length && !recordings.length) {
+      const restore = await confirmDialog({
+        title: t('welcome.title'),
+        text: t('welcome.text'),
+        okLabel: t('welcome.restore'),
+        cancelLabel: t('welcome.fresh'),
+      });
+      if (restore) await startBackupRestore();
+    }
+  } catch (err) {
+    logAppError('WILLKOMMEN', err);
+  }
+  openOnboarding();
+}
+
+function initAutoBackup() {
+  if (!autoBackupSupported()) return;
+  const tick = (reason) => runAutoBackup(reason).catch((err) => logAppError('AUTO-BACKUP', err));
+  setTimeout(() => tick('start'), AUTO_BACKUP_START_DELAY_MS);
+  setInterval(() => { if (document.visibilityState === 'visible') tick('interval'); }, AUTO_BACKUP_CHECK_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') tick('hidden');
+  });
+}
 
 /* ---------- Song-Pakete: einen Song samt Zubehör weitergeben -------------
    Eine `.json` im Format der Sicherung (`BACKUP_FORMAT`, `"package":"song"`),
@@ -21188,6 +21844,7 @@ function songPackageParts({ lyrics, loops, notes, lyricsNotes, recordings, track
  * bei einer über readBackupFile() gelesenen Sicherung ein `@B64#n`-Platzhalter
  * (siehe dort), sonst (z.B. Aufruf mit von Hand gebautem `data`) optional und
  * die Werte in `data` sind schon echtes Base64.
+ * @returns {Promise<boolean>} false, wenn die Rückfrage abgebrochen wurde
  */
 async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = null } = {}) {
   validateBackupSkeleton(data);
@@ -21237,7 +21894,7 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
         + (isPlainObject(data.practice) ? ` ${t('backup.restoreConfirmPractice')}` : ''),
     okLabel: t('common.merge'),
   });
-  if (!ok) return;
+  if (!ok) return false;
 
   // Jeder im Lauf vergebene fileKey wird hier vermerkt — bricht der Vorgang
   // unterwegs ab (siehe catch weiter unten), wird geprüft, welche davon
@@ -21705,7 +22362,7 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
         + (songsSkipped ? t('song.import.audioKept') : '') + (relinked ? t('song.import.relinked') : '')
       : (relinked ? t('song.import.relinkedOnly').replace('{song}', songTitleIn) : t('song.import.nothing'));
     banner(message, { kind: parts || relinked ? 'ok' : 'info' });
-    return;
+    return true;
   }
   if (pkg) {
     banner(addedChains || addedRecordings
@@ -21713,7 +22370,7 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
         + (addedRecordings ? t('backup.restoreRecs').replace('{recs}', tPlural(addedRecordings, 'count.recOne', 'count.recMany')) : '')
       : t('rec.chain.importNothing'),
     { kind: addedChains || addedRecordings ? 'ok' : 'info' });
-    return;
+    return true;
   }
   const nLoops = (n) => tPlural(n, 'count.loopOne', 'count.loopMany');
   const nNotes = (n) => tPlural(n, 'count.noteOne', 'count.noteMany');
@@ -21743,6 +22400,7 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
         .replace('{tracks}', tPlural(discardedTracks, 'count.trackOne', 'count.trackMany')) : '')
     + (discardedScores ? t('backup.restoreDiscardedScores').replace('{scores}', nScores(discardedScores)) : ''),
     { kind: 'ok' });
+  return true;
 }
 
 /**
@@ -21848,9 +22506,38 @@ function renderBackupAge() {
  * nach dem Wegklicken kommt er nicht wieder.
  */
 let reminderDismissed = false;
+let autoBackupHintDismissed = false;
 
 async function updateBackupReminder() {
   const box = $('#backup-reminder');
+
+  // Hängt die automatische Sicherung (Erlaubnis fehlt, Ordner weg, Speicher
+  // voll), sagt die Songs-Seite das — sonst wiegte sie sich in Sicherheit.
+  const autoProblem = settings.autoBackupEnabled && autoBackupSupported()
+    && (autoBackup.needsPermission || autoBackup.lastError);
+  if (autoProblem) {
+    if (autoBackupHintDismissed) { box.hidden = true; return; }
+    const permission = autoBackup.needsPermission;
+    box.textContent = '';
+    box.append(
+      el('p', { style: 'margin:0 0 10px',
+        text: permission
+          ? t('autoBackup.reminderPermission').replace('{folder}', settings.autoBackupFolder || '')
+          : t('autoBackup.reminderFailed').replace('{reason}', autoBackupErrorText(autoBackup.lastError)) }),
+      el('div', { style: 'display:flex; gap:8px' },
+        el('button', { class: 'btn', type: 'button',
+          text: permission ? t('autoBackup.allow') : t(autoBackup.lastError === 'notFound' ? 'autoBackup.changeFolder' : 'autoBackup.retry'),
+          onclick: () => {
+            box.hidden = true;
+            const run = autoBackup.lastError === 'notFound' && !permission ? chooseAutoBackupFolder() : runAutoBackup('manual');
+            run.catch((err) => bannerError(t('autoBackup.failed'), 'AUTO-BACKUP', err));
+          } }),
+        el('button', { class: 'btn', type: 'button', text: t('common.later'),
+          onclick: () => { autoBackupHintDismissed = true; box.hidden = true; } })));
+    box.hidden = false;
+    return;
+  }
+
   if (reminderDismissed) { box.hidden = true; return; }
 
   const days = daysSince(settings.lastBackupAt);
@@ -21869,8 +22556,16 @@ async function updateBackupReminder() {
         ? t('backup.reminderUnsaved').replace('{count}', workCount)
         : tPlural(days, 'backup.reminderDaysOne', 'backup.reminderDaysMany') }),
     el('div', { style: 'display:flex; gap:8px' },
-      el('button', { class: 'btn', type: 'button', text: t('backup.backupNow'),
-        onclick: () => { box.hidden = true; showView('settings'); $('#btn-backup-export').focus(); } }),
+      // Wo es geht, gleich die automatische Sicherung anbieten — dann kommt
+      // diese Erinnerung gar nicht erst wieder.
+      autoBackupSupported() && !settings.autoBackupEnabled
+        ? el('button', { class: 'btn', type: 'button', text: t('autoBackup.setupTitle'),
+          onclick: () => {
+            box.hidden = true;
+            setupAutoBackup().catch((err) => bannerError(t('autoBackup.failed'), 'AUTO-BACKUP', err));
+          } })
+        : el('button', { class: 'btn', type: 'button', text: t('backup.backupNow'),
+          onclick: () => { box.hidden = true; showView('settings'); $('#btn-backup-export').focus(); } }),
       el('button', { class: 'btn', type: 'button', text: t('common.later'),
         onclick: () => { reminderDismissed = true; box.hidden = true; } })));
   box.hidden = false;
@@ -22594,6 +23289,46 @@ function runSelfTests() {
   const orphans = orphanFileKeys(['a', 'b', 'c', 'd', 'e'], orphanSongs, orphanRecordings);
   if (orphans.sort().join(',') !== 'd,e') {
     failed.push(`orphanFileKeys findet die falschen Waisen: ${JSON.stringify(orphans)}`);
+  }
+
+  // Automatische Sicherung: Dateiname, Rotation (was bleibt liegen) und
+  // Abstand. Uhrzeiten so gewählt (10:00/10:20 UTC, Tage weit auseinander),
+  // dass das Ergebnis in jeder Zeitzone gleich ist.
+  checks++;
+  {
+    const name = autoBackupFileName(new Date(2026, 11, 5, 9, 4, 7));
+    if (name !== 'chor-app-sicherung-2026-12-05-090407.json' || !AUTO_BACKUP_FILE_RE.test(name)) {
+      failed.push(`autoBackupFileName: ${name}`);
+    }
+    const f = (day, hm) => ({ name: `chor-app-sicherung-2026-12-${day}-${hm}00.json`, at: `2026-12-${day}T${hm.slice(0, 2)}:${hm.slice(2)}:00.000Z` });
+    const ids = (list) => list.map((x) => x.name.slice(19, 32)).join(',');
+    // Erster Lauf: nur die neue.
+    let r = autoBackupRotation([], f('05', '1000'));
+    if (ids(r.keep) !== '2026-12-05-10' || r.remove.length) failed.push(`autoBackupRotation leer: ${ids(r.keep)} / ${ids(r.remove)}`);
+    // Zweiter Lauf am selben Tag: die vorige bleibt als Rückfallebene.
+    r = autoBackupRotation([f('05', '1000')], f('05', '1020'));
+    if (r.keep.length !== 2 || r.keep[1].at !== f('05', '1000').at || r.remove.length) failed.push('autoBackupRotation: vorige von heute nicht behalten');
+    // Neuer Tag liegt schon da: der neueste vom Vortag bleibt, die übrigen gehen.
+    r = autoBackupRotation([f('05', '1020'), f('03', '1000'), f('05', '1000')], f('07', '1020'));
+    if (r.keep[1]?.at !== f('05', '1020').at || ids(r.remove) !== `${ids([f('05', '1000')])},${ids([f('03', '1000')])}`) {
+      failed.push(`autoBackupRotation Vortag: behalten ${ids(r.keep)}, löschen ${ids(r.remove)}`);
+    }
+    // Am selben Tag später: der Stand vom Vortag hat Vorrang vor dem von heute früh.
+    r = autoBackupRotation([f('07', '1000'), f('05', '1020')], f('07', '1020'));
+    if (r.keep[1]?.at !== f('05', '1020').at || r.remove.length !== 1 || r.remove[0].at !== f('07', '1000').at) {
+      failed.push('autoBackupRotation: Vortagsstand nicht bevorzugt');
+    }
+    // Fremde Namen und kaputte Einträge werden nie zum Löschen vorgeschlagen.
+    r = autoBackupRotation([{ name: 'urlaub.json', at: '2026-12-01T10:00:00.000Z' }, null, { name: 'chor-app-sicherung-x.json' }], f('07', '1020'));
+    if (r.keep.length !== 1 || r.remove.length) failed.push('autoBackupRotation fasst fremde Einträge an');
+    // Abstand: klein 5 min, beim Verlassen 1 min; groß seltener; ohne Vorlauf sofort.
+    const t0 = Date.parse('2026-12-05T10:00:00.000Z');
+    const due = (reason, minutes, bytes) => autoBackupDue({ reason, lastAt: '2026-12-05T10:00:00.000Z', bytes, now: t0 + minutes * 60e3 });
+    if (due('interval', 4, 1e6) || !due('interval', 5, 1e6) || !due('hidden', 1, 1e6) || due('hidden', 0.5, 1e6)
+        || due('interval', 30, 500 * 1024 * 1024) || !due('interval', 50, 500 * 1024 * 1024) || due('hidden', 5, 500 * 1024 * 1024)
+        || !autoBackupDue({ reason: 'start', lastAt: null, bytes: 0, now: t0 }) || !due('manual', 0, 1e9)) {
+      failed.push('autoBackupDue: falscher Abstand');
+    }
   }
 
   // LICHTSHOW: lightshowFrame() ist rein (ohne DOM, ohne Date, ohne
@@ -29437,13 +30172,16 @@ async function boot() {
     // Fingertipp, was manche Browser voraussetzen. Der Kompatibilitätshinweis
     // kommt hier erst nach dem Schließen (closeOnboarding), damit er nicht
     // gleichzeitig mit der Ersteinrichtung um den Bildschirm konkurriert.
-    openOnboarding();
+    // Ist die App ganz leer, fragt startFirstRun() vorher, ob eine Sicherung
+    // zurückgeholt werden soll.
+    startFirstRun();
   } else {
     requestPersistence(); // im Hintergrund, blockiert den Start nicht
     checkCompatWarning().catch((err) => console.error('[compat-warning]', err));
     scheduleDropboxQuietCheck(); // nur melden, nie laden (siehe dropboxQuietCheck)
   }
 
+  initAutoBackup();
   registerServiceWorker();
   window.__chorBooted = true;
 }
