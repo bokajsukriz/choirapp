@@ -92,13 +92,22 @@ befüllt).
   bei verschwundenem Ordner oder vollem Speicher.
 - **Wiederherstellen** (`startBackupRestore()`): wo möglich zuerst die Wahl
   „Ordner wählen“ (die neueste lesbare Sicherung darin, auch von Hand
-  abgelegte `chor-app-backup-*.json`; danach Angebot, dort weiter automatisch
+  abgelegte `chor-app-sicherung.json` bzw. ältere `chor-app-backup-*.json`;
+  danach Angebot, dort weiter automatisch
   zu sichern) oder „Datei wählen“. Erreichbar über Einstellungen →
   Wiederherstellen, den Leerzustand der Songliste und beim ersten Start:
   Ist die App ganz leer (keine Songs, keine RECs, Ersteinrichtung nicht
   abgeschlossen — neu installiert oder alle Daten weg), fragt
   `startFirstRun()` vor der Ersteinrichtung „Sicherung wiederherstellen“ oder
   „Neu starten“. Eingespielt wird immer zusammenführend (`restoreBackup()`).
+- **Von Hand sichern** (Einstellungen → Sicherung erstellen, dort wo die
+  automatische nicht geht: iOS, Firefox): fester Dateiname
+  `chor-app-sicherung.json`, damit wiederholtes Sichern in denselben Ordner
+  die alte Datei ersetzt statt Datumsdateien zu sammeln. Die Erinnerung auf
+  der Songs-Seite (`backupReminderDue()`) zählt nur, was seit der letzten
+  Sicherung neu ist: sofort ab einer Aufnahme oder drei Loops/Notizen/
+  Liedtexten, sonst nach 7 Tagen, am Tag einer Sicherung nie. „Jetzt sichern“
+  öffnet direkt den Sicherungs-Dialog.
 
 ## Externe Liedsuche
 

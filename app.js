@@ -19959,6 +19959,7 @@ let pendingAutoPlay = false;
    ========================================================================== */
 
 const BACKUP_FORMAT = 'chor-app-backup';
+const BACKUP_MANUAL_FILE_NAME = 'chor-app-sicherung.json';
 // Erhöhen, sobald ein künftiges Format Felder erwartet, die diese Version
 // nicht kennt — readBackupFile()/restoreBackup() lehnen dann eine neuere
 // Sicherung mit einer klaren Meldung ab, statt sie halb-falsch einzulesen.
@@ -20734,8 +20735,9 @@ $('#btn-backup-export').addEventListener('click', async () => {
     : null;
   try {
     const { parts: blobParts, counts } = await buildBackupParts(opts, (done) => progress?.update(done));
-    const date = new Date().toISOString().slice(0, 10);
-    const fileName = `chor-app-backup-${date}.json`;
+    // Fester Name: Wer immer in denselben Ordner sichert, ersetzt die alte
+    // Datei (iOS fragt „Ersetzen?") statt Dutzende Datumsdateien zu sammeln.
+    const fileName = BACKUP_MANUAL_FILE_NAME;
     const file = new File(blobParts, fileName, { type: 'application/json' });
     progress?.close();
     closeBanner?.();
@@ -20877,8 +20879,10 @@ async function restoreBackupFile(file, candidate = null) {
 
 const AUTO_BACKUP_DIR_KEY = 'autoBackupDir';
 const AUTO_BACKUP_FILE_PREFIX = 'chor-app-sicherung-';
-// Eigene Dateien und von Hand gesicherte (chor-app-backup-JJJJ-MM-TT.json).
-const AUTO_BACKUP_FILE_RE = /^chor-app-(?:sicherung|backup)-.*\.json$/i;
+// Eigene Dateien und von Hand gesicherte: chor-app-sicherung.json (fester
+// Name, auch als „chor-app-sicherung (1).json" o. ä.) und ältere
+// chor-app-backup-JJJJ-MM-TT.json.
+const AUTO_BACKUP_FILE_RE = /^chor-app-(?:sicherung|backup)(?:[-\s_(].*)?\.json$/i;
 const AUTO_BACKUP_PICKER_ID = 'chor-sicherung';
 const AUTO_BACKUP_START_DELAY_MS = 15 * 1000;
 const AUTO_BACKUP_RETRY_MS = 15 * 60 * 1000; // Pause nach einem Fehlschlag
@@ -22509,6 +22513,20 @@ function renderBackupAge() {
 let reminderDismissed = false;
 let autoBackupHintDismissed = false;
 
+/**
+ * Wann die Songs-Seite an eine Sicherung erinnert (gezählt wird nur, was seit
+ * der letzten Sicherung neu ist). Eine Aufnahme lässt sich nicht nachspielen —
+ * die reicht allein; sonst ab drei Loops/Notizen/Liedtexten oder, sobald
+ * irgendetwas ungesichert ist, nach einer Woche. Am Tag einer Sicherung nie.
+ */
+const BACKUP_REMINDER_DAYS = 7;
+function backupReminderDue({ days, workCount, recCount }) {
+  if (workCount < 1) return false;
+  if (days !== null && days > BACKUP_REMINDER_DAYS) return true;
+  if (days !== null && days < 1) return false; // heute schon gesichert
+  return recCount >= 1 || workCount >= 3;
+}
+
 async function updateBackupReminder() {
   const box = $('#backup-reminder');
 
@@ -22542,13 +22560,23 @@ async function updateBackupReminder() {
   if (reminderDismissed) { box.hidden = true; return; }
 
   const days = daysSince(settings.lastBackupAt);
-  const loops = await DB.metaByType('loop').catch(() => []);
-  const notes = await DB.metaByType('note').catch(() => []);
-  const lyrics = await DB.metaByType('lyricsNote').catch(() => []);
-  const workCount = loops.length
-    + notes.filter((note) => (note.text || '').trim()).length
-    + lyrics.filter((note) => (note.text || '').trim()).length;
-  if (workCount < 5 || (days !== null && days <= 30)) { box.hidden = true; return; }
+  const [loops, notes, lyrics, recordings] = await Promise.all(
+    ['loop', 'note', 'lyricsNote', 'recording'].map((type) => DB.metaByType(type).catch(() => [])));
+  const lastMs = settings.lastBackupAt ? Date.parse(settings.lastBackupAt) : NaN;
+  // Nur, was seit der letzten Sicherung neu oder geändert ist — sonst
+  // erinnerte die Seite jede Woche an längst Gesichertes.
+  const unsaved = (r) => {
+    if (!Number.isFinite(lastMs)) return true;
+    const at = r.updatedAt ?? r.createdAt;
+    const ms = typeof at === 'number' ? at : Date.parse(at);
+    return Number.isFinite(ms) && ms > lastMs;
+  };
+  const hasText = (note) => !!(note.text || '').trim();
+  const recCount = recordings.filter(unsaved).length;
+  const workCount = recCount + loops.filter(unsaved).length
+    + notes.filter((n) => hasText(n) && unsaved(n)).length
+    + lyrics.filter((n) => hasText(n) && unsaved(n)).length;
+  if (!backupReminderDue({ days, workCount, recCount })) { box.hidden = true; return; }
 
   box.textContent = '';
   box.append(
@@ -22566,7 +22594,9 @@ async function updateBackupReminder() {
             setupAutoBackup().catch((err) => bannerError(t('autoBackup.failed'), 'AUTO-BACKUP', err));
           } })
         : el('button', { class: 'btn', type: 'button', text: t('backup.backupNow'),
-          onclick: () => { box.hidden = true; showView('settings'); $('#btn-backup-export').focus(); } }),
+          // Öffnet direkt den Sicherungs-Dialog — kein Umweg über die
+          // (zugeklappte) Einstellungs-Karte.
+          onclick: () => { box.hidden = true; $('#btn-backup-export').click(); } }),
       el('button', { class: 'btn', type: 'button', text: t('common.later'),
         onclick: () => { reminderDismissed = true; box.hidden = true; } })));
   box.hidden = false;
@@ -23290,6 +23320,34 @@ function runSelfTests() {
   const orphans = orphanFileKeys(['a', 'b', 'c', 'd', 'e'], orphanSongs, orphanRecordings);
   if (orphans.sort().join(',') !== 'd,e') {
     failed.push(`orphanFileKeys findet die falschen Waisen: ${JSON.stringify(orphans)}`);
+  }
+
+  // Sicherungsdateien im Ordner erkennen (fester Name, Android-/iOS-Zusätze
+  // bei Namensgleichheit, alte Datumsnamen) — und nichts Fremdes.
+  checks++;
+  {
+    const yes = ['chor-app-sicherung.json', 'chor-app-sicherung (1).json', 'chor-app-sicherung-2.json',
+      'Chor-App-Sicherung.JSON', 'chor-app-backup-2026-12-05.json', 'chor-app-sicherung-2026-12-05-090407.json'];
+    const no = ['chor-app-sicherungen.json', 'chor-app-backupfoo.json', 'chor-app-sicherung.json.part', 'notizen.json'];
+    const wrong = [...yes.filter((n) => !AUTO_BACKUP_FILE_RE.test(n)), ...no.filter((n) => AUTO_BACKUP_FILE_RE.test(n))];
+    if (wrong.length) failed.push(`AUTO_BACKUP_FILE_RE erkennt falsch: ${wrong.join(', ')}`);
+  }
+  // Erinnerung: wann sie kommt.
+  checks++;
+  {
+    const cases = [
+      [{ days: null, workCount: 0, recCount: 0 }, false],
+      [{ days: null, workCount: 1, recCount: 1 }, true],
+      [{ days: null, workCount: 2, recCount: 0 }, false],
+      [{ days: null, workCount: 3, recCount: 0 }, true],
+      [{ days: 0, workCount: 9, recCount: 9 }, false],
+      [{ days: 3, workCount: 1, recCount: 1 }, true],
+      [{ days: 3, workCount: 2, recCount: 0 }, false],
+      [{ days: 8, workCount: 1, recCount: 0 }, true],
+      [{ days: 40, workCount: 0, recCount: 0 }, false],
+    ];
+    const bad = cases.filter(([input, want]) => backupReminderDue(input) !== want);
+    if (bad.length) failed.push(`backupReminderDue falsch für ${JSON.stringify(bad.map(([i]) => i))}`);
   }
 
   // Automatische Sicherung: Dateiname, Rotation (was bleibt liegen) und
