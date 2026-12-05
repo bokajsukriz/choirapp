@@ -6345,22 +6345,348 @@ function inspectMp3Header(bytes) {
   return null;
 }
 
-/** Bounded source-header inspection; never reads the complete compressed file. */
-async function inspectNormalizationMetadata(blob) {
-  const bytes = new Uint8Array(await blob.slice(0, 64 * 1024).arrayBuffer());
-  if (bytes.length >= 28 && String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF'
-      && String.fromCharCode(...bytes.slice(8, 12)) === 'WAVE') {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    for (let p = 12; p + 8 <= bytes.length;) {
-      const name = String.fromCharCode(...bytes.slice(p, p + 4));
-      const size = view.getUint32(p + 4, true);
-      if (name === 'fmt ' && size >= 16 && p + 24 <= bytes.length) {
-        return { channelCount: view.getUint16(p + 10, true), sampleRate: view.getUint32(p + 12, true) };
+/* ---------- Kopfdaten anderer Container (MP4, WAV, FLAC, Ogg, ADTS) ----------
+   Früher kannte inspectNormalizationMetadata() nur WAV und suchte sonst mit
+   inspectMp3Header() nach einem MPEG-Frame-Sync — in einer m4a-Datei fand das
+   Zufallstreffer in den Audiodaten (AAC 44,1 kHz Mono wurde als 32 kHz
+   gespeichert). Jetzt liest jeder erkannte Container seine eigenen Felder;
+   ein erkannter Nicht-MP3-Container fällt nie auf die MP3-Suche zurück,
+   lieber null. Alles hier wirft nie und läuft nie endlos: jede Schleife ist
+   begrenzt, jede Größe wird gegen das Ende der Elternbox geprüft. */
+
+function readU16BE(bytes, p) { return (bytes[p] << 8) | bytes[p + 1]; }
+function readU32BE(bytes, p) { return ((bytes[p] << 24) >>> 0) + ((bytes[p + 1] << 16) | (bytes[p + 2] << 8) | bytes[p + 3]); }
+function fourCC(bytes, p) { return String.fromCharCode(bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]); }
+
+const MP4_MAX_CHILD_BOXES = 512;      // je Ebene
+const MP4_MAX_TOP_LEVEL_BOXES = 1024; // fragmentierte Dateien haben viele moof/mdat-Paare
+// Obergrenze für die eingelesene moov-Box. Sie enthält die Tabellen aller
+// Samples (bei AAC rund 170 B je Sekunde) — eine Stunde liegt unter 1 MB.
+// Steht stsd (vorne in stbl) im gelesenen Teil, reicht auch ein Anschnitt.
+const MP4_MOOV_MAX_BYTES = 8 * 1024 * 1024;
+const AAC_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+const AAC_CHANNEL_CONFIGS = [0, 1, 2, 3, 4, 5, 6, 8];
+
+/**
+ * Kind-Boxen im Bereich [start, end) eines MP4/ISO-BMFF-Puffers, je
+ * `{ type, start (Inhalt), end, truncated }`. Größe 0 = bis zum Ende der
+ * Elternbox, 1 = 64-Bit-Größe dahinter. Eine Box, die über das Ende
+ * hinausreicht (abgeschnittene Datei, gekappter Lesepuffer), wird gekürzt
+ * und als `truncated` markiert; eine unmögliche Größe beendet die Liste.
+ */
+function mp4ChildBoxes(bytes, start, end) {
+  const boxes = [];
+  end = Math.min(end, bytes.length);
+  let p = start;
+  while (p + 8 <= end && boxes.length < MP4_MAX_CHILD_BOXES) {
+    let size = readU32BE(bytes, p);
+    let header = 8;
+    if (size === 1) {
+      if (p + 16 > end) break;
+      size = readU32BE(bytes, p + 8) * 2 ** 32 + readU32BE(bytes, p + 12);
+      header = 16;
+    } else if (size === 0) {
+      size = end - p;
+    }
+    if (!Number.isSafeInteger(size) || size < header) break;
+    const boxEnd = p + size;
+    boxes.push({ type: fourCC(bytes, p + 4), start: p + header, end: Math.min(boxEnd, end), truncated: boxEnd > end });
+    if (boxEnd >= end) break;
+    p = boxEnd;
+  }
+  return boxes;
+}
+
+function mp4Child(bytes, box, type) {
+  return box ? mp4ChildBoxes(bytes, box.start, box.end).find((b) => b.type === type) || null : null;
+}
+
+/** MPEG-4-Deskriptor ab `p`: Tag (1 Byte), Länge in 1–4 Bytes zu je 7 Bit. */
+function mp4DescriptorAt(bytes, p, end) {
+  if (p >= end) return null;
+  const tag = bytes[p++];
+  let len = 0;
+  for (let i = 0; i < 4; i++) {
+    if (p >= end) return null;
+    const b = bytes[p++];
+    len = len * 128 + (b & 0x7f);
+    if (!(b & 0x80)) break;
+  }
+  return { tag, start: p, end: Math.min(p + len, end) };
+}
+
+/** AudioSpecificConfig-Bytes aus dem Inhalt einer esds-Box (nach Version/Flags). */
+function mp4EsdsAudioConfig(bytes) {
+  const es = mp4DescriptorAt(bytes, 0, bytes.length);
+  if (!es || es.tag !== 0x03) return null;
+  let p = es.start + 2; // ES_ID
+  if (p >= es.end) return null;
+  const flags = bytes[p++];
+  if (flags & 0x80) p += 2;                                   // streamDependenceFlag
+  if (flags & 0x40) { if (p >= es.end) return null; p += 1 + bytes[p]; } // URL_Flag
+  if (flags & 0x20) p += 2;                                   // OCRstreamFlag
+  for (let i = 0; i < 16 && p < es.end; i++) {
+    const d = mp4DescriptorAt(bytes, p, es.end);
+    if (!d) return null;
+    if (d.tag === 0x04) {
+      // DecoderConfigDescriptor: 13 feste Bytes, danach DecoderSpecificInfo (Tag 5).
+      let q = d.start + 13;
+      for (let j = 0; j < 16 && q < d.end; j++) {
+        const s = mp4DescriptorAt(bytes, q, d.end);
+        if (!s) return null;
+        if (s.tag === 0x05) return s.end > s.start ? bytes.subarray(s.start, s.end) : null;
+        q = s.end;
       }
-      p += 8 + size + (size & 1);
+      return null;
+    }
+    p = d.end;
+  }
+  return null;
+}
+
+/**
+ * AudioSpecificConfig (ISO 14496-3) → `{ objectType, sampleRate, channelCount }`
+ * oder null. Bei SBR (Objekttyp 5, HE-AAC) und PS (29, HE-AAC v2) gilt die
+ * Ausgaberate — die Erweiterungsrate, falls angegeben, sonst die doppelte
+ * Grundrate; PS gibt immer Stereo aus. channelCount 0 = in einer PCE
+ * festgelegt (dann gilt die Angabe des Sample-Entrys).
+ */
+function parseAudioSpecificConfig(bytes) {
+  let bit = 0;
+  const read = (n) => {
+    let v = 0;
+    for (let i = 0; i < n; i++, bit++) {
+      if ((bit >> 3) >= bytes.length) throw new RangeError('ASC zu kurz');
+      v = v * 2 + ((bytes[bit >> 3] >> (7 - (bit & 7))) & 1);
+    }
+    return v;
+  };
+  try {
+    const objectType = () => { const t = read(5); return t === 31 ? 32 + read(6) : t; };
+    const frequency = () => { const i = read(4); return i === 15 ? read(24) : (AAC_SAMPLE_RATES[i] || 0); };
+    const aot = objectType();
+    let sampleRate = frequency();
+    let channelCount = AAC_CHANNEL_CONFIGS[read(4)] || 0;
+    if (aot === 5 || aot === 29) {
+      let ext = 0;
+      try { ext = frequency(); } catch { /* Erweiterungsrate fehlt — dann verdoppeln */ }
+      sampleRate = ext > 0 ? ext : sampleRate * 2;
+      if (aot === 29) channelCount = 2;
+    }
+    return sampleRate > 0 ? { objectType: aot, sampleRate, channelCount } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Erster Audio-Sample-Entry einer stsd-Box → `{ sampleRate, channelCount, codec }` oder null. */
+function parseMp4AudioSampleEntry(bytes, entry) {
+  const c = entry.start;
+  if (entry.end - c < 28) return null;
+  const codec = entry.type;
+  // AudioSampleEntry: 6 reserviert, 2 data_reference_index, 2 Version
+  // (QuickTime), 6 reserviert, 2 Kanäle, 2 Samplegröße, 4, 4 Rate (16.16).
+  const version = readU16BE(bytes, c + 8);
+  let channelCount = readU16BE(bytes, c + 16);
+  let sampleRate = Math.floor(readU32BE(bytes, c + 24) / 65536);
+  let childStart = c + 28;
+  if (version === 1) {
+    childStart += 16;
+  } else if (version === 2) {
+    if (entry.end - c < 64) return null;
+    sampleRate = Math.round(new DataView(bytes.buffer, bytes.byteOffset + c + 32, 8).getFloat64(0));
+    channelCount = readU32BE(bytes, c + 40);
+    childStart = c + 64;
+  }
+  const children = childStart < entry.end ? mp4ChildBoxes(bytes, childStart, entry.end) : [];
+  // QuickTime-Dateien legen die Codec-Angaben teils in eine wave-Box.
+  const childBox = (type) => children.find((b) => b.type === type)
+    || mp4Child(bytes, children.find((b) => b.type === 'wave'), type);
+  // Ohne Codec-Box gelten die Felder des Sample-Entrys; eine vorhandene, aber
+  // abgeschnittene oder unlesbare Codec-Box heißt dagegen: defekt → null.
+  if (codec === 'mp4a') {
+    const esds = childBox('esds');
+    if (esds) {
+      const asc = !esds.truncated && esds.end - esds.start > 4
+        ? mp4EsdsAudioConfig(bytes.subarray(esds.start + 4, esds.end)) : null;
+      const cfg = asc ? parseAudioSpecificConfig(asc) : null;
+      if (!cfg) return null;
+      sampleRate = cfg.sampleRate;
+      if (cfg.channelCount) channelCount = cfg.channelCount;
+    }
+  } else if (codec === 'alac') {
+    // ALACSpecificConfig nach Version/Flags: frameLength(4), compatibleVersion,
+    // bitDepth, pb, mb, kb, numChannels(1), maxRun(2), maxFrameBytes(4),
+    // avgBitRate(4), sampleRate(4).
+    const cfg = childBox('alac');
+    if (cfg) {
+      if (cfg.truncated || cfg.end - cfg.start < 28) return null;
+      channelCount = bytes[cfg.start + 13];
+      sampleRate = readU32BE(bytes, cfg.start + 24);
     }
   }
-  return inspectMp3Header(bytes);
+  if (!Number.isInteger(sampleRate) || sampleRate < 1000 || sampleRate > 768000
+      || !Number.isInteger(channelCount) || channelCount < 1 || channelCount > 32) return null;
+  return { sampleRate, channelCount, codec };
+}
+
+/** Inhalt einer moov-Box → Angaben der ersten Tonspur (hdlr = soun) oder null. */
+function parseMp4MoovAudio(bytes) {
+  for (const trak of mp4ChildBoxes(bytes, 0, bytes.length).filter((b) => b.type === 'trak')) {
+    const mdia = mp4Child(bytes, trak, 'mdia');
+    const hdlr = mp4Child(bytes, mdia, 'hdlr');
+    // hdlr: Version/Flags (4), pre_defined (4), handler_type (4).
+    if (!hdlr || hdlr.end - hdlr.start < 12 || fourCC(bytes, hdlr.start + 8) !== 'soun') continue;
+    const stsd = mp4Child(bytes, mp4Child(bytes, mp4Child(bytes, mdia, 'minf'), 'stbl'), 'stsd');
+    if (!stsd || stsd.end - stsd.start < 16) return null;
+    const entry = mp4ChildBoxes(bytes, stsd.start + 8, stsd.end)[0]; // nach Version/Flags + entry_count
+    return entry ? parseMp4AudioSampleEntry(bytes, entry) : null;
+  }
+  return null;
+}
+
+/** MP4/M4A: Top-Level-Boxen über blob.slice() ablaufen (je nur den Kopf
+ *  lesen) — moov steht ohne „faststart" erst hinter den Audiodaten. */
+async function inspectMp4Metadata(blob) {
+  let pos = 0;
+  for (let i = 0; i < MP4_MAX_TOP_LEVEL_BOXES && pos + 8 <= blob.size; i++) {
+    const head = new Uint8Array(await blob.slice(pos, pos + 16).arrayBuffer());
+    if (head.length < 8) return null;
+    let size = readU32BE(head, 0);
+    let header = 8;
+    if (size === 1) {
+      if (head.length < 16) return null;
+      size = readU32BE(head, 8) * 2 ** 32 + readU32BE(head, 12);
+      header = 16;
+    } else if (size === 0) {
+      size = blob.size - pos;
+    }
+    if (!Number.isSafeInteger(size) || size < header) return null;
+    if (fourCC(head, 4) === 'moov') {
+      const start = pos + header;
+      const end = Math.min(pos + size, blob.size, start + MP4_MOOV_MAX_BYTES);
+      return parseMp4MoovAudio(new Uint8Array(await blob.slice(start, end).arrayBuffer()));
+    }
+    pos += size;
+  }
+  return null;
+}
+
+/**
+ * fmt-Chunk eines WAV (Inhalt ab `p`, Länge `size`) → Format oder null.
+ * `sampleFormat`: 'int' (PCM), 'float' (IEEE) oder null für alles andere —
+ * WAVE_FORMAT_EXTENSIBLE (0xFFFE) wird über die ersten zwei Bytes seiner
+ * SubFormat-GUID aufgelöst.
+ */
+function parseWavFmt(bytes, p, size) {
+  if (size < 16 || p + 16 > bytes.length) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let tag = view.getUint16(p, true);
+  if (tag === 0xfffe && size >= 40 && p + 26 <= bytes.length) tag = view.getUint16(p + 24, true);
+  return {
+    sampleFormat: tag === 1 ? 'int' : tag === 3 ? 'float' : null,
+    channels: view.getUint16(p + 2, true),
+    sampleRate: view.getUint32(p + 4, true),
+    byteRate: view.getUint32(p + 8, true),
+    blockAlign: view.getUint16(p + 12, true),
+    bitsPerSample: view.getUint16(p + 14, true),
+  };
+}
+
+/**
+ * Lage eines WAV: fmt und Beginn/Länge des data-Chunks. Läuft die Chunks
+ * über blob.slice() ab (je 8 Byte Kopf), damit ein großer Chunk vor den
+ * Daten (LIST, bext, JUNK) nichts verdeckt. Eine Datenlänge von 0 oder über
+ * das Dateiende hinaus (gestreamt geschriebene WAVs) gilt bis zum Dateiende.
+ * → `{ fmt, dataOffset, dataSize }` oder null.
+ */
+async function readWavLayout(blob) {
+  const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+  if (head.length < 12 || !bytesStartWith(head, 'RIFF') || !bytesStartWith(head, 'WAVE', 8)) return null;
+  let fmt = null;
+  let pos = 12;
+  for (let i = 0; i < 256 && pos + 8 <= blob.size; i++) {
+    const hdr = new Uint8Array(await blob.slice(pos, pos + 8).arrayBuffer());
+    if (hdr.length < 8) return null;
+    const id = fourCC(hdr, 0);
+    const size = new DataView(hdr.buffer).getUint32(4, true);
+    if (id === 'fmt ') {
+      if (size > 4096) return null;
+      fmt = parseWavFmt(new Uint8Array(await blob.slice(pos + 8, pos + 8 + size).arrayBuffer()), 0, size);
+      if (!fmt) return null;
+    } else if (id === 'data') {
+      if (!fmt) return null;
+      const dataOffset = pos + 8;
+      const available = blob.size - dataOffset;
+      const dataSize = size === 0 || size > available ? available : size;
+      return { fmt, dataOffset, dataSize };
+    }
+    pos += 8 + size + (size & 1);
+  }
+  return null;
+}
+
+/** FLAC: STREAMINFO steht als erster Metadatenblock direkt hinter „fLaC". */
+function inspectFlacHeader(bytes) {
+  if (bytes.length < 22 || (bytes[4] & 0x7f) !== 0) return null;
+  const sampleRate = (bytes[18] << 12) | (bytes[19] << 4) | (bytes[20] >> 4);
+  const channelCount = ((bytes[20] >> 1) & 0x07) + 1;
+  return sampleRate > 0 ? { sampleRate, channelCount, codec: 'flac' } : null;
+}
+
+/** Ogg: Kennungs-Paket der ersten Seite (Vorbis bzw. Opus — Opus dekodiert immer mit 48 kHz). */
+function inspectOggHeader(bytes) {
+  if (bytes.length < 28) return null;
+  const p = 27 + bytes[26]; // hinter der Segmenttabelle
+  if (p + 19 > bytes.length) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes[p] === 0x01 && bytesStartWith(bytes, 'vorbis', p + 1)) {
+    const channelCount = bytes[p + 11];
+    const sampleRate = view.getUint32(p + 12, true);
+    return sampleRate > 0 && channelCount > 0 ? { sampleRate, channelCount, codec: 'vorbis' } : null;
+  }
+  if (bytesStartWith(bytes, 'OpusHead', p)) {
+    const channelCount = bytes[p + 9];
+    return channelCount > 0 ? { sampleRate: 48000, channelCount, codec: 'opus' } : null;
+  }
+  return null;
+}
+
+/** Rohes AAC (ADTS). Implizit signalisiertes HE-AAC zeigt hier nur die Grundrate. */
+function inspectAdtsHeader(bytes) {
+  if (bytes.length < 7) return null;
+  const rate = AAC_SAMPLE_RATES[(bytes[2] >> 2) & 0x0f];
+  const channelCount = AAC_CHANNEL_CONFIGS[((bytes[2] & 0x01) << 2) | (bytes[3] >> 6)];
+  return rate && channelCount ? { sampleRate: rate, channelCount, codec: 'aac' } : null;
+}
+
+/**
+ * Bounded source-header inspection; never reads the complete compressed file.
+ * → `{ sampleRate, channelCount, codec }` oder null. `codec` ist nur für die
+ * Importlogik (z. B. Apple Lossless erkennen) — nicht in einen Track
+ * schreiben, siehe normalizationTrackMetadata().
+ */
+async function inspectNormalizationMetadata(blob) {
+  const bytes = new Uint8Array(await blob.slice(0, 64 * 1024).arrayBuffer());
+  if (bytes.length >= 8 && bytesStartWith(bytes, 'ftyp', 4)) return inspectMp4Metadata(blob);
+  if (bytes.length >= 12 && bytesStartWith(bytes, 'RIFF') && bytesStartWith(bytes, 'WAVE', 8)) {
+    const layout = await readWavLayout(blob);
+    const fmt = layout?.fmt;
+    return fmt && fmt.sampleRate > 0 && fmt.channels > 0
+      ? { sampleRate: fmt.sampleRate, channelCount: fmt.channels, codec: 'wav' } : null;
+  }
+  if (bytesStartWith(bytes, 'fLaC')) return inspectFlacHeader(bytes);
+  if (bytesStartWith(bytes, 'OggS')) return inspectOggHeader(bytes);
+  if (bytesStartWith(bytes, '\x1A\x45\xDF\xA3')) return null; // EBML/WebM: hier nicht ausgewertet
+  if (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0) return inspectAdtsHeader(bytes);
+  const mp3 = inspectMp3Header(bytes);
+  return mp3 ? { ...mp3, codec: 'mp3' } : null;
+}
+
+/** Nur die Felder, die in einen Track gehören — rememberDuration() übernimmt
+ *  jeden Schlüssel seines Arguments in den Datensatz. */
+function normalizationTrackMetadata(meta) {
+  return meta ? { sampleRate: meta.sampleRate, channelCount: meta.channelCount } : null;
 }
 
 /**
@@ -7470,7 +7796,7 @@ async function audioLoadTrackNow(track) {
     // Die Dauer wird bei jedem Laden aktualisiert. Nur so lässt sich später
     // erkennen, dass eine ersetzte Aufnahme anders lang ist und gespeicherte
     // Loops verschoben sein könnten.
-    const sourceMetadata = await inspectNormalizationMetadata(blob).catch(() => null);
+    const sourceMetadata = normalizationTrackMetadata(await inspectNormalizationMetadata(blob).catch(() => null));
     await rememberDuration(track, el.duration, sourceMetadata);
     scheduleTrackNormalization(track.fileKey, track);
   } finally {
@@ -22784,6 +23110,102 @@ async function runAsyncSelfTests({ mutateSettings = true } = {}) {
     if (reservedBitrate !== null) failed.push(`MP3-Header: reservierter Bitrate-Index müsste null ergeben (${JSON.stringify(reservedBitrate)})`);
     const reservedRate = await inspectNormalizationMetadata(mp3Blob([0xff, 0xfb, 0x9c, 0x00]));
     if (reservedRate !== null) failed.push(`MP3-Header: reservierter Sampling-Rate-Index müsste null ergeben (${JSON.stringify(reservedRate)})`);
+  }
+
+  // MP4/M4A-Kopfdaten (inspectMp4Metadata): Boxen statt MP3-Raten. Früher
+  // fand die MP3-Suche in einer m4a Zufallstreffer in den Audiodaten — das
+  // mdat hier enthält deshalb absichtlich MP3-artige Bytes (MPEG-1 44,1 kHz
+  // Stereo), und der Sample-Entry nennt bewusst falsche Werte (32 kHz
+  // Stereo), damit sichtbar wird, dass die esds/alac-Angaben gelten.
+  {
+    const u32 = (n) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+    const u16 = (n) => [(n >> 8) & 255, n & 255];
+    const ascii = (s) => [...s].map((ch) => ch.charCodeAt(0));
+    const box = (type, ...parts) => { const body = parts.flat(Infinity); return [...u32(8 + body.length), ...ascii(type), ...body]; };
+    const fullBox = (type, ...parts) => box(type, [0, 0, 0, 0], ...parts);
+    const bits = (fields) => {
+      const out = []; let cur = 0, n = 0;
+      for (const [v, w] of fields) {
+        for (let i = w - 1; i >= 0; i--) {
+          cur = (cur << 1) | (Math.floor(v / 2 ** i) & 1);
+          if (++n === 8) { out.push(cur); cur = 0; n = 0; }
+        }
+      }
+      if (n) out.push(cur << (8 - n));
+      return out;
+    };
+    const esds = (asc) => {
+      const dsi = [0x05, asc.length, ...asc];
+      const dcd = [0x04, 13 + dsi.length, 0x40, 0x15, 0, 0, 0, ...u32(128000), ...u32(128000), ...dsi];
+      return fullBox('esds', [0x03, 3 + dcd.length + 3, ...u16(1), 0x00, ...dcd, 0x06, 0x01, 0x02]);
+    };
+    const entry = (codec, ...children) => box(codec, [0, 0, 0, 0, 0, 0], u16(1), u16(0), [0, 0, 0, 0, 0, 0],
+      u16(2), u16(16), [0, 0, 0, 0], u32(32000 * 65536), ...children);
+    const moov = (sampleEntry, handler = 'soun') => box('moov', box('trak', box('mdia',
+      fullBox('hdlr', [0, 0, 0, 0], ascii(handler), new Array(12).fill(0), [0]),
+      box('minf', box('stbl', fullBox('stsd', u32(1), sampleEntry), fullBox('stts', u32(0)))))));
+    const ftyp = box('ftyp', ascii('M4A '), u32(0), ascii('isomM4A '));
+    const mdat = box('mdat', Array.from({ length: 64 }, () => [0xff, 0xfb, 0x90, 0x00]));
+    const asBlob = (bytes) => new Blob([new Uint8Array(bytes)]);
+    const expectMeta = async (label, bytes, want) => {
+      let got;
+      try { got = await inspectNormalizationMetadata(asBlob(bytes)); } catch (err) { got = `wirft ${err?.message}`; }
+      const ok = want === null ? got === null
+        : got?.sampleRate === want.sampleRate && got?.channelCount === want.channelCount && got?.codec === want.codec;
+      if (!ok) failed.push(`MP4-Kopfdaten: ${label} → ${JSON.stringify(got)} statt ${JSON.stringify(want)}`);
+    };
+    const lcMono = esds(bits([[2, 5], [4, 4], [1, 4]]));            // AAC-LC, 44,1 kHz, Mono
+    const lcStereo22 = esds(bits([[2, 5], [7, 4], [2, 4]]));        // AAC-LC, 22,05 kHz, Stereo
+    const heAac = esds(bits([[5, 5], [6, 4], [2, 4], [3, 4], [2, 5]]));  // SBR: 24 → 48 kHz
+    const heAacV2 = esds(bits([[29, 5], [7, 4], [1, 4], [4, 4], [2, 5]])); // PS: 22,05 → 44,1 kHz, Mono → Stereo
+    const heNoExt = esds(bits([[5, 5], [6, 4], [1, 4]]));             // SBR ohne Erweiterungsrate: verdoppeln
+    const alacCfg = fullBox('alac', u32(4096), [0, 16, 40, 10, 14, 1], u16(255), u32(0), u32(0), u32(44100));
+
+    await expectMeta('AAC-LC Mono, moov vorne', [...ftyp, ...moov(entry('mp4a', lcMono)), ...mdat],
+      { sampleRate: 44100, channelCount: 1, codec: 'mp4a' });
+    const lcBack = [...ftyp, ...mdat, ...moov(entry('mp4a', lcStereo22))];
+    await expectMeta('AAC-LC Stereo, moov hinten', lcBack, { sampleRate: 22050, channelCount: 2, codec: 'mp4a' });
+    await expectMeta('HE-AAC (SBR)', [...ftyp, ...mdat, ...moov(entry('mp4a', heAac))],
+      { sampleRate: 48000, channelCount: 2, codec: 'mp4a' });
+    await expectMeta('HE-AAC v2 (PS)', [...ftyp, ...moov(entry('mp4a', heAacV2)), ...mdat],
+      { sampleRate: 44100, channelCount: 2, codec: 'mp4a' });
+    await expectMeta('HE-AAC ohne Erweiterungsrate', [...ftyp, ...moov(entry('mp4a', heNoExt)), ...mdat],
+      { sampleRate: 48000, channelCount: 1, codec: 'mp4a' });
+    await expectMeta('Apple Lossless', [...ftyp, ...mdat, ...moov(entry('alac', alacCfg))],
+      { sampleRate: 44100, channelCount: 1, codec: 'alac' });
+    await expectMeta('QuickTime-wave-Box', [...ftyp, ...moov(entry('mp4a', box('wave', box('frma', ascii('mp4a')), lcMono))), ...mdat],
+      { sampleRate: 44100, channelCount: 1, codec: 'mp4a' });
+    // 64-Bit-Größe (size = 1) vor der moov-Box.
+    const mdat64 = [...u32(1), ...ascii('mdat'), ...u32(0), ...u32(16 + 256), ...mdat.slice(8)];
+    await expectMeta('mdat mit 64-Bit-Größe', [...ftyp, ...mdat64, ...moov(entry('mp4a', lcMono))],
+      { sampleRate: 44100, channelCount: 1, codec: 'mp4a' });
+    // Der bisherige Fehltreffer: keine moov-Box, nur MP3-artige Bytes im mdat.
+    await expectMeta('ohne moov (MP3-artiges mdat)', [...ftyp, ...mdat], null);
+    await expectMeta('nur Videospur', [...ftyp, ...moov(entry('mp4a', lcMono), 'vide'), ...mdat], null);
+    // Abgeschnitten: mitten in der esds-Box, mitten im moov-Kopf, mitten im mdat.
+    await expectMeta('abgeschnitten in esds', lcBack.slice(0, lcBack.length - 24), null);
+    await expectMeta('abgeschnitten im moov-Kopf', lcBack.slice(0, ftyp.length + mdat.length + 12), null);
+    await expectMeta('abgeschnitten im mdat', [...ftyp, ...mdat].slice(0, ftyp.length + 40), null);
+    // Unmögliche Größen dürfen weder werfen noch hängen.
+    await expectMeta('Boxgröße 4', [...ftyp, ...u32(4), ...ascii('free'), ...moov(entry('mp4a', lcMono))], null);
+    await expectMeta('mdat bis zum Ende (Größe 0)', [...ftyp, ...u32(0), ...ascii('mdat'), 1, 2, 3, 4], null);
+
+    // Andere erkannte Container fallen nie auf die MP3-Suche zurück.
+    const flac = [...ascii('fLaC'), 0x80, 0, 0, 34, ...u16(4096), ...u16(4096), 0, 0, 0, 0, 0, 0,
+      ...bits([[22050, 20], [1, 3], [15, 5], [0, 4]]), 0, 0, 0, 0, ...new Array(16).fill(0)];
+    await expectMeta('FLAC', flac, { sampleRate: 22050, channelCount: 2, codec: 'flac' });
+    const opusHead = [...ascii('OpusHead'), 1, 2, 0x38, 0x01, 0x80, 0xbb, 0, 0, 0, 0, 0];
+    const ogg = [...ascii('OggS'), 0, 2, ...new Array(20).fill(0), 1, opusHead.length, ...opusHead];
+    await expectMeta('Ogg/Opus', ogg, { sampleRate: 48000, channelCount: 2, codec: 'opus' });
+    await expectMeta('WebM mit MP3-artigen Bytes', [0x1a, 0x45, 0xdf, 0xa3, ...mdat], null);
+    await expectMeta('ADTS-AAC', [0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc, ...mdat], { sampleRate: 44100, channelCount: 2, codec: 'aac' });
+    const wavMeta = await inspectNormalizationMetadata(testMakeWavBlob({ sampleRate: 8000, channels: 2 }));
+    if (wavMeta?.sampleRate !== 8000 || wavMeta?.channelCount !== 2) failed.push(`WAV-Kopfdaten: ${JSON.stringify(wavMeta)}`);
+    // Der Codec gehört nicht in den Track (rememberDuration übernimmt jeden Schlüssel).
+    const trackMeta = normalizationTrackMetadata({ sampleRate: 44100, channelCount: 1, codec: 'alac' });
+    if ('codec' in trackMeta || trackMeta.sampleRate !== 44100 || trackMeta.channelCount !== 1) {
+      failed.push(`normalizationTrackMetadata: ${JSON.stringify(trackMeta)}`);
+    }
   }
 
   if (mutateSettings) {
