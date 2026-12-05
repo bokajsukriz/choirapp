@@ -20853,8 +20853,11 @@ async function restoreBackupFile(file, candidate = null) {
    „Wiederherstellen" oder auf einem anderen Gerät einspielen.
 
    - Nur, solange die App offen ist: eine Web-App kann geschlossen nichts
-     schreiben. Geprüft wird beim Start, alle paar Minuten und beim Verlassen
-     (`visibilitychange` → hidden). Geschrieben wird nur, wenn sich der
+     schreiben. Geprüft wird nur beim Start und beim Verlassen der App
+     (`visibilitychange` → hidden) — Daten ändern sich ja nur, während sie
+     offen ist, und das Verlassen ist der Moment, in dem sie sonst verloren
+     gehen könnten; der Start fängt ab, was ein harter Abbruch verpasst hat.
+     Kein Takt im laufenden Betrieb. Geschrieben wird nur, wenn sich der
      Fingerabdruck der Daten (backupFingerprint: dieselbe Sicherung im
      Trockenlauf, Ton nur als Kennung + Größe) seit dem letzten Mal geändert
      hat — und nicht während einer Aufnahme oder Wiedergabe.
@@ -20878,7 +20881,6 @@ const AUTO_BACKUP_FILE_PREFIX = 'chor-app-sicherung-';
 const AUTO_BACKUP_FILE_RE = /^chor-app-(?:sicherung|backup)-.*\.json$/i;
 const AUTO_BACKUP_PICKER_ID = 'chor-sicherung';
 const AUTO_BACKUP_START_DELAY_MS = 15 * 1000;
-const AUTO_BACKUP_CHECK_MS = 2 * 60 * 1000;
 const AUTO_BACKUP_RETRY_MS = 15 * 60 * 1000; // Pause nach einem Fehlschlag
 const AUTO_BACKUP_WRITE_CHUNK = 1024 * 1024; // Teilstücke bündeln: jedes write() ist ein Umweg über den Browser
 const AUTO_BACKUP_DEFAULT_SCOPE = {
@@ -21043,7 +21045,7 @@ async function writeAutoBackup(dir, opts, onProgress) {
 }
 
 /**
- * Prüft und schreibt bei Bedarf. `reason`: 'start' | 'interval' | 'hidden'
+ * Prüft und schreibt bei Bedarf. `reason`: 'start' | 'hidden'
  * (automatisch, still) oder 'manual' (Fingertipp: fragt nach der Erlaubnis,
  * schreibt immer, zeigt Fortschritt und Ergebnis).
  * @returns {Promise<string>} 'written' | 'unchanged' | 'later' | 'permission' | 'off' | 'busy' | 'failed'
@@ -21413,7 +21415,6 @@ function initAutoBackup() {
   if (!autoBackupSupported()) return;
   const tick = (reason) => runAutoBackup(reason).catch((err) => logAppError('AUTO-BACKUP', err));
   setTimeout(() => tick('start'), AUTO_BACKUP_START_DELAY_MS);
-  setInterval(() => { if (document.visibilityState === 'visible') tick('interval'); }, AUTO_BACKUP_CHECK_MS);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') tick('hidden');
   });
@@ -23324,8 +23325,8 @@ function runSelfTests() {
     // Abstand: klein 5 min, beim Verlassen 1 min; groß seltener; ohne Vorlauf sofort.
     const t0 = Date.parse('2026-12-05T10:00:00.000Z');
     const due = (reason, minutes, bytes) => autoBackupDue({ reason, lastAt: '2026-12-05T10:00:00.000Z', bytes, now: t0 + minutes * 60e3 });
-    if (due('interval', 4, 1e6) || !due('interval', 5, 1e6) || !due('hidden', 1, 1e6) || due('hidden', 0.5, 1e6)
-        || due('interval', 30, 500 * 1024 * 1024) || !due('interval', 50, 500 * 1024 * 1024) || due('hidden', 5, 500 * 1024 * 1024)
+    if (due('start', 4, 1e6) || !due('start', 5, 1e6) || !due('hidden', 1, 1e6) || due('hidden', 0.5, 1e6)
+        || due('start', 30, 500 * 1024 * 1024) || !due('start', 50, 500 * 1024 * 1024) || due('hidden', 5, 500 * 1024 * 1024)
         || !autoBackupDue({ reason: 'start', lastAt: null, bytes: 0, now: t0 }) || !due('manual', 0, 1e9)) {
       failed.push('autoBackupDue: falscher Abstand');
     }

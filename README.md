@@ -67,9 +67,9 @@ befüllt).
   `showDirectoryPicker` gibt: Chrome/Edge auf Android ab 132 und am Desktop;
   sonst „Auf diesem Gerät nicht möglich“). Einmal einen Ordner wählen
   (`mode: 'readwrite'`) und den Umfang, dann schreibt die App von selbst —
-  aber nur, solange sie offen ist: Prüfung 15 s nach dem Start, alle 2 min
-  und beim Verlassen (`visibilitychange` → hidden), nicht während Aufnahme
-  oder Wiedergabe. Geschrieben wird nur, wenn sich der Fingerabdruck geändert
+  aber nur, solange sie offen ist: Prüfung 15 s nach dem Start und beim
+  Verlassen (`visibilitychange` → hidden), kein Takt im laufenden Betrieb,
+  nicht während Aufnahme oder Wiedergabe. Geschrieben wird nur, wenn sich der Fingerabdruck geändert
   hat (`backupFingerprint()`: dieselbe Sicherung im Trockenlauf, Ton nur als
   Kennung + Größe, SHA-256), höchstens alle 5 min (große Sicherungen
   seltener, beim Verlassen kleine schon nach 1 min; `autoBackupDue()`), nach
