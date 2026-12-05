@@ -49,8 +49,9 @@ tmux send-keys -t app 'launch' Enter
 timeout 30 bash -c 'until tmux capture-pane -t app -p | tail -3 | grep -q "launched\."; do sleep 0.3; done'
 
 # Every fresh launch is a brand-new browser profile (empty IndexedDB),
-# so the app always shows its two first-run overlays. Dismiss both
-# before clicking anything else:
+# so the app always shows its first-run overlays (welcome/restore
+# question, onboarding, compat notice). Dismiss them before clicking
+# anything else:
 tmux send-keys -t app 'dismiss-overlays' Enter
 sleep 1
 
@@ -67,7 +68,7 @@ The app loads from `http://127.0.0.1:8791/index.html` by default
 | command | what it does |
 |---|---|
 | `launch` | open headless Chromium, load the app, wait for the song list host |
-| `dismiss-overlays` | close the onboarding slideshow and the "data compat" notice (both appear on every fresh profile) |
+| `dismiss-overlays` | answer the welcome question ("Sicherung wiederherstellen?") with "Neu starten", close the onboarding slideshow and the "data compat" notice (all appear on every fresh profile) |
 | `goto <view>` | click the bottom nav to `songs` \| `playlists` \| `player` \| `settings` |
 | `ss [name]` | screenshot → `/tmp/shots/<name>.png` |
 | `click <css-sel>` | click an element |
@@ -128,11 +129,18 @@ queue's error handling — see `runAsyncSelfTests` in `app.js`).
   probably missing or broken — check the top of `driver.mjs`.
 - **Every `launch` is a brand-new profile.** `chromium.launch()` +
   `newContext()` gives an ephemeral, non-persistent IndexedDB, so the
-  onboarding slideshow and the "Hinweis zur Datenkompatibilität" modal
-  reappear on *every* launch, not just the first ever run. Always run
-  `dismiss-overlays` right after `launch`, before anything else — both
-  overlays sit in a full-screen `.overlay`/`.onboarding` layer that
-  intercepts all clicks underneath.
+  welcome question (restore a backup? — `startFirstRun()`, only while
+  the app has no songs and no RECs), the onboarding slideshow and the
+  "Hinweis zur Datenkompatibilität" modal reappear on *every* launch,
+  not just the first ever run. Always run `dismiss-overlays` right after
+  `launch`, before anything else — all of them sit in a full-screen
+  `.overlay`/`.onboarding` layer that intercepts all clicks underneath.
+- **Automatic backup (`showDirectoryPicker`) can't open a real picker
+  headless.** Stub it with a folder in the origin-private file system
+  before tapping "Automatisch sichern":
+  `eval window.showDirectoryPicker = async () => (await navigator.storage.getDirectory()).getDirectoryHandle('Chor-Sicherung', { create: true })`
+  — same handle API (`entries`, `createWritable`, `removeEntry`,
+  `queryPermission` → `granted`), and it survives in IndexedDB.
 - **The compat notice renders ~200ms after the onboarding overlay
   closes** — not instantly. A naive `isVisible()` check called right
   after clicking `#onb-skip` misses it. `dismiss-overlays` polls with
