@@ -516,3 +516,18 @@ Die Testskripte liegen daneben (`t1.cjs` Selbsttests, `t3.cjs` Ablauf,
 - Abnahme auf iPhone (Tastatur, Safari-DOM) und Android.
 - Ob `_` neben `**` als Schreibweise gefällt; die Alternative wäre ein
   anderer Trenner. Ob fremde `.md`-Liedtexte mit `snake_case` vorkommen.
+
+## Nachträge aus der Prüfung
+
+- **WebM bei „Aufnahmen importieren“** (auf Wunsch): `.webm`/`audio/webm`
+  angenommen, damit eigene RECs, die für die MP3-Umwandlung zu lang waren und
+  deshalb im Originalformat exportiert wurden, zurückkommen.
+  `probeAudioDuration()` ermittelt die Dauer auch bei WebM ohne Längenangabe
+  im Kopf (Sprung ans Ende, höchstens 15 s) und hängt nicht mehr ewig, wenn
+  der Browser nicht antwortet. Getestet mit per Pipe erzeugten Opus-WebM ohne
+  Dauer: eigener Export automatisch zugeordnet (20 s), fremde Datei über den
+  Songdialog (12 s).
+- **Lyrics-Leiste**: Die Bearbeiten-Pille ist im Standarddesign bis 440 px
+  Breite nur ein Stift-Symbol (Beschriftung bleibt für Screenreader); die
+  Leiste passt bei 390 px wieder in eine Zeile.
+- Arbeitsanweisung und Bericht liegen nach Abschluss in `docs/archiv/`.
