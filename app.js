@@ -11672,17 +11672,19 @@ async function tryPlaySongFromRecording(song, token) {
     // nebenher angehörtes REC. Daran erkennt das Ende der Wiedergabe, dass
     // Setliste und Setlisten-Programm weiterschalten müssen, statt die
     // Vorschau einfach zu beenden (siehe onPlaybackEnded).
-    await previewRecordingBlob(blob, { savedId: best.id, anchor: best.anchor, asSong: true }, recordingTrimRange(best));
+    //
+    // Ohne echte Absicht „gleich losspielen" (Song nur angetippt, etwa um den
+    // Liedtext zu lesen) wird das REC nur geladen, nicht angespielt. Früher
+    // lief es kurz an und wurde danach wieder pausiert — auf dem iPhone, wo
+    // der AudioContext-Start Hunderte Millisekunden dauert, war es dabei
+    // hörbar und lief teils weiter, während der Knopf „Pause" zeigte.
+    const autoplay = pendingAutoPlay;
+    pendingAutoPlay = false;
+    await previewRecordingBlob(blob, { savedId: best.id, anchor: best.anchor, asSong: true }, recordingTrimRange(best), { autoplay });
   } catch (err) {
     bannerError(t('msg.recordingPlayFailed'), 'REC-PLAY', err);
     return false;
   }
-  if (token !== openPlayerToken) return true;
-  // previewRecordingBlob() startet immer sofort die Wiedergabe (Safari bindet
-  // sie an die Nutzergeste) — ohne echte Absicht „gleich losspielen" gleich
-  // wieder pausieren, wie es selectTrack() für importierte Spuren auch tut.
-  if (!pendingAutoPlay) { audioPause(); setPlayIcon(false); }
-  pendingAutoPlay = false;
   return true;
 }
 
@@ -14480,7 +14482,7 @@ async function loadSongRecordings() {
  * Position und Wiedergabestatus, damit endRecordingPreview() den Song danach
  * genau dort weiterlaufen lassen kann.
  */
-async function previewRecordingBlob(blob, tag, range) {
+async function previewRecordingBlob(blob, tag, range, { autoplay = true } = {}) {
   // Ohne je geöffneten Song lief audioInit() noch nie (z. B. direkt nach dem
   // Start in den allgemeinen Recorder) — hier statt nur zu melden selbst
   // nachholen, sonst scheitert die allererste Vorschau in genau diesem Ablauf
@@ -14551,6 +14553,14 @@ async function previewRecordingBlob(blob, tag, range) {
   Audio.previewBound = hasRange ? { start: range.start, end: range.end } : null;
   updateSeekUI(hasRange ? range.start : 0);
   if (hasRange) audioSeek(range.start);
+  // Nur geladen, nicht angespielt (siehe tryPlaySongFromRecording): der
+  // Play-Knopf startet später wie bei jeder Spur, der Mitlauf beginnt dann
+  // über syncBacking() bzw. gar nicht — ein Platzhalter hat kein Original.
+  if (!autoplay) {
+    setPlayIcon(false);
+    updateBackingUI();
+    return;
+  }
   // audioPlay() zuerst und ohne vorheriges await davor: Safari bindet die
   // Abspielerlaubnis an die Nutzergeste (siehe Kommentar in audioPlay()).
   await audioPlay();
