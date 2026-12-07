@@ -822,9 +822,12 @@ Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
 - **Jede Aufnahme bekommt einen Dialog** „Zu welchem Song gehört diese
   Aufnahme?“ (`pickSongForRecording()`), aufgebaut wie das „Speichern
   unter“-Blatt des Recorders: Song (Suchfeld, Liste, „Neuer Song …“ legt
-  einen Platzhalter an und wählt ihn aus, der Dialog bleibt offen), **Stimme**
-  (optional, dieselben Pills `REC_VOICE_CHOICES` inkl. Full für Mitschnitte
-  des ganzen Chors) und **Name**. Alles ist nur Vorschlag — auch bei
+  einen Platzhalter an und wählt ihn aus, der Dialog bleibt offen) und
+  **Stimme** (optional, dieselben Pills `REC_VOICE_CHOICES` inkl. Full für
+  Mitschnitte des ganzen Chors). Der **Name** der Aufnahme steht oben in der
+  Zeile mit dem Dateinamen; der Stift dahinter benennt sie vor dem Import um
+  (bewusst kein eigenes Feld — „Name“ unter „Song“ las sich wie der
+  Songname). Alles ist nur Vorschlag — auch bei
   **eigenen REC-Exporten** (ID3-Kennung `TXXX:ChorAppREC` oder Dateiname nach
   `recFileBaseName()`, zerlegt von `parseRecExportName()`), die früher still
   zugeordnet wurden: kommen sie von einem anderen Handy, heißt der Song dort
@@ -836,7 +839,8 @@ Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
     im Dateinamen oder Album-Tag, die meisten Treffer gewinnen, bei
     Gleichstand der längere Titel; ohne Treffer keine Vorauswahl).
   - Stimme: aus dem Export, sonst `guessVoiceForFiles()` über `detectVoice()`.
-  - Name: aus dem Export, sonst der Dateiname ohne Endung; Datum aus dem
+  - Name: aus dem Export, sonst der Dateiname ohne Endung (Endung gedämpft
+    angezeigt, solange nicht umbenannt); Datum aus dem
     Export, sonst `file.lastModified`.
   - Mehrere Dateien: „1 von 3“, „Überspringen“ lässt nur diese Datei weg
     (zählt im Ergebnisbanner als übersprungen), und „Song und Stimme auch für

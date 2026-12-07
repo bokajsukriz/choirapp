@@ -15960,7 +15960,7 @@ async function inspectRecImportFile(file, ext) {
  * „Zu welchem Song gehört diese Aufnahme?" — je importierter Datei ein
  * Dialog, aufgebaut wie das „Speichern unter"-Blatt des Recorders
  * (rc-field: Song mit Suchfeld, Stimme als dieselben farbigen Pills wie
- * renderRecorderVoices(), Name). Alles ist nur ein Vorschlag und lässt sich
+ * renderRecorderVoices()). Alles ist nur ein Vorschlag und lässt sich
  * ändern — auch bei App-Exporten von anderen Handys, deren Songtitel dort
  * anders heißen kann als hier:
  * - Song: bei einem App-Export der Song mit dessen Titel (findSongByTitle),
@@ -15969,7 +15969,9 @@ async function inspectRecImportFile(file, ext) {
  *   (createPlaceholderSong(), vorbelegt mit dem Titel aus dem Export bzw.
  *   Dateinamen) und wählt ihn aus.
  * - Stimme: aus dem Export, sonst aus dem Dateinamen (guessVoiceForFiles).
- * - Name: aus dem Export, sonst der Dateiname ohne Endung.
+ * - Name: aus dem Export, sonst der Dateiname ohne Endung — oben in der
+ *   Zeile mit dem Dateinamen, der Stift dahinter benennt vor dem Import um
+ *   (kein eigenes Feld: „Name“ unter „Song“ las sich wie der Songname).
  * Bei mehreren Dateien zeigt der Dialog „1 von 3“ und bietet an, Song und
  * Stimme für die übrigen zu übernehmen; „Überspringen“ lässt nur diese Datei
  * weg. `songs` wird um neu angelegte Songs ergänzt.
@@ -15986,6 +15988,33 @@ function pickSongForRecording(item, songs, { index = 0, total = 1 } = {}) {
     let voice = own ? (REC_VOICE_CHOICES.includes(own.voice) ? own.voice : null) : guessVoiceForFiles([item.file.name]);
     const suggestedTitle = own?.songTitle || suggestSongTitleFromFiles([item.file.name]);
     const done = (result) => { layer.remove(); resolve(result); };
+    let name = String(own?.name || item.base || 'REC').slice(0, 60);
+    const ext = item.ext ? `.${item.ext}` : '';
+
+    // Kopfzeile: Name der Aufnahme (wie die Datei hieß), Endung gedämpft,
+    // dahinter der Stift zum Umbenennen — und bei mehreren Dateien „1 von 3“.
+    const nameText = el('span', { class: 'rec-assign-name' });
+    const renderName = () => {
+      nameText.replaceChildren(name);
+      if (ext && name === item.base) nameText.append(el('span', { class: 'muted', text: ext }));
+    };
+    renderName();
+    const renameBtn = el('button', {
+      class: 'rec-assign-rename', type: 'button', 'aria-label': t('rec.assignRenameAria'), title: t('rec.assignRenameAria'),
+      onclick: async () => {
+        const value = await promptDialog({
+          title: t('rec.assignRenameTitle'),
+          value: name,
+          placeholder: t('rec.nameLabel'),
+          okLabel: t('settings.data.renameSongAction'),
+        });
+        if (value == null || !value.trim()) return;
+        name = value.trim().slice(0, 60);
+        renderName();
+        renameBtn.focus();
+      },
+    });
+    renameBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
 
     const search = el('input', {
       type: 'search', inputmode: 'search', placeholder: t('rec.assignSearch'), 'aria-label': t('rec.assignSearch'),
@@ -15995,17 +16024,13 @@ function pickSongForRecording(item, songs, { index = 0, total = 1 } = {}) {
     searchBox.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>';
     searchBox.append(search);
     const list = el('div', { class: 'song-pick-list rc-song-list rec-assign-list', role: 'group', 'aria-label': t('rec.assignListAria') });
-    const nameInput = el('input', {
-      class: 'rc-input', type: 'text', maxlength: '60', autocomplete: 'off', autocorrect: 'off', spellcheck: 'false',
-      value: String(own?.name || item.base || '').slice(0, 60), 'aria-label': t('rec.nameShort'),
-    });
     const rest = total - index - 1;
     const applyRestBox = rest > 0 ? el('input', { type: 'checkbox' }) : null;
     const okBtn = el('button', {
       class: 'btn btn--primary', type: 'button', text: t('rec.assignOk'),
       onclick: () => {
         if (!selected) return;
-        done({ song: selected, voice, name: nameInput.value.trim(), applyRest: !!applyRestBox?.checked });
+        done({ song: selected, voice, name, applyRest: !!applyRestBox?.checked });
       },
     });
     const buttons = new Map();
@@ -16074,8 +16099,8 @@ function pickSongForRecording(item, songs, { index = 0, total = 1 } = {}) {
             sorted.unshift(song);
             songs.push(song);
           }
-          // Angelegt und ausgewählt, aber noch nicht zugeordnet — Stimme und
-          // Name darunter soll man danach noch ändern können.
+          // Angelegt und ausgewählt, aber noch nicht zugeordnet — die Stimme
+          // darunter soll man danach noch ändern können.
           search.value = '';
           select(song);
           render();
@@ -16102,7 +16127,8 @@ function pickSongForRecording(item, songs, { index = 0, total = 1 } = {}) {
     const box = el('div', { class: 'dialog rec-assign' },
       el('h2', { text: t('rec.assignTitleOne') }),
       el('p', { class: 'small rec-assign-files' },
-        item.file.name,
+        nameText,
+        renameBtn,
         total > 1 ? el('span', { class: 'muted', text: ` · ${t('rec.assignProgress').replace('{i}', String(index + 1)).replace('{n}', String(total))}` }) : null),
       origin,
       el('div', { class: 'rc-field' },
@@ -16115,9 +16141,6 @@ function pickSongForRecording(item, songs, { index = 0, total = 1 } = {}) {
           el('span', { text: t('rec.voiceLabel') }), ' ',
           el('span', { class: 'rc-field-optional', text: t('rec.optional') })),
         voices),
-      el('label', { class: 'rc-field' },
-        el('span', { class: 'rc-field-label', text: t('rec.nameShort') }),
-        nameInput),
       applyRestBox ? el('label', { class: 'check-row rec-assign-rest' },
         applyRestBox,
         el('span', { text: tPlural(rest, 'rec.assignApplyRestOne', 'rec.assignApplyRestMany') })) : null,
@@ -16189,7 +16212,7 @@ async function storeImportedRecording(item, song, report) {
     }
   }
 
-  // item.name: im Import-Dialog geändert (leer = Vorschlag aus Export/Dateiname).
+  // item.name: im Import-Dialog umbenannt (leer = Name aus Export/Dateiname).
   const name = String((item.name || own?.name || item.base || 'REC').trim() || 'REC').slice(0, BACKUP_MAX_TITLE_LEN);
   const createdAt = own?.dateIso
     ? `${own.dateIso}T00:00:00.000Z`
