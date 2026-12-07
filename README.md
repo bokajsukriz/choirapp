@@ -251,8 +251,14 @@ oder im Noten-Fenster mit „PDF hinzufügen“ (`addOwnScores()`: Signatur wie
 beim Import geprüft, doppelte Namen werden zu „Name (2).pdf“). Sie liegen in
 `song.scores` mit `own: true`: Import und Dropbox-Abgleich ersetzen sie nie
 (Abgleich nur gegen Einträge ohne `own`), und nur sie haben im Noten-Fenster
-einen Löschknopf (`deleteOwnScore()`). In die Sicherung kommen sie wie alle
-Noten nur mit „Stimmen und Noten (Audio)“; `own` bleibt dabei erhalten.
+einen Löschknopf (`deleteOwnScore()`). In die Sicherung kommen sie **immer**
+(sie liegen nirgends sonst): ohne „Stimmen und Noten (Audio)“ als
+`songAudio`-Einträge nur mit den eigenen PDFs (`songAudioEntryParts(…,
+{ ownScoresOnly })`). Beim Einspielen ergänzen sie auch einen Song, der schon
+Spuren hat (sonst wird ein solcher Eintrag übersprungen), ohne dieselbe PDF
+zweimal anzulegen; `own` bleibt erhalten. Ob eine Sicherung „mit Song-Audio“
+ist (Umfang der automatischen Sicherung, Bestätigungstext), zählt nur nach
+Einträgen mit Spuren.
 
 **Songliste:** Songs ohne importierte Spur zeigen statt der Stimm-Pills ein
 einfarbiges Zeichen (`songStatusBadge()`): ein Mikrofon, wenn es eigene RECs
@@ -813,25 +819,29 @@ anderen — sonst zählt die Datei als „nicht als Audio erkannt“), ID3-Tags,
 Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
 (`probeAudioDuration()`).
 
-- **Eigene REC-Exporte** (ID3-Kennung `TXXX:ChorAppREC` oder Dateiname nach
-  `recFileBaseName()`, zerlegt von `parseRecExportName()`) ordnen sich wie
-  bisher selbst zu — fehlt der Song, wird er als Platzhalter angelegt. Name,
-  Stimme und Datum kommen aus Tags bzw. Dateinamen.
-- **Fremde Mitschnitte** (etwa ein Sprachmemo „Neue Aufnahme 12.m4a“) sammelt
-  der Durchlauf und fragt danach **einmal** für die ganze Auswahl „Zu welchem
-  Song gehören diese Aufnahmen?“ (`pickSongForRecordings()`): Dateinamen kurz
-  aufgelistet, Songliste mit Suchfeld, der beste Treffer oben und
-  vorausgewählt (`bestSongMatchForFiles()`: normalisierter Songtitel als ganze
-  Wortfolge im Dateinamen oder Album-Tag, die meisten Treffer gewinnen, bei
-  Gleichstand der längere Titel; ohne Treffer keine Vorauswahl), dazu „Neuer
-  Song …“ (legt einen Platzhalter an und wählt ihn aus, der Dialog bleibt
-  offen). Darunter wie im „Speichern unter“-Blatt des Recorders die
-  **Stimme** (optional, dieselben Pills `REC_VOICE_CHOICES` inkl. Full für
-  Mitschnitte des ganzen Chors); vorbelegt, wenn `guessVoiceForFiles()` über
-  `detectVoice()` für alle Dateinamen dieselbe Stimme erkennt, und für alle
-  Dateien der Auswahl gültig. „Abbrechen“ importiert diese Dateien nicht; sie
-  zählen im Ergebnisbanner als übersprungen, nicht als Fehler. REC-Name ist
-  der Dateiname ohne Endung, Datum `file.lastModified`, Stimme aus dem Dialog;
+- **Jede Aufnahme bekommt einen Dialog** „Zu welchem Song gehört diese
+  Aufnahme?“ (`pickSongForRecording()`), aufgebaut wie das „Speichern
+  unter“-Blatt des Recorders: Song (Suchfeld, Liste, „Neuer Song …“ legt
+  einen Platzhalter an und wählt ihn aus, der Dialog bleibt offen), **Stimme**
+  (optional, dieselben Pills `REC_VOICE_CHOICES` inkl. Full für Mitschnitte
+  des ganzen Chors) und **Name**. Alles ist nur Vorschlag — auch bei
+  **eigenen REC-Exporten** (ID3-Kennung `TXXX:ChorAppREC` oder Dateiname nach
+  `recFileBaseName()`, zerlegt von `parseRecExportName()`), die früher still
+  zugeordnet wurden: kommen sie von einem anderen Handy, heißt der Song dort
+  oft anders, und es entstand ein doppelter Platzhalter.
+  - Song: beim Export der Song gleichen Titels (`findSongByTitle()`); gibt es
+    ihn nicht, nennt der Dialog den Titel aus dem Export, wählt nichts vor und
+    belegt „Neuer Song …“ damit vor. Sonst der beste Treffer
+    (`bestSongMatchForFiles()`: normalisierter Songtitel als ganze Wortfolge
+    im Dateinamen oder Album-Tag, die meisten Treffer gewinnen, bei
+    Gleichstand der längere Titel; ohne Treffer keine Vorauswahl).
+  - Stimme: aus dem Export, sonst `guessVoiceForFiles()` über `detectVoice()`.
+  - Name: aus dem Export, sonst der Dateiname ohne Endung; Datum aus dem
+    Export, sonst `file.lastModified`.
+  - Mehrere Dateien: „1 von 3“, „Überspringen“ lässt nur diese Datei weg
+    (zählt im Ergebnisbanner als übersprungen), und „Song und Stimme auch für
+    die übrigen … übernehmen“ ordnet den Rest ohne weitere Dialoge zu (Name je
+    Datei wie oben).
   `mimeType` kommt aus der Endung (`AUDIO_MIME`: m4a → `audio/mp4`, wav →
   `audio/wav`, aac → `audio/aac`, mp3 → `audio/mpeg`).
 - **Komprimieren anbieten** (eigene wie fremde Aufnahmen,

@@ -15957,24 +15957,34 @@ async function inspectRecImportFile(file, ext) {
 }
 
 /**
- * „Zu welchem Song gehören diese Aufnahmen?" — ein Dialog für alle fremden
- * Dateien einer Auswahl, aufgebaut wie das „Speichern unter"-Blatt des
- * Recorders (rc-field: Song mit Suchfeld, darunter die Stimme als dieselben
- * farbigen Pills wie renderRecorderVoices()). Der beste Treffer
- * (bestSongMatchForFiles) steht oben und ist vorausgewählt, ohne Treffer ist
- * nichts gewählt. „Neuer Song …" legt einen Platzhalter an
- * (createPlaceholderSong()) und wählt ihn aus — die Stimme bleibt dabei
- * stehen. Die Stimme ist vorbelegt, wenn detectVoice() für alle Dateinamen
- * dieselbe erkennt („… Alt.m4a"), sonst „Keine"; sie gilt für alle Dateien.
- * → `{ song, voice }` oder null bei Abbruch.
+ * „Zu welchem Song gehört diese Aufnahme?" — je importierter Datei ein
+ * Dialog, aufgebaut wie das „Speichern unter"-Blatt des Recorders
+ * (rc-field: Song mit Suchfeld, Stimme als dieselben farbigen Pills wie
+ * renderRecorderVoices(), Name). Alles ist nur ein Vorschlag und lässt sich
+ * ändern — auch bei App-Exporten von anderen Handys, deren Songtitel dort
+ * anders heißen kann als hier:
+ * - Song: bei einem App-Export der Song mit dessen Titel (findSongByTitle),
+ *   sonst der beste Treffer aus Dateiname/Album-Tag (bestSongMatchForFiles);
+ *   ohne Treffer nichts. „Neuer Song …" legt einen Platzhalter an
+ *   (createPlaceholderSong(), vorbelegt mit dem Titel aus dem Export bzw.
+ *   Dateinamen) und wählt ihn aus.
+ * - Stimme: aus dem Export, sonst aus dem Dateinamen (guessVoiceForFiles).
+ * - Name: aus dem Export, sonst der Dateiname ohne Endung.
+ * Bei mehreren Dateien zeigt der Dialog „1 von 3“ und bietet an, Song und
+ * Stimme für die übrigen zu übernehmen; „Überspringen“ lässt nur diese Datei
+ * weg. `songs` wird um neu angelegte Songs ergänzt.
+ * → `{ song, voice, name, applyRest }` oder null (übersprungen/abgebrochen).
  */
-function pickSongForRecordings(fileNames, songs, hints = []) {
+function pickSongForRecording(item, songs, { index = 0, total = 1 } = {}) {
   return new Promise((resolve) => {
+    const own = item.own;
     const sorted = [...songs].sort((a, b) => collator.compare(a.title || '', b.title || ''));
-    const best = bestSongMatchForFiles([...fileNames, ...hints], sorted);
+    const ownMatch = own?.songTitle ? findSongByTitle(sorted, own.songTitle) : null;
+    const best = own?.songTitle ? ownMatch : bestSongMatchForFiles([item.file.name, item.hint].filter(Boolean), sorted);
     let selected = best;
     let creating = false;
-    let voice = guessVoiceForFiles(fileNames);
+    let voice = own ? (REC_VOICE_CHOICES.includes(own.voice) ? own.voice : null) : guessVoiceForFiles([item.file.name]);
+    const suggestedTitle = own?.songTitle || suggestSongTitleFromFiles([item.file.name]);
     const done = (result) => { layer.remove(); resolve(result); };
 
     const search = el('input', {
@@ -15985,7 +15995,19 @@ function pickSongForRecordings(fileNames, songs, hints = []) {
     searchBox.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>';
     searchBox.append(search);
     const list = el('div', { class: 'song-pick-list rc-song-list rec-assign-list', role: 'group', 'aria-label': t('rec.assignListAria') });
-    const okBtn = el('button', { class: 'btn btn--primary', type: 'button', text: t('rec.assignOk'), onclick: () => { if (selected) done({ song: selected, voice }); } });
+    const nameInput = el('input', {
+      class: 'rc-input', type: 'text', maxlength: '60', autocomplete: 'off', autocorrect: 'off', spellcheck: 'false',
+      value: String(own?.name || item.base || '').slice(0, 60), 'aria-label': t('rec.nameShort'),
+    });
+    const rest = total - index - 1;
+    const applyRestBox = rest > 0 ? el('input', { type: 'checkbox' }) : null;
+    const okBtn = el('button', {
+      class: 'btn btn--primary', type: 'button', text: t('rec.assignOk'),
+      onclick: () => {
+        if (!selected) return;
+        done({ song: selected, voice, name: nameInput.value.trim(), applyRest: !!applyRestBox?.checked });
+      },
+    });
     const buttons = new Map();
 
     const select = (song) => {
@@ -16039,7 +16061,7 @@ function pickSongForRecordings(fileNames, songs, hints = []) {
         const title = await promptDialog({
           title: t('rec.assignNewTitle'),
           text: t('rec.connectsOnImport'),
-          value: search.value.trim() || suggestSongTitleFromFiles(fileNames),
+          value: search.value.trim() || suggestedTitle,
           placeholder: t('songs.titlePlaceholder'),
           okLabel: t('common.create'),
         });
@@ -16050,9 +16072,10 @@ function pickSongForRecordings(fileNames, songs, hints = []) {
           if (!song) {
             song = await createPlaceholderSong(title);
             sorted.unshift(song);
+            songs.push(song);
           }
-          // Angelegt und ausgewählt, aber noch nicht zugeordnet — die Stimme
-          // darunter soll man danach noch wählen können.
+          // Angelegt und ausgewählt, aber noch nicht zugeordnet — Stimme und
+          // Name darunter soll man danach noch ändern können.
           search.value = '';
           select(song);
           render();
@@ -16065,10 +16088,23 @@ function pickSongForRecordings(fileNames, songs, hints = []) {
       },
     });
 
-    const many = fileNames.length > 1;
+    // Woher der Vorschlag kommt: ein App-Export nennt seinen Song — steht der
+    // hier nicht in der Bibliothek, wird das gesagt statt still einen neuen
+    // anzulegen.
+    let origin = null;
+    if (own?.songTitle) {
+      origin = el('p', {
+        class: 'small muted rec-assign-origin',
+        text: t(ownMatch ? 'rec.assignFromApp' : 'rec.assignFromAppMissing').replace('{song}', own.songTitle),
+      });
+    }
+
     const box = el('div', { class: 'dialog rec-assign' },
-      el('h2', { text: t(many ? 'rec.assignTitleMany' : 'rec.assignTitleOne') }),
-      el('p', { class: 'small rec-assign-files', text: fileNamesPreview(fileNames) }),
+      el('h2', { text: t('rec.assignTitleOne') }),
+      el('p', { class: 'small rec-assign-files' },
+        item.file.name,
+        total > 1 ? el('span', { class: 'muted', text: ` · ${t('rec.assignProgress').replace('{i}', String(index + 1)).replace('{n}', String(total))}` }) : null),
+      origin,
       el('div', { class: 'rc-field' },
         el('span', { class: 'rc-field-label', text: t('rec.songLabel') }),
         searchBox,
@@ -16079,8 +16115,14 @@ function pickSongForRecordings(fileNames, songs, hints = []) {
           el('span', { text: t('rec.voiceLabel') }), ' ',
           el('span', { class: 'rc-field-optional', text: t('rec.optional') })),
         voices),
+      el('label', { class: 'rc-field' },
+        el('span', { class: 'rc-field-label', text: t('rec.nameShort') }),
+        nameInput),
+      applyRestBox ? el('label', { class: 'check-row rec-assign-rest' },
+        applyRestBox,
+        el('span', { text: tPlural(rest, 'rec.assignApplyRestOne', 'rec.assignApplyRestMany') })) : null,
       el('div', { class: 'dialog-actions' },
-        el('button', { class: 'btn', type: 'button', text: t('common.cancel'), onclick: () => done(null) }),
+        el('button', { class: 'btn', type: 'button', text: t(total > 1 ? 'rec.assignSkip' : 'common.cancel'), onclick: () => done(null) }),
         okBtn));
     render();
     const layer = el('div', { class: 'overlay overlay--top' }, box);
@@ -16147,7 +16189,8 @@ async function storeImportedRecording(item, song, report) {
     }
   }
 
-  const name = String((own?.name || item.base || 'REC').trim() || 'REC').slice(0, BACKUP_MAX_TITLE_LEN);
+  // item.name: im Import-Dialog geändert (leer = Vorschlag aus Export/Dateiname).
+  const name = String((item.name || own?.name || item.base || 'REC').trim() || 'REC').slice(0, BACKUP_MAX_TITLE_LEN);
   const createdAt = own?.dateIso
     ? `${own.dateIso}T00:00:00.000Z`
     : new Date(file.lastModified || Date.now()).toISOString();
@@ -16161,7 +16204,8 @@ async function storeImportedRecording(item, song, report) {
     songId: song.id,
     songTitle: song.title,
     name,
-    voice: own?.voice || item.voice || null,
+    // item.voice: im Import-Dialog gewählt (null = bewusst keine).
+    voice: item.voice !== undefined ? (item.voice || null) : (own?.voice || null),
     fileKey, mimeType, duration,
     size: blob.size,
     createdAt,
@@ -16196,51 +16240,38 @@ async function importRecordingFiles(allFiles) {
   }
   dlog('rec:import', { packages: packages.length, audio: audio.length, unsupported: report.unsupported.length });
 
-  const ownItems = [];
-  const foreign = [];
+  const items = [];
   for (const { file, ext } of audio) {
     try {
       const item = await inspectRecImportFile(file, ext);
       if (item.kind === 'notAudio') { report.failed++; continue; }
       if (item.kind === 'alac') { report.alac.push(file.name); continue; }
-      if (item.own?.songTitle) ownItems.push(item); else foreign.push(item);
+      items.push(item);
     } catch (err) {
       report.failed++;
       console.warn('[rec-import]', file.name, err);
     }
   }
 
-  const store = async (item, song) => {
+  // Jede Aufnahme mit Vorschlag bestätigen (pickSongForRecording) — auch
+  // App-Exporte: kommen sie von einem anderen Handy, heißt der Song dort oft
+  // anders, und früher legte das still einen zweiten Platzhalter an.
+  // „Für die übrigen übernehmen“ nimmt Song und Stimme für den Rest, der
+  // Name kommt dann aus Export bzw. Dateiname.
+  const songs = await DB.metaByType('song').catch(() => []);
+  let carry = null;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const picked = carry ? { ...carry, name: '' } : await pickSongForRecording(item, songs, { index: i, total: items.length });
+    if (!picked) { report.skipped++; continue; }
+    if (picked.applyRest) carry = { song: picked.song, voice: picked.voice };
+    item.voice = picked.voice;
+    item.name = picked.name;
     try {
-      await storeImportedRecording(item, song, report);
+      await storeImportedRecording(item, picked.song, report);
     } catch (err) {
       report.saveFailed.push(item.file.name);
       logAppError('REC-IMPORT', err);
-    }
-  };
-
-  // Eigene Exporte: Song per Titel, sonst als Platzhalter (dedupliziert über
-  // dieselbe hashId(normTitle) wie ein echter Import).
-  let songs = await DB.metaByType('song').catch(() => []);
-  for (const item of ownItems) {
-    let song = findSongByTitle(songs, item.own.songTitle);
-    if (!song) {
-      song = await createPlaceholderSong(item.own.songTitle);
-      songs.push(song);
-    }
-    await store(item, song);
-  }
-
-  if (foreign.length) {
-    songs = await DB.metaByType('song').catch(() => songs);
-    const picked = await pickSongForRecordings(foreign.map((i) => i.file.name), songs, foreign.map((i) => i.hint).filter(Boolean));
-    if (!picked) {
-      report.skipped += foreign.length;
-    } else {
-      for (const item of foreign) {
-        item.voice = picked.voice;
-        await store(item, picked.song);
-      }
     }
   }
 
@@ -20555,8 +20586,12 @@ async function backupSizeEstimate() {
   const songAudioBytes = songs.reduce((n, s) =>
     n + s.tracks.reduce((m, t) => m + (t.size || 0), 0)
       + (s.scores || []).reduce((m, sc) => m + (sc.size || 0), 0), 0) * 1.34;
+  // Eigene Noten-PDFs (own) gehen immer mit, auch ohne Song-Audio — sie
+  // liegen nirgends sonst (anders als die Song-Audiodateien in der Dropbox).
+  const ownScoreBytes = songs.reduce((n, s) =>
+    n + (s.scores || []).reduce((m, sc) => m + (sc.own ? (sc.size || 0) : 0), 0), 0) * 1.34;
   return {
-    textBytes,
+    textBytes: textBytes + ownScoreBytes,
     recAudioBytes, recCount: recordings.length,
     songAudioBytes, songCount: songs.length,
     trackCount: songs.reduce((n, s) => n + s.tracks.length, 0),
@@ -20601,10 +20636,10 @@ function recordingExportMeta(r, songTitle) {
  * "Song-Audiodateien"). Blob-Teilstücke wie metaWithAudioParts(); `null`,
  * wenn der Song weder Spuren noch Noten mit Datei hat.
  */
-async function songAudioEntryParts(s, reportProgress, dry = false) {
+async function songAudioEntryParts(s, reportProgress, dry = false, { ownScoresOnly = false } = {}) {
   const trackParts = [];
   let trackCount = 0, scoreCount = 0;
-  for (const t of s.tracks) {
+  for (const t of ownScoresOnly ? [] : s.tracks) {
     // Trockenlauf (backupFingerprint): statt des Tons nur Kennung und Größe.
     let base64 = `${t.fileKey}:${t.size || 0}`;
     if (!dry) {
@@ -20620,6 +20655,7 @@ async function songAudioEntryParts(s, reportProgress, dry = false) {
   }
   const scoreParts = [];
   for (const sc of s.scores || []) {
+    if (ownScoresOnly && !sc.own) continue;
     let base64 = `${sc.fileKey}:${sc.size || 0}`;
     if (!dry) {
       const rec = await DB.fileGet(sc.fileKey);
@@ -20925,11 +20961,15 @@ async function buildBackupParts(opts, onProgress, { sink = null, dry = false, ex
     }
   }
 
-  if (opts.songAudio) {
+  // Ohne „Stimmen und Noten (Audio)“ trotzdem die eigenen Noten-PDFs (own):
+  // dieselben songAudio-Einträge, nur ohne Spuren und importierte Noten.
+  // restoreBackup() ergänzt solche PDFs auch bei Songs, die schon Spuren haben.
+  const ownScoresOnly = !opts.songAudio;
+  if (opts.songAudio || songs.some((s) => (s.scores || []).some((sc) => sc.own))) {
     await emit(',"songAudio":[');
     let firstSong = true, trackCount = 0, scoreCount = 0;
     for (const s of songs) {
-      const entry = await songAudioEntryParts(s, reportProgress, dry);
+      const entry = await songAudioEntryParts(s, reportProgress, dry, { ownScoresOnly });
       if (!entry) continue;
       if (!firstSong) await emit(',');
       firstSong = false;
@@ -21104,6 +21144,7 @@ $('#btn-backup-export').addEventListener('click', async () => {
     if (opts.playlists) parts.push(tPlural(counts.playlists, 'count.playlistOne', 'count.playlistMany'));
     if (opts.recordings) parts.push(tPlural(counts.recordings, 'count.recOne', 'count.recMany'));
     if (opts.songAudio) parts.push(t('backup.createdSongAudio').replace('{tracks}', tPlural(counts.songAudioTracks, 'count.trackOne', 'count.trackMany')));
+    else if (counts.songScores) parts.push(tPlural(counts.songScores, 'backup.createdOwnScoresOne', 'backup.createdOwnScoresMany'));
     banner(t('backup.created').replace('{size}', fmtBytes(file.size)).replace('{parts}', parts.join(', ')), { kind: 'ok' });
   } catch (err) {
     progress?.close();
@@ -21712,7 +21753,9 @@ async function restoreFromBackupDir() {
       // Umfang wie in der eingespielten Datei: mit Song-Audio nur, wenn sie
       // welches hatte. Die erste neue Sicherung schreibt der nächste
       // Prüflauf von selbst — gleich danach wäre sie nur eine Kopie.
-      await adoptAutoBackupDir(dir, { ...AUTO_BACKUP_DEFAULT_SCOPE, songAudio: Array.isArray(data?.songAudio) && data.songAudio.length > 0 });
+      // Eigene Noten-PDFs stehen auch ohne Song-Audio in songAudio — zählt
+      // nur, wenn wirklich Spuren drin waren.
+      await adoptAutoBackupDir(dir, { ...AUTO_BACKUP_DEFAULT_SCOPE, songAudio: Array.isArray(data?.songAudio) && data.songAudio.some((x) => x?.tracks?.length) });
       renderAutoBackupUi();
     }
   }
@@ -22208,6 +22251,9 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
   const recordingsIn = Array.isArray(data.recordings) ? data.recordings : [];
   const recChainsIn = Array.isArray(data.recChains) ? data.recChains : [];
   const songAudioIn = Array.isArray(data.songAudio) ? data.songAudio : [];
+  // Einträge nur mit eigenen Noten-PDFs (ohne Spuren) zählen nicht als „Audio“.
+  const songAudioWithTracks = songAudioIn.filter((x) => Array.isArray(x?.tracks) && x.tracks.length).length;
+  const ownScoresIn = songAudioIn.reduce((n, x) => n + (Array.isArray(x?.scores) ? x.scores.filter((sc) => sc?.own === true).length : 0), 0);
   const songMetaIn = Array.isArray(data.songs) ? data.songs : [];
   const matched = loops.filter((l) => findSongByTitle(songs, l.songTitle)).length;
 
@@ -22240,7 +22286,8 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
         .replace('{lyrics}', tPlural(lyricsNotes.length, 'count.lyricsOne', 'count.lyricsMany'))
         .replace('{playlists}', tPlural(playlists.length, 'count.playlistOne', 'count.playlistMany'))
         .replace('{recs}', recordingsIn.length ? t('backup.restoreConfirmRecs').replace('{recs}', tPlural(recordingsIn.length, 'count.recOne', 'count.recMany')) : '')
-        .replace('{audio}', songAudioIn.length ? t('backup.restoreConfirmAudio').replace('{songs}', tPlural(songAudioIn.length, 'common.songOne', 'common.songMany')) : '')
+        .replace('{audio}', (songAudioWithTracks ? t('backup.restoreConfirmAudio').replace('{songs}', tPlural(songAudioWithTracks, 'common.songOne', 'common.songMany')) : '')
+          + (!songAudioWithTracks && ownScoresIn ? t('backup.restoreConfirmOwnScores').replace('{scores}', tPlural(ownScoresIn, 'backup.createdOwnScoresOne', 'backup.createdOwnScoresMany')) : ''))
         + ' '
         + t('backup.restoreConfirmMatched').replace('{matched}', matched).replace('{unmatched}', loops.length - matched)
         + (isPlainObject(data.practice) ? ` ${t('backup.restoreConfirmPractice')}` : ''),
@@ -22301,9 +22348,15 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
         // darf diese Sicherung noch mit Audio befüllen. Hat er dagegen schon
         // eigene Spuren oder Noten, bleibt es beim normalen ZIP-Import, der
         // gezielt ersetzen/ergänzen kann (siehe Kommentar oben).
+        // Eigene Noten-PDFs (own) ergänzen auch einen solchen Song — sie
+        // kommen über keinen Import zurück. Dann nur sie, keine Spuren.
+        let ownScoresOnly = false;
         if (existingSong && (existingSong.tracks.length || existingSong.scores.length)) {
-          songsSkipped++;
-          continue;
+          if (!(s.scores || []).some((sc) => sc?.own === true)) {
+            songsSkipped++;
+            continue;
+          }
+          ownScoresOnly = true;
         }
 
         const title = s.title.trim();
@@ -22333,7 +22386,7 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
         }
         let songGotContent = false;
 
-        for (const t of s.tracks || []) {
+        for (const t of ownScoresOnly ? [] : s.tracks || []) {
           if (!t.audioBase64) continue;
           if (t.fileName && (typeof t.fileName !== 'string' || t.fileName.length > BACKUP_MAX_FILENAME_LEN)) continue;
           const voice = VOICE_ORDER.includes(t.voice) ? t.voice : 'OTHER';
@@ -22363,12 +22416,15 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
         // ("Song-Audiodateien", siehe buildBackupParts), separat gespeichert.
         for (const sc of s.scores || []) {
           if (!sc.audioBase64) continue;
+          if (ownScoresOnly && sc.own !== true) continue;
           if (sc.fileName && (typeof sc.fileName !== 'string' || sc.fileName.length > BACKUP_MAX_FILENAME_LEN)) continue;
           const base64 = await resolveAudioBase64(sc.audioBase64);
           const blob = base64ToBlob(base64, 'application/pdf');
           if (!(await validateImportedMediaBlob(blob, 'pdf'))) { discardedScores++; continue; }
-          const fileKey = newFileKey();
           const fileName = sc.fileName || 'Noten.pdf';
+          // Dieselbe eigene PDF schon da (Sicherung zweimal eingespielt)? Nicht doppeln.
+          if (sc.own === true && song.scores.some((x) => x.own && x.fileName === fileName && x.size === blob.size)) continue;
+          const fileKey = newFileKey();
           batch.files.push(await fileRecord(fileKey, blob, fileName));
           writtenFileKeys.push(fileKey);
           batch.bytes += blob.size;
@@ -22386,7 +22442,7 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
         // eintragen, sonst gäbe es ihn doppelt.
         if (songGotContent) {
           if (!existingSong) songs.push(song);
-          songsCreated++;
+          if (!ownScoresOnly) songsCreated++;
           if (song.lyrics && !hadLyrics) lyricsFilled++;
         }
       }
