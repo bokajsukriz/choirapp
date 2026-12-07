@@ -681,6 +681,7 @@ function editRecordingDialog(recording) {
     let selected = recording.voice || null;
     const voiceOptions = [
       { value: null, label: t('rec.voiceNone') },
+      { value: 'FULL', label: voiceName('FULL') },
       { value: 'SOP', label: voiceName('SOP') },
       { value: 'ALT', label: voiceName('ALT') },
       { value: 'TEN', label: voiceName('TEN') },
@@ -1302,6 +1303,7 @@ const DEFAULT_SETTINGS = {
   toolSolfa: null,          // 'syllables' (do re mi) | 'numbers' (1 2 3) für alle Übe-Tools; null = noch nicht global gewählt (dann gilt der Stand im Tool)
   defaultImportScope: 'mine', // 'mine' | 'full' | 'all' (siehe Auswahlmaske, M1)
   lyricsFontSize: 17,
+  lyricsAlign: null,          // 'left' | 'center' | 'right' für Liedtext; null = wie das Design (Konfetti zentriert, Serious links) — siehe applyLyricsAlign
   lastBackupAt: null,
   repeatMode: 'next',         // 'song' | 'next' (frühere 'off'-Sicherungen zählen als 'next')
   lastVoice: null,            // zuletzt bewusst gewählte Stimme
@@ -1589,10 +1591,37 @@ function seriousAccentById(id) {
  * Serious-Fall kommen Akzentwerte aus SERIOUS_ACCENTS. `accentColor` selbst
  * wird nie angefasst — beim Zurückschalten ist die Konfetti-Farbe unverändert.
  */
+const LYRICS_ALIGNS = ['left', 'center', 'right'];
+
+/** Ausrichtung ohne eigene Wahl: so, wie das Design den Liedtext setzt. */
+function defaultLyricsAlign() {
+  return settings.design === 'serious' ? 'left' : 'center';
+}
+
+/**
+ * Liedtext-Ausrichtung (Einstellungen → Player) als data-lyrics-align an
+ * <html> — die CSS-Regeln dazu stehen hinter denen des Designs und gelten für
+ * den Lyrics-Reiter und den Editor des Liedtexts. Global, nicht je Song. Die
+ * Textanzeige für andere bleibt bewusst zentriert.
+ */
+function applyLyricsAlign() {
+  const root = document.documentElement;
+  if (LYRICS_ALIGNS.includes(settings.lyricsAlign)) root.dataset.lyricsAlign = settings.lyricsAlign;
+  else delete root.dataset.lyricsAlign;
+}
+
+function renderLyricsAlignPicker() {
+  const current = LYRICS_ALIGNS.includes(settings.lyricsAlign) ? settings.lyricsAlign : defaultLyricsAlign();
+  for (const btn of $$('#lyrics-align-picker .player-tab')) {
+    btn.setAttribute('aria-pressed', btn.dataset.align === current ? 'true' : 'false');
+  }
+}
+
 function applyDesign() {
   const root = document.documentElement;
   const serious = settings.design === 'serious';
   root.dataset.design = serious ? 'serious' : 'konfetti';
+  applyLyricsAlign();
   const sc = ['--sc-accent-tint', '--sc-accent-tint-2', '--sc-accent-dark'];
   if (serious) {
     const ac = seriousAccentById(settings.seriousAccent);
@@ -1766,6 +1795,8 @@ async function loadSettings() {
 /** Nebenwirkungen eines Settings-Patches auf die schon sichtbare Oberfläche — unabhängig davon, ob der Patch am Ende auch gespeichert werden konnte. */
 function applySettingsSideEffects(patch) {
   if ('accentColor' in patch || 'design' in patch || 'seriousAccent' in patch) applyDesign();
+  if ('lyricsAlign' in patch) applyLyricsAlign();
+  if ('lyricsAlign' in patch || 'design' in patch) renderLyricsAlignPicker();
   if ('language' in patch) {
     applyTranslations();
     updateMetronomeFab(); // dynamisches aria-label (mit BPM)
@@ -2380,6 +2411,7 @@ async function renderPlayerEmpty() {
   const listEl = $('#player-empty-list');
   let songs = [];
   try { songs = await DB.songsForDisplay(); } catch { songs = []; }
+  const recSongIds = await recSongIdSet();
   if (run !== playerEmptyRun || playerSong) return;
   songs = [...songs].sort((a, b) => collator.compare(a.title || '', b.title || ''));
   listEl.textContent = '';
@@ -2396,9 +2428,7 @@ async function renderPlayerEmpty() {
       },
         el('div', { class: 'song-line', style: 'flex:1; min-width:0' },
           el('strong', { text: displayTitle(song) || t('songs.untitled') }),
-          song.tracks.length
-            ? renderVoicePills(song.tracks)
-            : el('span', { class: 'placeholder-badge', role: 'img', 'aria-label': t('songs.placeholderBadge'), title: t('songs.placeholderBadge') }, iconUnavailable()),
+          songStatusBadge(song, recSongIds),
         ))));
   }
 }
@@ -2544,6 +2574,35 @@ function iconUnavailable() {
   return svg;
 }
 
+/** Mikrofon in Linie — dasselbe Zeichen wie der REC-Reiter, ohne Farbe. */
+function iconRecOnly() {
+  const svg = iconUnavailable();
+  svg.setAttribute('stroke-width', '1.8');
+  svg.innerHTML = '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v4"/><path d="M9 22h6"/>';
+  return svg;
+}
+
+/**
+ * Rechte Seite einer Songzeile: Stimm-Pills, wenn der Song importierte Spuren
+ * hat; sonst ein einfarbiges Zeichen — Mikrofon, wenn es wenigstens eigene
+ * Aufnahmen (RECs) gibt, sonst das durchgestrichene „noch keine Aufnahme“.
+ * `recSongIds`: Set der songIds mit mindestens einem REC (recSongIdSet()).
+ */
+function songStatusBadge(song, recSongIds) {
+  if (song.tracks?.length) return renderVoicePills(song.tracks);
+  const recOnly = !!recSongIds?.has(song.id);
+  const label = t(recOnly ? 'songs.recOnlyBadge' : 'songs.placeholderBadge');
+  return el('span', {
+    class: `placeholder-badge${recOnly ? ' placeholder-badge--rec' : ''}`, role: 'img', 'aria-label': label, title: label,
+  }, recOnly ? iconRecOnly() : iconUnavailable());
+}
+
+/** songIds, zu denen mindestens ein REC gespeichert ist. */
+async function recSongIdSet() {
+  const recordings = await DB.metaByType('recording').catch(() => []);
+  return new Set(recordings.map((r) => r.songId).filter(Boolean));
+}
+
 /**
  * Baut den Stimm-Pill-Stapel für einen Song — geteilt zwischen Songliste und
  * Player-Kopf, damit beide gleich aussehen und sich gleich verhalten.
@@ -2641,6 +2700,8 @@ async function renderSongs() {
       el('p', { class: 'small', text: t('msg.songListFailed') })));
     return;
   }
+  // Songs ohne Spur zeigen, ob es wenigstens eigene RECs gibt (songStatusBadge).
+  const recSongIds = await recSongIdSet();
   if (run.stale) return;
 
   // Hängt nicht an der Songliste, sondern am Datum der letzten Sicherung.
@@ -2649,7 +2710,10 @@ async function renderSongs() {
   // Serious Cartoonist kennt keine Sammelordner-Filterleiste: ein aus Konfetti
   // übrig gebliebener Filter bliebe sonst unsichtbar aktiv.
   if (document.documentElement.dataset.design === 'serious') songFilter = null;
-  const signature = `${songCacheStamp}\u0000${songQuery}\u0000${songFilter}`;
+  // Nur die Platzhalter-Songs mit REC zählen für die Anzeige — ein neuer
+  // REC-Import ändert songCacheStamp nicht, das Zeichen aber schon.
+  const recOnlyIds = songs.filter((sg) => !sg.tracks.length && recSongIds.has(sg.id)).map((sg) => sg.id).join(',');
+  const signature = `${songCacheStamp}\u0000${songQuery}\u0000${songFilter}\u0000${recOnlyIds}`;
   if (signature === songsRenderSignature && host.firstChild) return;
   songsRenderSignature = signature;
 
@@ -2773,9 +2837,7 @@ async function renderSongs() {
       },
         el('div', { class: 'song-line', style: 'flex:1; min-width:0' },
           el('strong', { text: displayTitle(song) || t('songs.untitled') }),
-          song.tracks.length
-            ? renderVoicePills(song.tracks)
-            : el('span', { class: 'placeholder-badge', role: 'img', 'aria-label': t('songs.placeholderBadge'), title: t('songs.placeholderBadge') }, iconUnavailable()),
+          songStatusBadge(song, recSongIds),
         ),
       )
     ));
@@ -3280,6 +3342,7 @@ function initSettingsAccordion() {
 async function renderSettings() {
   initSettingsAccordion();
   renderDefaultTabPicker();
+  renderLyricsAlignPicker();
   renderLanguagePicker();
   renderDesignPicker();
   renderAccentPicker();
@@ -4762,6 +4825,15 @@ $('#channel-mode').addEventListener('change', async (e) => {
     await rebuildAudioGraph('channel-mode');
   }
   renderNormalization();
+});
+
+$$('#lyrics-align-picker .player-tab').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    // Die Ausrichtung, die das Design ohnehin hat, wird nicht gespeichert —
+    // so folgt sie weiter dem Design, falls man es später wechselt.
+    const value = btn.dataset.align === defaultLyricsAlign() ? null : btn.dataset.align;
+    await saveSettings({ lyricsAlign: value });
+  });
 });
 
 $$('#default-tab-picker .player-tab').forEach((btn) => {
@@ -8916,7 +8988,7 @@ function remoteFileStatus(stored, entry, size) {
 function markDropboxExtras(song) {
   song.extras = [];
   for (const pdf of song.pdfEntries) {
-    const stored = song.existing ? (song.existing.scores || []).find((sc) => sc.fileName === pdf.name) : null;
+    const stored = song.existing ? (song.existing.scores || []).find((sc) => sc.fileName === pdf.name && !sc.own) : null;
     pdf.status = song.existing ? remoteFileStatus(stored, pdf, pdf.size) : 'new';
     if (song.existing && pdf.status !== 'same') {
       song.extras.push({ kind: 'score', entry: pdf, status: pdf.status, size: pdf.size, checked: false });
@@ -10105,7 +10177,8 @@ async function runImport() {
             // Vollständig lesen, bevor Referenzen oder Löschungen vorgemerkt
             // werden. Ein Lesefehler lässt damit das alte Notenblatt intakt.
             const fileRec = await fileRecord(fileKey, blob, pdf.name);
-            const existing = song.scores.find((sc) => sc.fileName === pdf.name);
+            // Eigene PDFs (own) ersetzt ein Import nie, auch bei gleichem Namen.
+            const existing = song.scores.find((sc) => sc.fileName === pdf.name && !sc.own);
             let score = existing;
             if (existing) {
               batch.obsolete.push(existing.fileKey);
@@ -14066,7 +14139,8 @@ async function onRecorderTailClick() {
 $('#btn-recorder-tail').addEventListener('click', onRecorderTailClick);
 $('#btn-rec-tail').addEventListener('click', onRecorderTailClick);
 
-const REC_VOICE_CHOICES = ['SOP', 'ALT', 'TEN', 'BASS', 'LEAD', null];
+// FULL: Mitschnitte des ganzen Chors („aus der Mitte des Raums“).
+const REC_VOICE_CHOICES = ['FULL', 'SOP', 'ALT', 'TEN', 'BASS', 'LEAD', null];
 
 /** Stimme im Recorder als Segmentgruppe — ein Tipp statt Dialog. */
 function renderRecorderVoices() {
@@ -14336,6 +14410,7 @@ async function pickRecordingVoice(current) {
       : t('rec.assignVoiceHint'),
     options: [
       { value: 'NONE', label: t('rec.voiceNoneSpecific'), primary: true },
+      { value: 'FULL', label: voiceName('FULL') },
       { value: 'SOP', label: voiceName('SOP') },
       { value: 'ALT', label: voiceName('ALT') },
       { value: 'TEN', label: voiceName('TEN') },
@@ -15883,11 +15958,15 @@ async function inspectRecImportFile(file, ext) {
 
 /**
  * „Zu welchem Song gehören diese Aufnahmen?" — ein Dialog für alle fremden
- * Dateien einer Auswahl. Songliste mit Suchfeld (Overlay + mountModal wie
- * lrclibPickDialog()); der beste Treffer (bestSongMatchForFiles) steht oben
- * und ist vorausgewählt, ohne Treffer ist nichts gewählt. „Neuer Song …"
- * legt einen Platzhalter an (createPlaceholderSong()).
- * → der gewählte Song oder null bei Abbruch.
+ * Dateien einer Auswahl, aufgebaut wie das „Speichern unter"-Blatt des
+ * Recorders (rc-field: Song mit Suchfeld, darunter die Stimme als dieselben
+ * farbigen Pills wie renderRecorderVoices()). Der beste Treffer
+ * (bestSongMatchForFiles) steht oben und ist vorausgewählt, ohne Treffer ist
+ * nichts gewählt. „Neuer Song …" legt einen Platzhalter an
+ * (createPlaceholderSong()) und wählt ihn aus — die Stimme bleibt dabei
+ * stehen. Die Stimme ist vorbelegt, wenn detectVoice() für alle Dateinamen
+ * dieselbe erkennt („… Alt.m4a"), sonst „Keine"; sie gilt für alle Dateien.
+ * → `{ song, voice }` oder null bei Abbruch.
  */
 function pickSongForRecordings(fileNames, songs, hints = []) {
   return new Promise((resolve) => {
@@ -15895,14 +15974,18 @@ function pickSongForRecordings(fileNames, songs, hints = []) {
     const best = bestSongMatchForFiles([...fileNames, ...hints], sorted);
     let selected = best;
     let creating = false;
-    const done = (song) => { layer.remove(); resolve(song); };
+    let voice = guessVoiceForFiles(fileNames);
+    const done = (result) => { layer.remove(); resolve(result); };
 
     const search = el('input', {
-      type: 'text', placeholder: t('rec.assignSearch'), 'aria-label': t('rec.assignSearch'),
-      autocomplete: 'off', enterkeyhint: 'search',
+      type: 'search', inputmode: 'search', placeholder: t('rec.assignSearch'), 'aria-label': t('rec.assignSearch'),
+      autocomplete: 'off', autocorrect: 'off', spellcheck: 'false', enterkeyhint: 'search',
     });
+    const searchBox = el('div', { class: 'rc-search' });
+    searchBox.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>';
+    searchBox.append(search);
     const list = el('div', { class: 'song-pick-list rc-song-list rec-assign-list', role: 'group', 'aria-label': t('rec.assignListAria') });
-    const okBtn = el('button', { class: 'btn btn--primary', type: 'button', text: t('rec.assignOk'), onclick: () => { if (selected) done(selected); } });
+    const okBtn = el('button', { class: 'btn btn--primary', type: 'button', text: t('rec.assignOk'), onclick: () => { if (selected) done({ song: selected, voice }); } });
     const buttons = new Map();
 
     const select = (song) => {
@@ -15928,12 +16011,26 @@ function pickSongForRecordings(fileNames, songs, hints = []) {
         return btn;
       }));
       if (!visible.length) {
-        list.append(el('p', { class: 'small muted', style: 'margin:0', text: t(songs.length ? 'rec.assignNoMatch' : 'rec.assignNoSongs') }));
+        list.append(el('p', { class: 'small muted', style: 'margin:0', text: t(sorted.length ? 'rec.assignNoMatch' : 'rec.assignNoSongs') }));
       }
       select(selected);
     };
     search.addEventListener('input', render);
     search.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
+
+    const voiceLabelId = `rec-assign-voice-${Date.now().toString(36)}`;
+    const voices = el('div', { class: 'chip-grid chip-grid--lg voice-pill-picker rc-voices', role: 'group', 'aria-labelledby': voiceLabelId });
+    const renderVoices = () => {
+      voices.replaceChildren(...REC_VOICE_CHOICES.map((v) => {
+        const btn = el('button', {
+          class: 'chip chip--voice', type: 'button', 'aria-pressed': voice === v ? 'true' : 'false',
+          onclick: () => { voice = v; renderVoices(); },
+        }, v ? voiceName(v) : t('rec.voiceNone'));
+        btn.style.setProperty('--voice-c', v ? (VOICE_COLOR[v] || VOICE_COLOR.OTHER) : 'var(--muted)');
+        return btn;
+      }));
+    };
+    renderVoices();
 
     const newBtn = el('button', {
       class: 'btn btn--block', type: 'button', text: t('rec.assignNewSong'),
@@ -15949,21 +16046,39 @@ function pickSongForRecordings(fileNames, songs, hints = []) {
         if (!title || !normalizeTitle(title)) return;
         creating = true;
         try {
-          done(findSongByTitle(songs, title) || await createPlaceholderSong(title));
+          let song = findSongByTitle(sorted, title);
+          if (!song) {
+            song = await createPlaceholderSong(title);
+            sorted.unshift(song);
+          }
+          // Angelegt und ausgewählt, aber noch nicht zugeordnet — die Stimme
+          // darunter soll man danach noch wählen können.
+          search.value = '';
+          select(song);
+          render();
+          buttons.get(song)?.focus();
         } catch (err) {
-          creating = false;
           bannerError(t('rec.assignNewFailed'), 'REC-IMPORT', err);
+        } finally {
+          creating = false;
         }
       },
     });
 
     const many = fileNames.length > 1;
-    const box = el('div', { class: 'dialog' },
+    const box = el('div', { class: 'dialog rec-assign' },
       el('h2', { text: t(many ? 'rec.assignTitleMany' : 'rec.assignTitleOne') }),
       el('p', { class: 'small rec-assign-files', text: fileNamesPreview(fileNames) }),
-      search,
-      list,
-      newBtn,
+      el('div', { class: 'rc-field' },
+        el('span', { class: 'rc-field-label', text: t('rec.songLabel') }),
+        searchBox,
+        list,
+        newBtn),
+      el('div', { class: 'rc-field' },
+        el('span', { class: 'rc-field-label', id: voiceLabelId },
+          el('span', { text: t('rec.voiceLabel') }), ' ',
+          el('span', { class: 'rc-field-optional', text: t('rec.optional') })),
+        voices),
       el('div', { class: 'dialog-actions' },
         el('button', { class: 'btn', type: 'button', text: t('common.cancel'), onclick: () => done(null) }),
         okBtn));
@@ -15973,6 +16088,17 @@ function pickSongForRecordings(fileNames, songs, hints = []) {
     // Fokus nicht ins Suchfeld — auf dem Handy würde die Tastatur die Liste verdecken.
     mountModal(layer, { onEscape: () => done(null), initialFocus: (selected && buttons.get(selected)) || list.querySelector('button') || newBtn });
   });
+}
+
+/**
+ * Stimme, die detectVoice() für ALLE Dateinamen gleich erkennt („Probe Alt.m4a",
+ * „… full.mp3") — sonst null („Keine"). Nur Stimmen aus REC_VOICE_CHOICES.
+ */
+function guessVoiceForFiles(fileNames) {
+  const found = new Set(fileNames.map((n) => detectVoice(String(n), '').voice || null));
+  if (found.size !== 1) return null;
+  const [voice] = found;
+  return REC_VOICE_CHOICES.includes(voice) ? voice : null;
 }
 
 /**
@@ -16035,7 +16161,7 @@ async function storeImportedRecording(item, song, report) {
     songId: song.id,
     songTitle: song.title,
     name,
-    voice: own?.voice || null,
+    voice: own?.voice || item.voice || null,
     fileKey, mimeType, duration,
     size: blob.size,
     createdAt,
@@ -16107,11 +16233,14 @@ async function importRecordingFiles(allFiles) {
 
   if (foreign.length) {
     songs = await DB.metaByType('song').catch(() => songs);
-    const song = await pickSongForRecordings(foreign.map((i) => i.file.name), songs, foreign.map((i) => i.hint).filter(Boolean));
-    if (!song) {
+    const picked = await pickSongForRecordings(foreign.map((i) => i.file.name), songs, foreign.map((i) => i.hint).filter(Boolean));
+    if (!picked) {
       report.skipped += foreign.length;
     } else {
-      for (const item of foreign) await store(item, song);
+      for (const item of foreign) {
+        item.voice = picked.voice;
+        await store(item, picked.song);
+      }
     }
   }
 
@@ -17185,12 +17314,71 @@ mdEditorArea.addEventListener('input', () => {
   mdEditorUpdateEmpty();
   scheduleEditorDraft();
 });
-// Einfügen und Ablegen nur als reiner Text — fremdes HTML kommt nie hinein.
+/**
+ * Zwischenablage-HTML → Markdown der erlaubten Teilmenge (fett, kursiv,
+ * unterstrichen, Listen, Zeilen). Das HTML wird nur in einem inerten
+ * DOMParser-Dokument gelesen (keine Skripte, keine Ladevorgänge) und nie
+ * selbst eingefügt; serializeMdEditor() nimmt davon ausschließlich Text und
+ * die bekannten Auszeichnungen, alles andere (Links, Farben, Schriften,
+ * Bilder) fällt weg. Leerraum wird wie beim Anzeigen von HTML
+ * zusammengefasst — Zeilenumbrüche im HTML-Quelltext sind keine Zeilen —,
+ * außer in <pre> und bei white-space: pre*. → '' wenn nichts Lesbares drin ist.
+ */
+function clipboardHtmlToMarkdown(html) {
+  const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+  const body = doc.body;
+  if (!body) return '';
+  const keepsNewlines = (node) => {
+    for (let n = node.parentElement; n && n !== body.parentElement; n = n.parentElement) {
+      if (n.tagName === 'PRE' || /^pre/.test(n.style?.whiteSpace || '')) return true;
+    }
+    return false;
+  };
+  const isBlock = (n) => n?.nodeType === Node.ELEMENT_NODE && (MD_BLOCK_TAGS.has(n.tagName.toLowerCase()) || n.tagName === 'BR');
+  const walker = doc.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  const texts = [];
+  while (walker.nextNode()) texts.push(walker.currentNode);
+  for (const node of texts) {
+    if (keepsNewlines(node)) continue;
+    node.data = node.data.replace(/[ \t\n\r\f]+/g, ' ');
+    // Reiner Leerraum zwischen Blöcken (Einrückung im Quelltext) ergäbe sonst
+    // eine eigene Zeile mit einem Leerzeichen.
+    if (node.data === ' ') {
+      const prev = node.previousSibling;
+      const next = node.nextSibling;
+      if (!prev || !next || isBlock(prev) || isBlock(next)) node.remove();
+    }
+  }
+  const lines = serializeMdEditor(body).split('\n');
+  // Ränder jeder Zeile glätten (Leerzeichen aus dem zusammengefassten
+  // Quelltext) und Leerzeilen an Anfang und Ende weglassen.
+  const trimmed = lines.map((line) => line.replace(/^ +| +$/g, ''));
+  while (trimmed.length && !trimmed[0]) trimmed.shift();
+  const md = mdTrimTrailingLines(trimmed.join('\n'));
+  return md.trim() ? md : '';
+}
+
+// Einfügen: formatierter Text (Google Docs, Word, Notizen, andere Webseiten,
+// die App selbst) behält fett/kursiv/unterstrichen und Listen — umgewandelt
+// über clipboardHtmlToMarkdown() und wieder aufgebaut mit renderMarkdown(),
+// also nur mit den Elementen, die der Editor ohnehin kennt. Fremdes HTML kommt
+// nie hinein. Ohne HTML in der Zwischenablage als reiner Text wie bisher.
 mdEditorArea.addEventListener('paste', (e) => {
   e.preventDefault();
+  const html = e.clipboardData?.getData('text/html') || '';
+  const md = html ? clipboardHtmlToMarkdown(html) : '';
+  if (md) {
+    const host = document.createElement('div');
+    host.append(renderMarkdown(md));
+    // Eine einzelne Zeile ohne Liste inline einfügen — als <div> würde sie
+    // die Zeile, in der der Cursor steht, auseinanderreißen.
+    const only = host.childElementCount === 1 && host.firstElementChild.tagName === 'DIV' ? host.firstElementChild : null;
+    if (document.execCommand('insertHTML', false, only ? only.innerHTML : host.innerHTML)) return;
+  }
   const text = e.clipboardData?.getData('text/plain') || '';
   if (text) document.execCommand('insertText', false, text.replace(/\r\n?/g, '\n'));
 });
+// Ablegen (Drag & Drop) weiter nur als reiner Text.
 mdEditorArea.addEventListener('drop', (e) => {
   e.preventDefault();
   const text = e.dataTransfer?.getData('text/plain') || '';
@@ -17568,15 +17756,30 @@ async function renderPlayerExtras() {
   const list = $('#scores-list');
   list.textContent = '';
   const scores = playerSong?.scores || [];
-  $('#btn-scores-hint').hidden = scores.length === 0;
-  $('#scores-hint-count').textContent = scores.length === 1
-    ? t('scores.hintCountOne') : t('scores.hintCountMany').replace('{n}', String(scores.length));
+  // Immer sichtbar, sobald ein Song offen ist: ohne Noten als „Noten
+  // hinzufügen“ für eigene PDFs (siehe addOwnScores).
+  $('#btn-scores-hint').hidden = !playerSong;
+  $('#btn-scores-hint').classList.toggle('is-empty', scores.length === 0);
+  $('#scores-hint-label').textContent = t(scores.length ? 'scores.hintLabel' : 'scores.addLabel');
+  $('#scores-hint-count').textContent = !scores.length ? t('scores.addHint')
+    : scores.length === 1 ? t('scores.hintCountOne') : t('scores.hintCountMany').replace('{n}', String(scores.length));
   scoresPreviewLoaded = false;
 
   for (const score of scores) {
     const row = el('div', { class: 'score-item', 'data-file-key': score.fileKey });
     const head = el('div', { class: 'score-item-head' });
     head.append(iconPdf(), el('span', { class: 'grow', text: score.fileName }));
+    if (score.own) {
+      // Eigene PDFs lassen sich wieder entfernen; der Knopf sitzt am Ende der
+      // Kopfzeile, die Öffnen/Teilen-Knöpfe kommen erst mit der Vorschau davor.
+      const del = el('button', {
+        class: 'btn score-delete', type: 'button', 'aria-label': t('scores.deleteAria'), title: t('scores.deleteAria'),
+        style: 'padding:8px 10px; min-height:38px',
+        onclick: (e) => { e.stopPropagation(); deleteOwnScore(score.fileKey); },
+      });
+      del.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>';
+      head.append(del);
+    }
     row.append(head);
     list.append(row);
   }
@@ -17622,14 +17825,16 @@ async function loadScorePreviews() {
       // GrapheneOS) zeigen die eingebettete Vorschau leer, öffnen die Datei
       // aber ganz normal in einem eigenen Tab. Deshalb gibt es diesen Knopf
       // immer — nicht erst, wenn die Vorschau sichtbar bleibt.
-      head.append(el('button', {
+      const delBtn = head.querySelector('.score-delete');
+      const append = (node) => (delBtn ? head.insertBefore(node, delBtn) : head.append(node));
+      append(el('button', {
         class: 'btn', type: 'button', text: t('common.open'),
         style: 'padding:8px 14px; min-height:38px',
         onclick: (e) => { e.stopPropagation(); window.open(url, '_blank', 'noopener'); },
       }));
 
       if (navigator.canShare?.({ files: [file] })) {
-        head.append(el('button', {
+        append(el('button', {
           class: 'btn', type: 'button', text: t('common.share'),
           style: 'padding:8px 14px; min-height:38px',
           onclick: (e) => {
@@ -17644,7 +17849,7 @@ async function loadScorePreviews() {
           style: 'padding:8px 14px; min-height:38px',
           onclick: (e) => e.stopPropagation(),
         });
-        head.append(dl);
+        append(dl);
       }
 
       // Kein `sandbox`-Attribut: geprüft (Chromium 141, headless) — schon ein
@@ -17696,8 +17901,102 @@ function closeScoresModal() {
   closeModal($('#scores-modal'));
 }
 
-$('#btn-scores-hint').addEventListener('click', openScoresModal);
+// Ohne Noten heißt der Knopf „Noten hinzufügen“ und öffnet gleich die Dateiauswahl.
+$('#btn-scores-hint').addEventListener('click', () => { if (playerSong?.scores?.length) openScoresModal(); else pickOwnScores(); });
 $('#scores-modal-close').addEventListener('click', closeScoresModal);
+
+/* ---------- Eigene Noten-PDFs ------------------------------------------------
+   Neben den importierten Noten (ZIP/Ordner/Dropbox, siehe runImport) kann man
+   selbst PDFs an einen Song hängen: „Noten hinzufügen“ im Notes-Reiter bzw.
+   „PDF hinzufügen“ im Noten-Fenster. Sie liegen wie importierte in
+   song.scores, tragen aber `own: true` — daran erkennen Import und
+   Dropbox-Abgleich, dass sie sie nicht ersetzen dürfen, und nur eigene lassen
+   sich im Noten-Fenster wieder löschen (importierte kämen beim nächsten
+   Abgleich ohnehin zurück). */
+
+/** Dateiname, der in `scores` noch nicht vorkommt: „Noten.pdf“ → „Noten (2).pdf“. */
+function uniqueScoreFileName(name, scores) {
+  const taken = new Set((scores || []).map((sc) => sc.fileName));
+  if (!taken.has(name)) return name;
+  const dot = name.lastIndexOf('.');
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  for (let i = 2; ; i++) {
+    const candidate = `${base} (${i})${ext}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
+
+/** Nach einer Änderung: Player-Song, Notes-Reiter und offenes Noten-Fenster nachziehen. */
+function applyScoresChange(song) {
+  if (!playerSong || playerSong.id !== song.id) return;
+  playerSong.scores = song.scores;
+  renderPlayerExtras();
+  if (!$('#scores-modal').hidden) {
+    if (!song.scores.length) closeScoresModal();
+    else loadScorePreviews();
+  }
+}
+
+async function addOwnScores(files) {
+  if (!playerSong || !files.length) return;
+  const songId = playerSong.id;
+  const notPdf = [];
+  let added = 0;
+  for (const file of files) {
+    try {
+      if (!(await validateImportedMediaBlob(file, 'pdf'))) { notPdf.push(file.name); continue; }
+      // Frisch aus der Datenbank — ein Import kann den Song inzwischen geändert haben.
+      const song = await DB.metaGet(`song:${songId}`);
+      if (!song) return;
+      song.scores = Array.isArray(song.scores) ? song.scores : [];
+      const fileName = uniqueScoreFileName(file.name || 'Noten.pdf', song.scores);
+      const fileKey = newFileKey();
+      const fileRec = await fileRecord(fileKey, new Blob([file], { type: 'application/pdf' }), fileName);
+      song.scores.push({ fileName, fileKey, size: file.size, own: true });
+      await DB.putFileAndMeta(fileRec, song);
+      added++;
+      applyScoresChange(song);
+    } catch (err) {
+      bannerError(t('scores.addFailed').replace('{file}', file.name), 'SCORE-ADD', err);
+    }
+  }
+  if (notPdf.length) banner(t('scores.notPdf').replace('{files}', fileNamesPreview(notPdf)), { kind: 'error' });
+  if (added) banner(tPlural(added, 'scores.addedOne', 'scores.addedMany'), { kind: 'ok' });
+}
+
+async function deleteOwnScore(fileKey) {
+  if (!playerSong) return;
+  const score = (playerSong.scores || []).find((sc) => sc.fileKey === fileKey);
+  if (!score?.own) return;
+  const ok = await confirmDialog({
+    title: t('scores.deleteTitle'),
+    text: t('scores.deleteText').replace('{file}', score.fileName),
+    okLabel: t('common.delete'), danger: true,
+  });
+  if (!ok) return;
+  try {
+    const song = await DB.metaGet(`song:${playerSong.id}`);
+    if (!song) return;
+    song.scores = (song.scores || []).filter((sc) => sc.fileKey !== fileKey);
+    await tx(['files', 'meta'], 'readwrite', (files, meta) => {
+      meta.put(song);
+      files.delete(fileKey);
+    });
+    dropSongCache();
+    applyScoresChange(song);
+  } catch (err) {
+    bannerError(t('scores.deleteFailed'), 'SCORE-DELETE', err);
+  }
+}
+
+$('#scores-add-input').addEventListener('change', async (e) => {
+  const files = [...(e.target.files || [])];
+  e.target.value = '';
+  await addOwnScores(files);
+});
+const pickOwnScores = () => $('#scores-add-input').click();
+$('#btn-scores-add').addEventListener('click', pickOwnScores);
 
 /* ==========================================================================
    NOTIZEN — freier Text je Lied (Format wie der eigene Liedtext)
@@ -19338,7 +19637,10 @@ function renderCurrentSetlist(favorite, songs, recsBySong, lists) {
     },
       el('span', { class: 'gig-num', text: String(i + 1) }),
       el('span', { class: 'gig-title' }, found ? title : el('em', {}, `[${title}]`)),
-      noAudio ? el('span', { class: 'placeholder-badge', role: 'img', 'aria-label': label, title: label }, iconUnavailable()) : dots);
+      noAudio ? el('span', { class: 'placeholder-badge', role: 'img', 'aria-label': label, title: label }, iconUnavailable())
+        : voices.length || (found.tracks || []).length ? dots
+          // Nur eigene RECs: dasselbe Mikrofon wie in der Bibliothek.
+          : songStatusBadge(found, new Set([found.id])));
     list.append(el('li', {}, row));
   });
 
@@ -20325,7 +20627,8 @@ async function songAudioEntryParts(s, reportProgress, dry = false) {
       base64 = await blobToBase64(recordBlob(rec, 'application/pdf'));
     }
     if (scoreParts.length) scoreParts.push(',');
-    scoreParts.push(...metaWithAudioParts({ fileName: sc.fileName }, base64));
+    // `own`: selbst hinzugefügte PDF (addOwnScores) — bleibt löschbar und vor Importen geschützt.
+    scoreParts.push(...metaWithAudioParts(sc.own ? { fileName: sc.fileName, own: true } : { fileName: sc.fileName }, base64));
     reportProgress?.(sc.size);
     scoreCount++;
   }
@@ -20509,7 +20812,7 @@ async function buildBackupParts(opts, onProgress, { sink = null, dry = false, ex
 
   if (opts.settings) {
     await emit(`,"settings":${JSON.stringify({
-      myVoices: settings.myVoices, lyricsFontSize: settings.lyricsFontSize,
+      myVoices: settings.myVoices, lyricsFontSize: settings.lyricsFontSize, lyricsAlign: settings.lyricsAlign,
       defaultPlayerTab: settings.defaultPlayerTab, accentColor: settings.accentColor, language: settings.language,
       design: settings.design, seriousAccent: settings.seriousAccent,
       lightshowOffsetMs: settings.lightshowOffsetMs, lightshowVoice: settings.lightshowVoice,
@@ -21860,6 +22163,7 @@ function sanitizeSettingsPatch(raw) {
     if (typeof raw[key] === 'boolean') patch[key] = raw[key];
   }
   if (PRESENT_THEMES.some((th) => th.id === raw.presentTheme)) patch.presentTheme = raw.presentTheme;
+  if (raw.lyricsAlign === null || LYRICS_ALIGNS.includes(raw.lyricsAlign)) patch.lyricsAlign = raw.lyricsAlign;
   if (DESIGNS.some((d) => d.id === raw.design)) patch.design = raw.design;
   if (SERIOUS_ACCENTS.some((a) => a.id === raw.seriousAccent)) patch.seriousAccent = raw.seriousAccent;
   if (SONG_SEARCH_SERVICES.some((sv) => sv.id === raw.songSearchService)) patch.songSearchService = raw.songSearchService;
@@ -22068,7 +22372,7 @@ async function restoreBackup(data, resolveAudioBase64 = async (v) => v, { pkg = 
           batch.files.push(await fileRecord(fileKey, blob, fileName));
           writtenFileKeys.push(fileKey);
           batch.bytes += blob.size;
-          song.scores.push({ fileName, fileKey, size: blob.size });
+          song.scores.push(sc.own === true ? { fileName, fileKey, size: blob.size, own: true } : { fileName, fileKey, size: blob.size });
           scoresRestored++;
           songGotContent = true;
           batch.songs.add(song);
@@ -22930,6 +23234,39 @@ function runSelfTests() {
     }
     if (escapeMarkdown('Ganz normaler Text\n\nzwei Strophen') !== 'Ganz normaler Text\n\nzwei Strophen') {
       failed.push('escapeMarkdown darf Text ohne Sonderzeichen nicht verändern');
+    }
+  }
+  // Formatiertes Einfügen (clipboardHtmlToMarkdown): Google-Docs-Hülle mit
+  // font-weight:normal, Quelltext-Umbrüche sind keine Zeilen, Links/Bilder nur
+  // als Text bzw. gar nicht, <pre> behält seine Zeilen.
+  checks++;
+  {
+    const cases = [
+      ['<b style="font-weight:normal" id="docs-internal-guid-1"><p><span style="font-weight:700">Refrain</span></p>\n  <p>la <i>la</i></p></b>', '**Refrain**\nla *la*'],
+      ['<div>eins</div>\n<div><br></div>\n<div>zwei <a href="https://x">drei</a><img src="x"></div>', 'eins\n\nzwei drei'],
+      ['<ul>\n <li>A</li>\n <li><u>B</u></li>\n</ul>', '- A\n- <u>B</u>'],
+      ['<p>Zeile\nmit   Umbruch im Quelltext</p>', 'Zeile mit Umbruch im Quelltext'],
+      ['<pre>a\nb</pre>', 'a\nb'],
+      ['<p>   </p>', ''],
+    ];
+    for (const [html, want] of cases) {
+      const got = clipboardHtmlToMarkdown(html);
+      if (got !== want) failed.push(`clipboardHtmlToMarkdown(${JSON.stringify(html)}) = ${JSON.stringify(got)}, erwartet ${JSON.stringify(want)}`);
+    }
+  }
+  // Eigene Noten-PDFs: Namenskollision und Stimmvorschlag beim Aufnahmen-Import.
+  checks++;
+  {
+    const scores = [{ fileName: 'Satz.pdf' }, { fileName: 'Satz (2).pdf' }];
+    if (uniqueScoreFileName('Satz.pdf', scores) !== 'Satz (3).pdf' || uniqueScoreFileName('Neu.pdf', scores) !== 'Neu.pdf') {
+      failed.push('uniqueScoreFileName müsste „Satz (3).pdf“ bzw. den Namen unverändert liefern');
+    }
+    if (guessVoiceForFiles(['Probe Alt.m4a', 'Probe 2 Alt.m4a']) !== 'ALT'
+        || guessVoiceForFiles(['Mitschnitt full.mp3']) !== 'FULL'
+        || guessVoiceForFiles(['Probe Alt.m4a', 'Probe Sopran.m4a']) !== null
+        || guessVoiceForFiles(['Neue Aufnahme 12.m4a']) !== null
+        || guessVoiceForFiles(['Probe Klavier.m4a']) !== null) {
+      failed.push('guessVoiceForFiles: Stimmvorschlag beim Aufnahmen-Import stimmt nicht');
     }
   }
   // Export/Import von Notizen und eigenen Liedtexten: neues Markdown und altes Klartextformat.

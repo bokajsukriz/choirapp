@@ -190,14 +190,32 @@ Drucken. In zentriertem Liedtext stehen Listenzeichen innen
 (`list-style-position: inside`), in linksbündigem Text (Notizen, Design
 „Serious“) außen.
 
+**Liedtext-Ausrichtung** (Einstellungen → Aussehen und Sprache, global für
+alle Songs): `settings.lyricsAlign` = `left` | `center` | `right`, `null` =
+wie das Design (Konfetti zentriert, Serious links). `applyLyricsAlign()` setzt
+`data-lyrics-align` an `<html>`; die Regeln dazu stehen in `index.html` hinter
+denen des Designs und gelten für den Lyrics-Reiter und den Editor eines
+Liedtexts (Listenzeichen bei links außen, sonst innen). Die Textanzeige für
+andere bleibt zentriert. Wer die Ausrichtung des Designs antippt, speichert
+`null` — sie folgt dann einem späteren Designwechsel.
+
 **Bearbeiten** läuft für beide Arten im Vollbild-Editor `#md-editor`
 (`openMarkdownEditor()`): eine Leiste in einer Zeile mit Fett, Kursiv,
 Unterstrichen, nummerierter Liste, Aufzählung sowie ✕ Verwerfen und
 ✓ Speichern; darunter ein `contenteditable`, formatiert über
 `document.execCommand` (`styleWithCSS` aus). Die Formatknöpfe zeigen den
 Zustand an der Cursorstelle (`aria-pressed` über `queryCommandState`) und
-nehmen weder Fokus noch Auswahl weg. Einfügen und Ablegen nur als reiner
-Text. `serializeMdEditor()` versteht, was Chrome, Safari und Firefox beim
+nehmen weder Fokus noch Auswahl weg. **Einfügen** behält die Formatierung:
+`clipboardHtmlToMarkdown()` liest `text/html` der Zwischenablage in einem
+inerten `DOMParser`-Dokument, fasst Leerraum wie beim HTML-Anzeigen zusammen
+(außer `<pre>`/`white-space: pre*`) und macht daraus über
+`serializeMdEditor()` Markdown — übrig bleiben nur fett, kursiv,
+unterstrichen, Listen und Zeilen; eingefügt wird das daraus mit
+`renderMarkdown()` neu gebaute HTML (eine einzelne Zeile inline). Ohne HTML
+oder ohne lesbaren Inhalt wie bisher reiner Text. Chrome meldet für
+`on…`-Attribute im eingefügten HTML einen CSP-Verstoß in der Konsole — die
+Handler laufen im inerten Dokument trotzdem nie. Ablegen (Drag & Drop) nur
+als reiner Text. `serializeMdEditor()` versteht, was Chrome, Safari und Firefox beim
 Bearbeiten erzeugen (`b/strong`, `i/em`, `u`, `span` mit
 `font-weight`/`font-style`/`text-decoration`, `div`/`p`/`br`, `ul/ol/li`),
 alles Übrige zählt nur mit seinem Text. Die Höhe folgt `dvh` bzw.
@@ -225,6 +243,21 @@ alles Übrige zählt nur mit seinem Text. Die Höhe folgt `dvh` bzw.
   Der +-Knopf im Leerzustand öffnet den Editor leer.
 - **Notizen-Reiter:** formatierte Lesesicht mit derselben
   Bearbeiten-Pille, im Leerzustand der +-Knopf.
+
+**Noten-PDFs:** importierte kommen aus dem Song-Ordner (ZIP, Ordner,
+Dropbox). Eigene PDFs fügt man im Notes-Reiter hinzu (`#btn-scores-hint`
+heißt ohne Noten „Noten hinzufügen“ und öffnet direkt `#scores-add-input`)
+oder im Noten-Fenster mit „PDF hinzufügen“ (`addOwnScores()`: Signatur wie
+beim Import geprüft, doppelte Namen werden zu „Name (2).pdf“). Sie liegen in
+`song.scores` mit `own: true`: Import und Dropbox-Abgleich ersetzen sie nie
+(Abgleich nur gegen Einträge ohne `own`), und nur sie haben im Noten-Fenster
+einen Löschknopf (`deleteOwnScore()`). In die Sicherung kommen sie wie alle
+Noten nur mit „Stimmen und Noten (Audio)“; `own` bleibt dabei erhalten.
+
+**Songliste:** Songs ohne importierte Spur zeigen statt der Stimm-Pills ein
+einfarbiges Zeichen (`songStatusBadge()`): ein Mikrofon, wenn es eigene RECs
+gibt („nur eigene Aufnahmen“), sonst die durchgestrichene Note („noch keine
+Aufnahme“). Ebenso in der Songliste des leeren Players und in Setlisten.
 
 **Offizielle Liedtexte** im Import (ZIP, Ordner, Dropbox-Abgleich) dürfen
 `.txt` oder `.md` sein (`TXT_RE`). Eine `.md` wird so übernommen, eine
@@ -791,9 +824,14 @@ Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
   vorausgewählt (`bestSongMatchForFiles()`: normalisierter Songtitel als ganze
   Wortfolge im Dateinamen oder Album-Tag, die meisten Treffer gewinnen, bei
   Gleichstand der längere Titel; ohne Treffer keine Vorauswahl), dazu „Neuer
-  Song …“ (Platzhalter). „Abbrechen“ importiert diese Dateien nicht; sie
+  Song …“ (legt einen Platzhalter an und wählt ihn aus, der Dialog bleibt
+  offen). Darunter wie im „Speichern unter“-Blatt des Recorders die
+  **Stimme** (optional, dieselben Pills `REC_VOICE_CHOICES` inkl. Full für
+  Mitschnitte des ganzen Chors); vorbelegt, wenn `guessVoiceForFiles()` über
+  `detectVoice()` für alle Dateinamen dieselbe Stimme erkennt, und für alle
+  Dateien der Auswahl gültig. „Abbrechen“ importiert diese Dateien nicht; sie
   zählen im Ergebnisbanner als übersprungen, nicht als Fehler. REC-Name ist
-  der Dateiname ohne Endung, Datum `file.lastModified`, keine Stimme;
+  der Dateiname ohne Endung, Datum `file.lastModified`, Stimme aus dem Dialog;
   `mimeType` kommt aus der Endung (`AUDIO_MIME`: m4a → `audio/mp4`, wav →
   `audio/wav`, aac → `audio/aac`, mp3 → `audio/mpeg`).
 - **Komprimieren anbieten** (eigene wie fremde Aufnahmen,

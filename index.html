@@ -835,8 +835,9 @@ button.card-row:focus-visible {
 /* „Zu welchem Song gehören diese Aufnahmen?" (pickSongForRecordings in
    app.js): die Liste scrollt in sich, Suchfeld und Knöpfe bleiben sichtbar. */
 .dialog .rec-assign-files { margin-bottom: 12px; overflow-wrap: anywhere; }
-.rec-assign-list { max-height: min(40vh, 340px); overflow-y: auto; margin-bottom: 12px; padding: 2px; }
-.rec-assign-list + .btn { margin-bottom: 16px; }
+.rec-assign-list { max-height: min(30vh, 260px); overflow-y: auto; padding: 2px; }
+/* Aufbau wie das „Speichern unter"-Blatt des Recorders (rc-field). */
+.rec-assign .rc-field { margin-bottom: 18px; }
 
 /* Titel und Stimm-Kürzel laufen als ein Textfluss: die Badges hängen sich
    direkt an den Titel und brechen nur um, wenn die Zeile voll ist. */
@@ -4526,6 +4527,17 @@ input[type="checkbox"] {
 :root[data-design="serious"] .md-editor-area.lyrics ul, :root[data-design="serious"] .md-editor-area.lyrics ol {
   padding-left: 1.6em; list-style-position: outside;
 }
+/* Liedtext-Ausrichtung aus den Einstellungen (applyLyricsAlign) — steht
+   bewusst hinter den Design-Regeln und schlägt sie bei gleicher Spezifität.
+   Linksbündig: Listenzeichen außen wie in Notizen; zentriert und rechts:
+   innen, damit sie mit der Zeile mitwandern. */
+:root[data-lyrics-align] .lyrics.md-text ul, :root[data-lyrics-align] .lyrics.md-text ol,
+:root[data-lyrics-align] .md-editor-area.lyrics ul, :root[data-lyrics-align] .md-editor-area.lyrics ol { padding: 0; list-style-position: inside; }
+:root[data-lyrics-align="left"] .lyrics, :root[data-lyrics-align="left"] .md-editor-area.lyrics { text-align: left; }
+:root[data-lyrics-align="left"] .lyrics.md-text ul, :root[data-lyrics-align="left"] .lyrics.md-text ol,
+:root[data-lyrics-align="left"] .md-editor-area.lyrics ul, :root[data-lyrics-align="left"] .md-editor-area.lyrics ol { padding-left: 1.6em; list-style-position: outside; }
+:root[data-lyrics-align="center"] .lyrics, :root[data-lyrics-align="center"] .md-editor-area.lyrics { text-align: center; }
+:root[data-lyrics-align="right"] .lyrics, :root[data-lyrics-align="right"] .md-editor-area.lyrics { text-align: right; }
 :root[data-design="serious"] .lyrics-present-fab {
   right: calc(16px + var(--safe-right));
   bottom: 6px;
@@ -5591,6 +5603,11 @@ input[type="checkbox"] {
   </div>
   <div class="sheet-body" id="scores-modal-body">
     <div id="scores-list"></div>
+    <!-- Eigene PDFs (siehe addOwnScores in app.js). -->
+    <button class="btn btn--block" id="btn-scores-add" type="button" style="margin-top:12px">
+      <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      <span data-i18n="scores.addPdf">PDF hinzufügen</span>
+    </button>
   </div>
 </section>
 
@@ -5880,6 +5897,33 @@ input[type="checkbox"] {
               <select id="language-picker" aria-label="Sprache" data-i18n-aria="settings.personal.languageAria"></select>
             </span>
           </div>
+
+          <div class="setting-item">
+            <span class="setting-main">
+              <span class="setting-label-line">
+                <span class="setting-label" data-i18n="settings.personal.lyricsAlignTitle">Liedtext-Ausrichtung</span>
+                <button class="setting-info" type="button" aria-expanded="false" aria-controls="lyrics-align-hint-detail"
+                        data-i18n-aria="settings.info.moreAria" aria-label="Mehr Informationen">?</button>
+              </span>
+            </span>
+          </div>
+          <p class="setting-detail" id="lyrics-align-hint-detail" hidden data-i18n="settings.personal.lyricsAlignHint">
+            Gilt für alle Songs, im Lyrics-Reiter und beim Bearbeiten.
+          </p>
+          <div class="player-tabs player-tabs--mini lyrics-align-picker" id="lyrics-align-picker" role="group" aria-label="Liedtext-Ausrichtung" data-i18n-aria="settings.personal.lyricsAlignTitle">
+        <button class="player-tab" type="button" data-align="left" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 10h10M4 14h16M4 18h10"/></svg>
+          <span data-i18n="settings.personal.lyricsAlignLeft">Links</span>
+        </button>
+        <button class="player-tab" type="button" data-align="center" aria-pressed="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M7 10h10M4 14h16M7 18h10"/></svg>
+          <span data-i18n="settings.personal.lyricsAlignCenter">Mitte</span>
+        </button>
+        <button class="player-tab" type="button" data-align="right" aria-pressed="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M10 10h10M4 14h16M10 18h10"/></svg>
+          <span data-i18n="settings.personal.lyricsAlignRight">Rechts</span>
+        </button>
+      </div>
 
           <div class="setting-item">
             <span class="setting-main">
@@ -6483,6 +6527,7 @@ input[type="checkbox"] {
      #rec-import-input in app.js): auf oberster Ebene, damit der Menüeintrag
      nicht erst in die Einstellungen springen muss. Nimmt eigene REC-Exporte,
      fremde Mitschnitte und REC-Pakete (.json). -->
+<input class="visually-hidden" id="scores-add-input" type="file" tabindex="-1" aria-hidden="true" accept=".pdf,application/pdf" multiple>
 <input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".mp3,.m4a,.aac,.wav,.webm,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/webm,.json,application/json" multiple>
 
 <!-- Dasselbe für die Setlisten (siehe btn-playlist-add-fab, unten rechts wie
