@@ -1740,9 +1740,11 @@ function darkAskBlocked() {
 }
 
 function maybeAskDarkMode() {
+  const due = () => !darkAskedNow && themeDecision(settings, systemDarkQuery.matches).ask;
   clearTimeout(darkAskTimer);
-  if (darkAskedNow || !themeDecision(settings, systemDarkQuery.matches).ask) return;
+  if (!due()) return;
   darkAskTimer = setTimeout(() => {
+    if (!due()) return;
     if (darkAskBlocked()) maybeAskDarkMode();
     else askDarkMode().catch((err) => console.error('[theme]', err));
   }, 1500);

@@ -392,6 +392,8 @@ Gerät).
   oder der Start scheitert — sonst bliebe nur die leere, aber vollständige
   Oberfläche stehen. Sucht dann selbst nach einer neuen Fassung, übernimmt sie
   und lädt einmal neu.
+- `theme-start.css` — dunkel oder hell beim allerersten Bild (siehe „Dunkles
+  Design“).
 - `sw.js` — Service Worker (App-Shell-Cache, Offline-Betrieb).
 - `fonts/bricolage-grotesque-latin.woff2` — Schrift „Bricolage Grotesque“
   (OFL 1.1, siehe `THIRD-PARTY.md`) für das Design „Serious Cartoonist“;
@@ -1064,15 +1066,26 @@ ausgeblendet. Die Setlisten-Zeile hängt `applyDesign()` bei Serious in den
 farbigen Player-Kopf um; `--sc-voice` (Farbe der gewählten Stimme) setzt
 `updateSeriousVoiceColor()`.
 
-**Dunkel:** Beide Designs haben eine dunkle Fassung (`data-theme="dark"` am
-`<html>`-Element, Farben am Ende des `<style>`-Blocks in `index.html` und von
-`ueben.css`). Sie folgt dem Handy (`prefers-color-scheme`), solange
-„Dunkles Design“ eingeschaltet ist (`darkWithPhone`). Beim ersten dunklen Start
-oder Wechsel fragt die App einmal nach (`maybeAskDarkMode()`,
-`darkModeAsked`). Damit die App beim Start nicht kurz falsch aufleuchtet, steht
-die Wahl schon in `theme-start.css`; `syncThemeStart()` legt dafür bei „immer
-hell“ eine angepasste Kopie in den Shell-Cache. Notenblätter, Druck, Textanzeige
-und Lichtshow bleiben unverändert.
+### Dunkles Design
+
+Beide Designs haben eine dunkle Fassung. Sie folgt der Handy-Einstellung
+(`prefers-color-scheme`), auch im laufenden Betrieb; der Schalter „Dunkles
+Design“ (`darkWithPhone`) stellt auf „immer hell“. Steht das Handy zum ersten
+Mal auf Dunkel, fragt die App einmal nach (`darkModeAsked`), aber nicht während
+Einrichtung, Aufnahme, Import oder über einem anderen Dialog. Die Entscheidung
+trifft `themeDecision()`.
+
+`applyDesign()` setzt `data-theme` am `<html>`. Die dunklen Farben stehen
+gesammelt am Ende des `<style>`-Blocks in `index.html`, für die Tool-Seiten am
+Ende von `ueben.css` und für das Groove Lab am Ende seines Stil-Blocks. Neue
+Regeln brauchen dort nichts, solange sie die Farbvariablen nutzen. Notenblätter,
+Druck, Textanzeige für andere und Lichtshow bleiben, wie sie sind.
+
+IndexedDB ist beim ersten Bild noch nicht gelesen. Damit trotzdem nichts
+aufblitzt, richtet sich `theme-start.css` zuerst nach dem Handy, und
+`boot-guard.js` setzt danach `data-theme`. Bei „immer hell“ legt
+`syncThemeStart()` im Shell-Cache eine Fassung dieser Datei ab, die nie auf
+Dunkel schaltet.
 
 ## Bedienung: Meldungen, Zurück, Leisten
 
@@ -1099,7 +1112,7 @@ und Lichtshow bleiben unverändert.
 Bei jeder Änderung an einer der in `SHELL_REQUIRED`/`SHELL_OPTIONAL` in
 `sw.js` gelisteten Dateien — aktuell `index.html`, `app.js`, `lightshow.js`,
 `strings.js`, `zip-reader.js`, `groove-lab.js`, `signalsmith-stretch.js`,
-`boot-guard.js`, `lame.min.js`, `manifest.json`, den Icons, den Tool-Seiten (`uebe-lab.html`, `einsingen.html`,
+`boot-guard.js`, `theme-start.css`, `lame.min.js`, `manifest.json`, den Icons, den Tool-Seiten (`uebe-lab.html`, `einsingen.html`,
 `piano.html`, `licks.html`, `metronom.html`) und `sw.js`
 selbst — muss `SW_VERSION` in `sw.js` erhöht werden. Ohne das bekommt
 niemand das Update, weil der Shell-Cache unter dem alten Namen bestehen
