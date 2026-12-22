@@ -10429,6 +10429,7 @@ function abandonRecorderSession() {
   const wasRecording = !!(recMediaRecorder && recMediaRecorder.state !== 'inactive');
   const hadTake = !!pendingTake;
   if (wasRecording) discardActiveRecording();
+  if (!takeSaveInProgress) pendingTake?.draft?.end();
   pendingTake = null;
   resetLevelTakeHistory();
   renderPendingTake();
@@ -10490,9 +10491,10 @@ async function guardRecorderLeave(fromPop) {
 }
 
 // Neu laden, Tab schließen, aus der App wischen: der Browser fragt nach,
-// solange im Recorder etwas Ungespeichertes liegt.
+// solange eine Aufnahme ungespeichert ist oder ein Import bzw. eine
+// Wiederherstellung läuft.
 window.addEventListener('beforeunload', (e) => {
-  if (!recorderOpen || !recorderSessionAtRisk()) return;
+  if (!recorderBusy() && !normalizationImportActive && !restoreRunning) return;
   e.preventDefault();
   e.returnValue = '';
 });
@@ -11189,6 +11191,26 @@ let updateBannerClose = null;
 // bräuchte der eine zweite Registrierung oder ein erneutes .ready.
 let swRegistration = null;
 
+/** Läuft etwas, das ein Neuladen abbräche oder verlöre? */
+let restoreRunning = 0;
+function reloadWouldLose() {
+  return recorderBusy() || normalizationImportActive || restoreRunning > 0 || !!mdEditorSession || autoBackup.writing;
+}
+
+/** Ruft `fn`, sobald reloadWouldLose() nicht mehr zutrifft. */
+function whenReloadSafe(fn) {
+  if (!reloadWouldLose()) fn();
+  else setTimeout(() => whenReloadSafe(fn), 1500);
+}
+
+/** Neue Fassung übernehmen — nicht mitten in einer Aufnahme oder einem Import.
+ *  Dann kommt der Hinweis wieder, sobald alles fertig ist. */
+function takeUpdate(worker) {
+  if (!reloadWouldLose()) { worker.postMessage({ type: 'SKIP_WAITING' }); return; }
+  banner(t('msg.updateWaits'), { kind: 'info', timeout: 8000 });
+  whenReloadSafe(() => { if (worker.state === 'installed') offerUpdate(worker); });
+}
+
 function offerUpdate(worker) {
   // Ein zweites Update während derselben (langen) Sitzung machte den älteren
   // Banner nicht nur überflüssig, sondern auch tot: sein worker ist vom
@@ -11201,7 +11223,7 @@ function offerUpdate(worker) {
     timeout: 0,
     action: {
       label: t('common.update'),
-      onClick: () => worker.postMessage({ type: 'SKIP_WAITING' }),
+      onClick: () => takeUpdate(worker),
     },
   });
 }
@@ -11249,8 +11271,11 @@ async function registerServiceWorker() {
       // Markiert den bevorstehenden Neustart als Update — nach dem Reload
       // zeigt boot() dann den Kompatibilitätshinweis, unabhängig vom
       // Tages-Zeitplan (siehe checkCompatWarning/COMPAT_UPDATE_FLAG).
-      try { sessionStorage.setItem(COMPAT_UPDATE_FLAG, '1'); } catch { /* z.B. privater Modus */ }
-      location.reload();
+      // Hat ein anderer Tab das Update ausgelöst, kann hier noch etwas laufen.
+      whenReloadSafe(() => {
+        try { sessionStorage.setItem(COMPAT_UPDATE_FLAG, '1'); } catch { /* z.B. privater Modus */ }
+        location.reload();
+      });
     });
 
     navigator.serviceWorker.addEventListener('message', (e) => {
@@ -11313,7 +11338,7 @@ async function forceUpdateNow() {
   if (swRegistration.waiting) {
     updateBannerClose?.();
     updateBannerClose = null;
-    swRegistration.waiting.postMessage({ type: 'SKIP_WAITING' });
+    takeUpdate(swRegistration.waiting);
     return;
   }
   banner(t('settings.about.forcingUpdate'), { kind: 'info', timeout: 4000 });
@@ -11327,8 +11352,8 @@ async function forceUpdateNow() {
   if (worker) {
     updateBannerClose?.();
     updateBannerClose = null;
-    banner(t('settings.about.forceUpdateApplying'), { kind: 'info', timeout: 2000 });
-    worker.postMessage({ type: 'SKIP_WAITING' });
+    if (!reloadWouldLose()) banner(t('settings.about.forceUpdateApplying'), { kind: 'info', timeout: 2000 });
+    takeUpdate(worker);
   } else if (!updateBannerClose) {
     banner(t('settings.about.upToDate'), { kind: 'ok' });
   }
@@ -13246,8 +13271,7 @@ function updateRecInputWarning(stream) {
 /** Tag.Monat. für den Namensvorschlag im allgemeinen Recorder — dort gibt es
  *  (anders als im Player) noch keinen Song, an dem sich eine laufende
  *  Nummer festmachen ließe. */
-function dateStamp() {
-  const d = new Date();
+function dateStamp(d = new Date()) {
   return `${d.getDate()}.${d.getMonth() + 1}.`;
 }
 
@@ -13448,32 +13472,195 @@ function captureRecAnchor(stream) {
   return { voice, pos: audioLivePosition(), rate: Audio.rate, lat: measureBackingLatency(stream) };
 }
 
+/* ---------- Zwischenspeicher einer laufenden Aufnahme ----------
+   Eine Aufnahme lag bisher bis zum Speichern nur im Arbeitsspeicher: Beendete
+   das System die App (Akku leer, Speicher knapp, weggewischt), war alles weg.
+   Jetzt liefert der MediaRecorder alle paar Sekunden ein Stück, das sofort in
+   der Datenbank landet — `recDraft:<id>` (Kopf) und `recDraftChunk:<id>:<nr>`
+   (Ton, bisherige Dauer, Pegelspalten). Gelöscht wird beides erst, wenn der REC
+   gespeichert oder ausdrücklich verworfen ist. Was beim nächsten Start noch da
+   ist, bietet offerRecDrafts() an. Schlägt das Zwischenspeichern fehl, läuft
+   die Aufnahme normal weiter. */
+
+const REC_TIMESLICE_MS = 5000;
+const recDraftLock = (id) => `chor-rec-draft:${id}`;
+const recDraftRange = (id) => IDBKeyRange.bound(`recDraftChunk:${id}:`, `recDraftChunk:${id}:\uffff`);
+
+/** Legt den Entwurf zu einer Aufnahme an. `write(blob)` sichert ein Stück,
+ *  `end()` löscht alles — danach schreibt nichts mehr nach. */
+function createRecDraft(meta) {
+  const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const generation = dataGeneration;
+  let queue = Promise.resolve(), seq = 0, closed = false, broken = false, release = () => {};
+  // Solange dieser Tab lebt, hält er die Sperre: Ein zweiter Tab bietet die
+  // laufende Aufnahme dann nicht als „gefunden" an.
+  navigator.locks?.request(recDraftLock(id), () => new Promise((resolve) => { release = resolve; if (closed) resolve(); })).catch(() => {});
+  const store = (job) => {
+    queue = queue.then(async () => {
+      if (closed || broken || generation !== dataGeneration) return;
+      try { await job(); } catch (err) { broken = true; dlog('rec:draft:fail', { name: err?.name }); }
+    });
+    return queue;
+  };
+  store(() => DB.metaPut({ key: `recDraft:${id}`, type: 'recDraft', id, startedAt: new Date().toISOString(), ...meta }));
+  return {
+    id,
+    update: (patch) => store(async () => { const head = await DB.metaGet(`recDraft:${id}`); if (head) await DB.metaPut({ ...head, ...patch }); }),
+    write: (blob, elapsed) => {
+      const nr = seq++;
+      const levels = levelTakeHistory.map((c) => [Math.round(c.amp * 1000) / 1000, c.clipping ? 1 : 0]);
+      return store(async () => DB.metaPut({
+        key: `recDraftChunk:${id}:${String(nr).padStart(6, '0')}`, type: 'recDraftChunk',
+        data: await readArrayBuffer(blob), elapsed, at: Date.now(),
+      }).then(() => DB.metaPut({ key: `recDraftChunk:${id}:~`, type: 'recDraftLevels', levels })));
+    },
+    end: () => { closed = true; const done = queue.then(() => deleteRecDraft(id)).catch((err) => dlog('rec:draft:delete', { name: err?.name })); done.then(() => release()); return done; },
+  };
+}
+
+async function deleteRecDraft(id) {
+  await tx('meta', 'readwrite', (meta) => { meta.delete(recDraftRange(id)); meta.delete(`recDraft:${id}`); });
+}
+
+/** Setzt einen Entwurf wieder zusammen; null, wenn kein Ton darin steckt. */
+async function loadRecDraft(head) {
+  const records = await withDb((db) => reqPromise(db.transaction('meta', 'readonly').objectStore('meta').getAll(recDraftRange(head.id))));
+  const chunks = [];
+  for (const c of records) {
+    if (c.type !== 'recDraftChunk') continue;
+    if (Number(c.key.slice(-6)) !== chunks.length) break; // Lücke: dahinter ist nichts mehr abspielbar
+    chunks.push(c);
+  }
+  if (!chunks.length) return null;
+  const levels = records.find((c) => c.type === 'recDraftLevels')?.levels || [];
+  return {
+    take: {
+      blob: new Blob(chunks.map((c) => c.data), { type: head.mimeType }), mimeType: head.mimeType,
+      duration: chunks.at(-1).elapsed, anchor: head.anchor || null, anchorSongId: head.songId || null,
+      recordedAt: head.startedAt, draft: { id: head.id, end: () => deleteRecDraft(head.id) },
+    },
+    levels: levels.map(([amp, clipping]) => ({ amp, clipping: !!clipping })),
+    lastAt: chunks.at(-1).at,
+  };
+}
+
+/** Beim Start: Aufnahmen anbieten, die nie gespeichert wurden. */
+async function offerRecDrafts() {
+  const heads = (await DB.metaByType('recDraft')).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1));
+  for (const head of heads) {
+    if (recorderBusy()) return;
+    if (navigator.locks && !(await navigator.locks.request(recDraftLock(head.id), { ifAvailable: true }, (lock) => !!lock))) continue;
+    const found = await loadRecDraft(head);
+    if (!found || found.take.duration < 0.5) {
+      if (navigator.locks) await deleteRecDraft(head.id);
+      continue;
+    }
+    // Ohne Sperren (ältere Browser): frisch Geschriebenes kann ein anderer Tab sein.
+    if (!navigator.locks && Date.now() - found.lastAt < 4 * REC_TIMESLICE_MS) continue;
+    const choice = await choiceDialog({
+      title: t('rec.draft.title'),
+      text: t('rec.draft.text')
+        .replace('{date}', new Date(head.startedAt).toLocaleString(currentLocale(), { dateStyle: 'short', timeStyle: 'short' }))
+        .replace('{duration}', fmtTime(found.take.duration))
+        + (head.songTitle ? ` (${head.songTitle})` : ''),
+      options: [
+        { value: 'open', label: t('rec.draft.open'), primary: true },
+        { value: 'drop', label: t('common.discard'), danger: true },
+      ],
+      cancelLabel: t('common.later'),
+    });
+    if (choice === 'drop') await deleteRecDraft(head.id);
+    if (choice === 'open') {
+      if (recorderBusy()) { banner(t('msg.recAlreadyRunning'), { kind: 'error' }); return; }
+      openTakeInRecorder(found.take, { songId: head.songId, name: `REC ${dateStamp(new Date(head.startedAt))}` }, found.levels);
+      return; // weitere beim nächsten Start
+    }
+  }
+}
+
+/** Zeigt einen schon aufgenommenen Take im Recorder zum Anhören und Speichern. */
+function openTakeInRecorder(take, { songId = null, name = '', voice = null } = {}, levels = []) {
+  navigate('#recorder');
+  recHost = 'recorder';
+  resetLevelTakeHistory();
+  levelTakeHistory = levels;
+  pendingTake = take;
+  takeDraft = null;
+  renderPendingTake();
+  takeDraft = { name: name || takeDraft.name, voice, songId };
+  rn('name').value = takeDraft.name;
+  renderTakeVoiceLabel();
+  renderRecSongPicker();
+  updateRecSaveLocked();
+}
+
+/** Ist der Recorder gerade belegt — Aufnahme, Vorlauf oder ungespeicherter Take? */
+function recorderBusy() {
+  return !!(recStarting || recCountIn || pendingTake || takeSaveInProgress || recAutoSaves
+    || (recMediaRecorder && recMediaRecorder.state !== 'inactive'));
+}
+
+/** Datei und Datensatz eines Takes schreiben und dabei seinen Entwurf löschen. */
+async function storeTake(take, fileRec, recording) {
+  try {
+    await DB.putFileAndMeta(fileRec, recording);
+  } catch (err) {
+    // Der Entwurf belegt noch einmal denselben Platz. Der Take steckt auch im
+    // Arbeitsspeicher — also Platz machen und genau einmal neu versuchen.
+    if (!take.draft || !/quota/i.test(`${err?.name} ${err?.message}`)) throw err;
+    await take.draft.end();
+    await DB.putFileAndMeta(fileRec, recording);
+  }
+  await take.draft?.end();
+}
+
 /**
- * Verklemmt die drei MediaRecorder-Ereignisse mit einem Session-Wächter.
- * MDN dokumentiert für 'error' ausdrücklich, dass danach noch ein letztes
- * 'dataavailable' und 'stop' nachkommen kann — ohne diesen Wächter würde ein
- * solcher verspäteter Rest die bereits als abgebrochen gemeldete Aufnahme
- * über onRecordingStopped() zu einem normalen pendingTake wiederbeleben
- * (Befund F-02 im Audit vom 9. September 2026). `recorder` bleibt ein
- * separater Parameter (statt recMediaRecorder direkt zu lesen), damit sich
- * die Verklemmung im Selbsttest gegen einen Fake prüfen lässt.
+ * Verdrahtet die drei MediaRecorder-Ereignisse. `session.failed` heißt: bewusst
+ * abgebrochen, nichts mehr annehmen. Ein Fehler mitten in der Aufnahme ist das
+ * nicht — was bis dahin aufgenommen wurde, bleibt als Take erhalten.
+ * `recorder` bleibt ein separater Parameter (statt recMediaRecorder direkt zu
+ * lesen), damit sich das im Selbsttest gegen einen Fake prüfen lässt.
  */
 function wireRecorderEvents(recorder, session) {
   recorder.addEventListener('dataavailable', (e) => {
-    if (session.failed) return;
-    if (e.data.size) recChunks.push(e.data);
+    if (session.failed || session.done) return;
+    if (!e.data.size) return;
+    recChunks.push(e.data);
+    session.draft?.write(e.data, session.elapsed ?? recElapsedSec());
   });
   recorder.addEventListener('stop', onRecordingStopped);
-  // Kein garantiertes 'stop' nach einem 'error' in jedem Browser — ohne
-  // eigenen Handler bliebe das Mikrofon offen und die REC-UI für immer im
-  // "nimmt auf"-Zustand hängen.
   recorder.addEventListener('error', (e) => {
     console.warn('[rec] MediaRecorder error', e.error);
-    session.failed = true;
-    recChunks = [];
-    teardownRecording();
-    bannerError(t('msg.recAborted'), 'REC-ERROR', e.error);
+    logAppError('REC-ERROR', e.error);
+    interruptRecording(recorder, session);
   });
+}
+
+/** Aufnahme endet ungewollt (Fehler, Mikrofon weg). Nach einem Fehler können
+ *  noch ein letztes Stück und 'stop' kommen, müssen aber nicht: kurz darauf
+ *  warten, dann mit dem Vorhandenen abschließen — sonst bliebe das Mikrofon
+ *  offen und die Anzeige für immer auf „nimmt auf". */
+function interruptRecording(recorder, session) {
+  if (session.failed || session.done || session.interrupted) return;
+  session.interrupted = true;
+  session.elapsed = recElapsedSec();
+  setTimeout(() => { if (!session.done) onRecordingStopped.call(recorder); }, 1500);
+  try { if (recorder.state !== 'inactive') recorder.stop(); } catch { /* der Zeitgeber oben schließt ab */ }
+}
+
+/** Mikrofonspur im Auge behalten: stumm geschaltet (Anruf, andere App) oder beendet. */
+function watchMicTrack(stream, recorder, session) {
+  const track = stream.getAudioTracks()[0];
+  if (!track) return;
+  let timer = null, closeHint = null;
+  const clear = () => { clearTimeout(timer); closeHint?.(); closeHint = null; };
+  session.clearMicHint = clear;
+  track.addEventListener('mute', () => {
+    clear();
+    timer = setTimeout(() => { if (!session.done && !session.failed) closeHint = banner(t('msg.recMicMuted'), { kind: 'error' }); }, 1000);
+  });
+  track.addEventListener('unmute', clear);
+  track.addEventListener('ended', () => interruptRecording(recorder, session));
 }
 
 async function startRecording() {
@@ -13558,6 +13745,7 @@ async function startRecording() {
   const recSession = { failed: false };
   recMediaRecorder.__recSession = recSession;
   wireRecorderEvents(recMediaRecorder, recSession);
+  watchMicTrack(recStream, recMediaRecorder, recSession);
 
   // Erst wenn der Recorder wirklich läuft, steht der Anker fest — zwischen
   // getUserMedia() und dem ersten aufgezeichneten Sample liegt sonst eine
@@ -13567,6 +13755,7 @@ async function startRecording() {
   // beziehen statt auf den erst beim Speichern gewählten.
   recMediaRecorder.addEventListener('start', () => {
     recAnchor = recHost === 'player' ? captureRecAnchor(recStream) : null;
+    if (recAnchor) recSession.draft?.update({ anchor: recAnchor });
   }, { once: true });
 
   if (startingHost === 'recorder' && settings.recCountIn) {
@@ -13587,7 +13776,7 @@ async function startRecording() {
   recPausedMs = 0;
   recPauseStartedAt = 0;
   try {
-    recMediaRecorder.start();
+    recMediaRecorder.start(REC_TIMESLICE_MS);
   } catch (err) {
     // Z.B. InvalidStateError, weil die Mikrofonspur schon beendet ist. Ohne
     // das blieb das Mikrofon offen und nur „Unerwarteter Fehler" stand da;
@@ -13598,6 +13787,10 @@ async function startRecording() {
     bannerError(t('msg.recStartFailed'), 'REC-START', err);
     return;
   }
+  const songHere = startingHost === 'player' ? playerSong : null;
+  recSession.draft = createRecDraft({
+    mimeType: recMimeType || 'audio/webm', songId: songHere?.id || null, songTitle: songHere?.title || '', anchor: null,
+  });
   setRecUI(true);
   updateRecTimer();
   recTimerHandle = setInterval(updateRecTimer, 250);
@@ -13915,6 +14108,8 @@ function teardownRecording() {
 /** Verwirft eine laufende Aufnahme sofort, z.B. beim Verlassen des Songs. */
 function discardActiveRecording() {
   if (!recMediaRecorder) return;
+  const session = recMediaRecorder.__recSession;
+  if (session) { session.failed = true; session.clearMicHint?.(); session.draft?.end(); }
   recMediaRecorder.removeEventListener('stop', onRecordingStopped);
   if (recMediaRecorder.state !== 'inactive') recMediaRecorder.stop();
   recChunks = [];
@@ -13923,13 +14118,12 @@ function discardActiveRecording() {
 
 async function onRecordingStopped() {
   // `this` ist der MediaRecorder, an dem der Listener hängt (EventTarget-
-  // Semantik) — bei einem 'stop' nach bereits gemeldetem 'error' ist dessen
-  // Session als gescheitert markiert. Ohne diese Prüfung könnte ein laut MDN
-  // nachgelieferter Rest (dataavailable + stop) trotzdem einen pendingTake
-  // erzeugen, obwohl die Aufnahme der Nutzerin schon als abgebrochen
-  // gemeldet wurde (Befund F-02).
-  if (this?.__recSession?.failed) return;
-  const duration = recElapsedSec();
+  // Semantik). Abgebrochen oder schon abgeschlossen: nichts mehr tun.
+  const session = this?.__recSession;
+  if (session?.failed || session?.done) return;
+  if (session) { session.done = true; session.clearMicHint?.(); }
+  const interrupted = !!session?.interrupted, draft = session?.draft || null;
+  const duration = session?.elapsed ?? recElapsedSec();
   const mimeType = recMimeType || recChunks[0]?.type || 'audio/webm';
   const chunks = recChunks;
   // Lokal sichern, bevor teardownRecording() gleich recAnchor zurücksetzt.
@@ -13940,10 +14134,13 @@ async function onRecordingStopped() {
   const autoTarget = recAutoSaveTarget;
   recAutoSaveTarget = null;
   if (!chunks.length || duration < 0.5) {
-    if (chunks.length) banner(t('msg.recTooShort'));
+    draft?.end();
+    if (interrupted) banner(t('msg.recAborted'), { kind: 'error' });
+    else if (chunks.length) banner(t('msg.recTooShort'));
     return;
   }
-  const take = { blob: new Blob(chunks, { type: mimeType }), mimeType, duration, anchor };
+  if (interrupted) banner(t('msg.recInterrupted'), { kind: 'error' });
+  const take = { blob: new Blob(chunks, { type: mimeType }), mimeType, duration, anchor, draft };
   // Wegen eines Songwechsels angehalten: direkt beim bisherigen Song sichern
   // (siehe openPlayer), nicht als offene Take-Karte beim neuen Song zeigen.
   if (autoTarget) { autoSaveTake(take, autoTarget); return; }
@@ -13954,6 +14151,7 @@ async function onRecordingStopped() {
 
 /** Ziel für eine Aufnahme, die wegen eines Songwechsels gestoppt wurde. */
 let recAutoSaveTarget = null;
+let recAutoSaves = 0; // laufende autoSaveTake()-Aufrufe
 
 /**
  * Speichert einen Take ohne Rückfrage bei `song` — für den Songwechsel, bei
@@ -13961,6 +14159,7 @@ let recAutoSaveTarget = null;
  */
 async function autoSaveTake(take, { song, name, voice }) {
   const savingDataGeneration = dataGeneration;
+  recAutoSaves++;
   try {
     const { blob, mimeType, duration, anchor, trimStart, trimEnd } = take;
     const fileKey = newFileKey();
@@ -13980,11 +14179,20 @@ async function autoSaveTake(take, { song, name, voice }) {
       recording.trimStart = trimStart || 0;
       recording.trimEnd = trimEnd ?? duration;
     }
-    await DB.putFileAndMeta(fileRec, recording);
+    await storeTake(take, fileRec, recording);
     banner(t('msg.recAutoSavedSongChange').replace('{song}', songLabel(song)), { kind: 'ok', timeout: 8000 });
     if (playerSong?.id === song.id) await loadSongRecordings();
   } catch (err) {
-    bannerError(t('msg.recSaveFailed'), 'REC-SAVE', err);
+    // Der Take ist noch da: anbieten, statt ihn mit der Meldung zu verlieren.
+    logAppError('REC-SAVE', err);
+    const reopen = () => {
+      if (recorderBusy()) { offer(t('msg.recAlreadyRunning')); return; }
+      openTakeInRecorder({ ...take, anchorSongId: song.id }, { songId: song.id, name, voice });
+    };
+    const offer = (text) => banner(text, { kind: 'error', action: { label: t('rec.draft.open'), onClick: reopen } });
+    offer(t('msg.recSaveFailedKept'));
+  } finally {
+    recAutoSaves--;
   }
 }
 
@@ -14265,6 +14473,7 @@ async function onTakeDiscardClick() {
   });
   if (!ok) return;
   if (audioPreview?.tag?.pending) await endRecordingPreview();
+  pendingTake?.draft?.end();
   pendingTake = null;
   resetLevelTakeHistory();
   renderPendingTake();
@@ -14470,7 +14679,8 @@ async function onTakeSaveClick() {
     const { blob, mimeType, duration, trimStart, trimEnd } = take;
     // Der Anker gehört zum Song, bei dem aufgenommen wurde — unter einem
     // anderen Song gespeichert, passt er nicht (kein Mitlauf).
-    const anchor = savingHost === 'player' && playerSong?.id !== song.id ? null : take.anchor;
+    const anchorSongId = take.anchorSongId ?? (savingHost === 'player' ? playerSong?.id : song.id);
+    const anchor = anchorSongId === song.id ? take.anchor : null;
     const fileKey = newFileKey();
     const ext = audioExtForMime(mimeType);
     const fileRec = await fileRecord(fileKey, blob, `${name}.${ext}`);
@@ -14482,14 +14692,14 @@ async function onTakeSaveClick() {
       songId: song.id, songTitle: song.title,
       name, voice, fileKey, mimeType, duration,
       size: blob.size,
-      createdAt: new Date().toISOString(),
+      createdAt: take.recordedAt || new Date().toISOString(),
     };
     if (anchor) recording.anchor = anchor;
     if (trimStart || trimEnd != null) {
       recording.trimStart = trimStart || 0;
       recording.trimEnd = trimEnd ?? duration;
     }
-    await DB.putFileAndMeta(fileRec, recording);
+    await storeTake(take, fileRec, recording);
     if (savingDataGeneration !== dataGeneration) return;
 
     if (audioPreview?.tag?.pending) await endRecordingPreview();
@@ -18199,8 +18409,8 @@ $('#btn-note-edit').addEventListener('click', editPlayerNote);
 
 // Das Mikrofon darf eine verlassene Seite nicht überleben: ein offener Stream
 // hielte bei Bluetooth-Kopfhörern den Telefonie-Modus (dumpfer Mono-Klang,
-// auch in anderen Apps). Eine laufende Aufnahme wird regulär beendet (der
-// Take bleibt erhalten), ein noch ausstehender Start verworfen, übrige
+// auch in anderen Apps). Eine laufende Aufnahme wird beendet; was schon
+// zwischengespeichert ist, bietet der nächste Start an (offerRecDrafts). Ein noch ausstehender Start verworfen, übrige
 // Tracks gestoppt.
 window.addEventListener('pagehide', () => {
   recStartGeneration++;
@@ -22498,7 +22708,12 @@ async function restoreBackupSettings(raw, freshDevice) {
  * schon echtes Base64.
  * @returns {Promise<boolean>} false, wenn die Rückfrage abgebrochen wurde
  */
-async function restoreBackup(data, audio = {}, { pkg = null, truncated = false } = {}) {
+async function restoreBackup(...args) {
+  restoreRunning++;
+  try { return await restoreBackupNow(...args); } finally { restoreRunning--; }
+}
+
+async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = false } = {}) {
   validateBackupSkeleton(data);
   const {
     resolveAudioBlob = async (v, mimeType) => base64ToBlob(v, mimeType),
@@ -23381,7 +23596,7 @@ async function checkCompatWarning() {
 }
 
 /** Auswahl zwischen mehreren Möglichkeiten, mit „Abbrechen" als fester letzter Option. */
-function choiceDialog({ title, text, options }) {
+function choiceDialog({ title, text, options, cancelLabel = t('common.cancel') }) {
   return new Promise((resolve) => {
     const done = (v) => { layer.remove(); resolve(v); };
     const box = el('div', { class: 'dialog' },
@@ -23392,7 +23607,7 @@ function choiceDialog({ title, text, options }) {
           class: `btn btn--block${o.primary ? ' btn--primary' : ''}${o.danger ? ' btn--danger' : ''}`,
           type: 'button', text: o.label, onclick: () => done(o.value),
         })),
-        el('button', { class: 'btn btn--block', type: 'button', text: t('common.cancel'), onclick: () => done(null) })));
+        el('button', { class: 'btn btn--block', type: 'button', text: cancelLabel, onclick: () => done(null) })));
     const layer = el('div', { class: 'overlay' }, box);
     layer.addEventListener('click', (e) => { if (e.target === layer) done(null); });
     mountModal(layer, { onEscape: () => done(null) });
@@ -30960,6 +31175,9 @@ async function boot() {
     scheduleDropboxQuietCheck(); // nur melden, nie laden (siehe dropboxQuietCheck)
   }
 
+  if (!storageUnavailable && !settingsLoadFailed && settings.setupDoneAt) {
+    offerRecDrafts().catch((err) => logAppError('REC-DRAFT', err));
+  }
   initAutoBackup();
   registerServiceWorker();
   window.__chorBooted = true;

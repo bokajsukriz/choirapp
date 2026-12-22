@@ -840,6 +840,23 @@ Drei Punkte dazu:
   Versatz-Regler nach Gehör ein. Er gilt geräteweit, weil die Latenz am
   Gerät und am Kopfhörer hängt, nicht am Lied.
 
+## Aufnahme und Zwischenspeicher
+
+Eine laufende Aufnahme landet alle 5 s stückweise in der Datenbank
+(`recDraft`, `recDraftChunk`, `createRecDraft()`). Beendet das System die App,
+bietet der nächste Start den REC an (`offerRecDrafts()`: anhören und speichern,
+verwerfen, später). Gelöscht wird der Zwischenspeicher erst mit dem Speichern
+oder Verwerfen; in die Sicherung kommt er nicht. Eine Sperre je Aufnahme
+verhindert, dass ein zweiter Tab sie als „gefunden“ anbietet.
+
+Meldet der Browser einen Fehler oder fällt das Mikrofon weg, bleibt das bis
+dahin Aufgenommene als Take stehen (`interruptRecording()`). Liefert das
+Mikrofon länger als 1 s nichts, erscheint ein Hinweis.
+
+Ein Update wird nicht übernommen, solange eine Aufnahme, ein Import, eine
+Wiederherstellung oder der Notizen-Editor offen ist (`reloadWouldLose()`); der
+Hinweis kommt danach wieder.
+
 ## Aufnahmen importieren
 
 „Aufnahmen importieren“ im +-Menü der Songs-Seite (`#rec-import-input`,
