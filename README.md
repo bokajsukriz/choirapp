@@ -926,6 +926,10 @@ Drei Punkte dazu:
   Versatz-Regler nach Gehör ein. Er gilt geräteweit, weil die Latenz am
   Gerät und am Kopfhörer hängt, nicht am Lied.
 
+Beim Anhören wird der Knopf am REC zum Beenden (`recButtonEnds()`): Er führt an
+die Stelle im Song zurück, an der man vorher war. Pausieren geht über die große
+Wiedergabetaste.
+
 ## Aufnahme und Zwischenspeicher
 
 Eine laufende Aufnahme landet alle 5 s stückweise in der Datenbank

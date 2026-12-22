@@ -1485,6 +1485,7 @@ const DEFAULT_SETTINGS = {
   lastBackupAt: null,
   repeatMode: 'next',         // 'song' | 'next' (frühere 'off'-Sicherungen zählen als 'next')
   lastVoice: null,            // zuletzt bewusst gewählte Stimme
+  voicesReread: false,        // Stimmen mit Klammerzusatz im Dateinamen nachgelesen? (rereadStoredVoices)
   channelMode: 'off',         // 'off' | 'mono' | 'swap' — Fahrradfahren-Modus (ein Ohrstöpsel)
   normalizationEnabled: false, // gleicht importierte Stimmen im vorhandenen Web-Audio-Graphen an
   setupDoneAt: null,          // Zeitstempel der abgeschlossenen Ersteinrichtung
@@ -3319,9 +3320,23 @@ function tokenizeName(fileName) {
  *
  * @param {string} fileName    z.B. "Blaue Augen SOP.mp3"
  * @param {string} folderName  Name des Songordners, z.B. "Blaue Augen"
- * @returns {{voice: string|null, rest: string}} rest = Dateiname ohne Stimmwort
+ * Ein Zusatz in Klammern hinter dem Stimmwort zählt nicht mit: „Lied ALT (mit
+ * Vorzähler).mp3“ ist Alt. Heißt der Ordner genauso, gehört er zum Titel.
+ *
+ * @returns {{voice: string|null, rest: string, addition?: string}} rest =
+ *   Dateiname ohne Stimmwort, addition = normalisierter Zusatz
  */
 function detectVoice(fileName, folderName) {
+  const found = detectVoiceAtEdge(fileName, folderName);
+  if (found.voice) return found;
+  const base = fileName.replace(/\.[^.]+$/, '');
+  const short = base.replace(/(?:\s*(?:\([^()]*\)|\[[^[\]]*\]))+\s*$/, '');
+  if (short === base || normalizeTitle(base) === normalizeTitle(folderName || '')) return found;
+  const inner = detectVoiceAtEdge(`${short}.x`, folderName);
+  return inner.voice ? { ...inner, addition: normalizeTitle(base.slice(short.length)) } : found;
+}
+
+function detectVoiceAtEdge(fileName, folderName) {
   const tokens = tokenizeName(fileName);
   const folderNorm = normalizeTitle(folderName || '');
   if (!tokens.length) return { voice: null, rest: '' };
@@ -3363,6 +3378,32 @@ function detectVoice(fileName, folderName) {
   }
 
   return { voice: null, rest: tokens.join(' ') };
+}
+
+/**
+ * Liest die Stimmen schon gespeicherter Spuren neu, deren Dateiname einen
+ * Zusatz in Klammern trägt: Bis v611 landeten sie unter „Sonstige“ oder als
+ * Gesamtmischung. Eine Stimme, die eine andere Spur schon hat, bleibt dort.
+ * Rein bis auf `tracks`; → ob sich etwas geändert hat.
+ */
+function rereadVoices(tracks, title) {
+  const open = [];
+  for (const track of tracks) {
+    if (track.voice !== 'OTHER' && track.voice !== 'FULL') continue;
+    const { voice, addition } = detectVoice(String(track.fileName || ''), title);
+    if (addition !== undefined && voice !== track.voice) open.push({ track, voice });
+  }
+  const taken = new Set(tracks.filter((tr) => !open.some((o) => o.track === tr)).map((tr) => tr.voice));
+  let changed = false;
+  for (const { track, voice } of open) {
+    if (taken.has(voice)) continue;
+    taken.add(voice);
+    track.voice = voice;
+    track.label = VOICE_LABEL[voice];
+    changed = true;
+  }
+  if (changed) tracks.sort((a, b) => VOICE_ORDER.indexOf(a.voice) - VOICE_ORDER.indexOf(b.voice));
+  return changed;
 }
 
 /** Führende Nummerierung entfernen („01 - Blaue Augen"); „2 Uhr nachts" und
@@ -10886,9 +10927,9 @@ function keepStoredVoices(song) {
  *  „Sopran 1“ und „Sopran 2“ sind verschieden. */
 function sameRecordingName(a, b) {
   const read = (name) => {
-    const { voice, rest } = detectVoice(name, '');
+    const { voice, rest, addition = '' } = detectVoice(name, '');
     const tail = tokenizeName(name).join(' ').slice(rest.length);
-    return [voice || '', rest, /\d/.exec(tail)?.[0] || ''].join('|');
+    return [voice || '', rest, /\d/.exec(tail)?.[0] || '', addition].join('|');
   };
   return read(String(a || '')) === read(String(b || ''));
 }
@@ -19059,6 +19100,7 @@ async function reconnectPendingRecordings() {
 
 const REC_LONG_PRESS_MS = 500;
 const REC_PLAY_ICON = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>';
+const REC_STOP_ICON = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
 const REC_PAUSE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
 const REC_CHECK_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>';
 const REC_CHAIN_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>';
@@ -19103,13 +19145,29 @@ function renderRecordingList() {
   }
 }
 
+/** Beendet der Knopf am REC das Anhören, statt zu pausieren? Ja, sobald es
+ *  einen Song gibt, zu dem es zurückgeht. Pausieren geht über die große
+ *  Wiedergabetaste. Ein Choirgym-Programm steuert seine RECs selbst. */
+function recButtonEnds() {
+  return !!audioPreview?.tag?.savedId && !!audioPreview.returnTrack && !routine;
+}
+
+/** Zurück zur Spur des Songs, an die Stelle von vorher. */
+async function leaveRecording() {
+  recChainPlay = null;
+  await endRecordingPreview();
+  renderRecordingList();
+  updateRecPreviewButton();
+}
+
 /** Eine Zeile der REC-Liste; `chainPos` ({chain, index, total}) bei Paket-Mitgliedern. */
 function buildRecordingItem(recording, chainPos = null) {
   const selecting = !!recSelect;
   const selected = selecting && recSelect.ids.has(recording.id);
   const playing = !selecting && audioPreview?.tag?.savedId === recording.id && Audio.playing;
+  const ends = !selecting && audioPreview?.tag?.savedId === recording.id && recButtonEnds();
   const icon = el('span', { 'aria-hidden': 'true', class: selecting ? `rec-select-mark${selected ? ' is-on' : ''}` : null });
-  icon.innerHTML = selecting ? (selected ? REC_CHECK_ICON : '') : (playing ? REC_PAUSE_ICON : REC_PLAY_ICON);
+  icon.innerHTML = selecting ? (selected ? REC_CHECK_ICON : '') : ends ? REC_STOP_ICON : (playing ? REC_PAUSE_ICON : REC_PLAY_ICON);
 
   // Zeigt die Länge der Auswahl, nicht die volle Aufnahme — das ist auch,
   // was Anhören und Export tatsächlich liefern (siehe recordingTrimRange()).
@@ -19124,7 +19182,7 @@ function buildRecordingItem(recording, chainPos = null) {
     'aria-pressed': selecting ? (selected ? 'true' : 'false') : null,
     'aria-label': selecting
       ? t('rec.chain.selectAria').replace('{name}', recording.name)
-      : t(playing ? 'rec.pauseNamedAria' : 'rec.playAria').replace('{name}', recording.name),
+      : t(ends ? 'rec.endNamedAria' : playing ? 'rec.pauseNamedAria' : 'rec.playAria').replace('{name}', recording.name),
   },
     icon,
     el('span', { style: 'display:flex; flex-direction:column; align-items:flex-start; gap:2px' },
@@ -19140,6 +19198,7 @@ function buildRecordingItem(recording, chainPos = null) {
       if (performance.now() - recLongPressAt > 350) toggleRecSelect(recording.id);
       return;
     }
+    if (audioPreview?.tag?.savedId === recording.id && recButtonEnds()) { leaveRecording(); return; }
     if (chainPos && audioPreview?.tag?.savedId !== recording.id) { playRecChainFrom(chainPos.chain, recording.id); return; }
     // Ein Paket-Mitglied läuft im Paket weiter, ein einzelner REC für sich.
     recChainPlay = chainPos ? { chainId: chainPos.chain.id } : null;
@@ -19195,7 +19254,7 @@ function buildRecordingItem(recording, chainPos = null) {
 
   return el('div', {
     class: `loop-item recording-item${chainPos ? ' rec-chain-member' : ''}`,
-    'data-active': playing ? 'true' : 'false',
+    'data-active': playing || ends ? 'true' : 'false',
     // Farbe der Stimme dieser Aufnahme für den Abspielknopf (nur Serious).
     style: recording.voice && VOICE_COLOR[recording.voice] ? `--sc-rec-voice:${VOICE_COLOR[recording.voice]}` : null,
   }, go, ...items);
@@ -19208,22 +19267,24 @@ function buildRecChain(chain, members) {
   const pos = !selecting && recChainPlay?.chainId === chain.id ? members.findIndex((m) => m.id === savedId) : -1;
   const active = pos >= 0;
   const playing = active && Audio.playing;
+  const ends = active && recButtonEnds();
 
   const meta = [tPlural(members.length, 'rec.chain.partsOne', 'rec.chain.partsMany'), fmtTime(recChainDuration(members))];
   if (active) meta.push(t('rec.chain.nowPlaying').replace('{n}', pos + 1).replace('{total}', members.length));
 
   const icon = el('span', { 'aria-hidden': 'true' });
-  icon.innerHTML = playing ? REC_PAUSE_ICON : REC_PLAY_ICON;
+  icon.innerHTML = ends ? REC_STOP_ICON : playing ? REC_PAUSE_ICON : REC_PLAY_ICON;
   const go = el('button', {
     class: 'go', type: 'button', disabled: selecting ? true : null,
-    'aria-label': t(playing ? 'rec.chain.pauseAria' : 'rec.chain.playAria').replace('{name}', chain.name),
+    'aria-label': t(ends ? 'rec.endNamedAria' : playing ? 'rec.chain.pauseAria' : 'rec.chain.playAria').replace('{name}', chain.name),
   },
     icon,
     el('span', { style: 'display:flex; flex-direction:column; align-items:flex-start; gap:2px; min-width:0' },
       el('strong', { text: chain.name }),
       el('span', { class: 'rec-meta', text: meta.join(' · ') })));
   go.addEventListener('click', () => {
-    if (active) toggleSavedRecordingPreview(members[pos]);   // pausieren bzw. fortsetzen
+    if (active && recButtonEnds()) leaveRecording();
+    else if (active) toggleSavedRecordingPreview(members[pos]);   // pausieren bzw. fortsetzen
     else playRecChainFrom(chain, members[0].id);
   });
 
@@ -25467,6 +25528,9 @@ async function restoreBackup(data, audio = {}, opts = {}) {
 async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = false, onStart = null, onDone = banner } = {}) {
   validateBackupSkeleton(data, pkg);
   migrateBackup(data);
+  for (const song of Array.isArray(data.songs) ? data.songs : []) {
+    if (Array.isArray(song?.tracks) && song.tracks.every(isPlainObject)) rereadVoices(song.tracks, song.title);
+  }
   const {
     resolveAudioBlob = async (v, mimeType) => base64ToBlob(v, mimeType),
     resolveAudioSize = async (v) => base64Size(v.length, v.slice(-2)),
@@ -26353,6 +26417,15 @@ function migrateBackup(data) {
   for (let v = from + 1; v <= DATA_VERSION; v++) BACKUP_MIGRATIONS[v]?.(data);
 }
 
+/** Einmal je Gerät: gespeicherte Songs mit rereadVoices() durchgehen. */
+async function rereadStoredVoices() {
+  if (settingsLoadFailed || settings.voicesReread) return;
+  for (const song of await DB.metaByType('song')) {
+    if (rereadVoices(song.tracks || [], song.title)) await DB.metaPut(song);
+  }
+  await saveSettings({ voicesReread: true });
+}
+
 /** @returns {Promise<boolean>} ob sich das Datenformat seit dem letzten Start geändert hat */
 async function runDataMigrations() {
   if (settingsLoadFailed) return false;
@@ -26491,6 +26564,11 @@ function runSelfTests() {
     ['Tenor 1.mp3',              'Mein Lied',        'TEN'],
     ['Karaoke.mp3',              'Mein Lied',        'PIANO'],
     ['Mein Lied Chor.mp3',       'Mein Lied',        'FULL'],
+    ['Mein Lied ALT (with count).mp3', 'Mein Lied',  'ALT'],
+    ['Mein Lied BASS [neu] (1).mp3', 'Mein Lied',    'BASS'],
+    ['Mein Lied (TEN).mp3',      'Mein Lied',        'TEN'],
+    ['Lied an alle (Live).mp3',  'Lied an alle (Live)', null],
+    ['Mein Lied (Alt ist neu).mp3', 'Mein Lied',     null],
   ];
 
   const failed = [];
@@ -26851,6 +26929,21 @@ function runSelfTests() {
     checks++;
     const got = detectVoice(file, folder).voice;
     if (got !== expected) failed.push(`detectVoice("${file}", "${folder}") = ${got}, erwartet ${expected}`);
+  }
+
+  checks++;
+  {
+    const names = ['ALT', 'BASS', 'FULL', 'SOP', 'TEN'].map((v) => `Lied Name ${v} (with count).mp3`);
+    const [song] = scanFiles(names.map((n) => ({ path: `Lied Name/${n}`, size: 1 })), '').songs;
+    const read = (tracks) => tracks.map((tr) => `${tr.voice}:${/ ([A-Z]+) \(/.exec(tr.fileName)?.[1]}`).sort().join();
+    const want = 'ALT:ALT,BASS:BASS,FULL:FULL,SOP:SOP,TEN:TEN';
+    const stored = names.map((fileName, i) => ({ fileName, voice: i ? 'OTHER' : 'FULL' }));
+    if (read(song.tracks) !== want || !rereadVoices(stored, 'Lied Name') || read(stored) !== want || rereadVoices(stored, 'Lied Name')) {
+      failed.push(`Stimme mit Klammerzusatz: ${read(song.tracks)} / ${read(stored)}`);
+    }
+    const both = [{ fileName: 'Lied ALT.mp3', voice: 'ALT' }, { fileName: 'Lied ALT (with count).mp3', voice: 'OTHER' }];
+    if (rereadVoices(both, 'Lied') || sameRecordingName(both[0].fileName, both[1].fileName)) failed.push('Klammerzusatz: zweite Fassung derselben Stimme');
+    if (looseAudioTitle(names[0]) !== 'Lied Name') failed.push(`Klammerzusatz: Titel „${looseAudioTitle(names[0])}“`);
   }
 
   // Ohne Kürzel gilt die Spur als Gesamtmischung — außer es gibt schon eine.
@@ -34200,6 +34293,7 @@ async function boot() {
     console.error('[data-migration]', err);
     return false;
   });
+  await rereadStoredVoices().catch((err) => logAppError('VOICES-REREAD', err));
   await runRequestedDataMove();
   // Must resolve — and flip normalizationCrashCheckPending, which gates
   // normalizationCanWork() — before any automatic analysis is scheduled.
