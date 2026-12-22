@@ -75,7 +75,9 @@ const laeufe = {
       await DB.metaPut({ key: 'recChain:k', type: 'recChain', id: 'k', songId: a.id, songTitle: a.title, name: 'Ganz', recIds: r.slice(0, 2), createdAt: tag(5) });
       let n = 0; for (const [song, name, start, end] of [[a, 'Abschnitt 2', 1, 2], [a, 'Abschnitt 2', 5, 6.25], [b, 'Schluss', 0.5, 9]]) await DB.metaPut({ key: `loop:l${n}`, type: 'loop', id: `l${n++}`, songId: song.id, songTitle: song.title, name, start, end, createdAt: tag(1) });
       for (const type of ['note', 'lyricsNote']) await DB.metaPut({ key: `${type}:x`, type, id: 'x', songId: a.id, songTitle: a.title, text: `**${type}** "audioBase64":"Falle" \\`, updatedAt: tag(6) });
-      await DB.metaPut({ ...T.newPlaylist('Auftritt', [a.title, b.title]), note: 'schwarz', favorite: true }); await DB.metaPut(T.newPlaylist('auftritt', [b.title]));
+      // Feste Kennungen: Die Reihenfolge entscheidet, welche der beiden „(2)“ bekommt.
+      await DB.metaPut({ ...T.newPlaylist('Auftritt', [a.title, b.title]), key: 'playlist:t1', id: 't1', note: 'schwarz', favorite: true });
+      await DB.metaPut({ ...T.newPlaylist('auftritt', [b.title]), key: 'playlist:t2', id: 't2' });
       await DB.metaPutMany([T.normalizeRoutine({ scope: 'loops', targetId: a.id, steps: [{ reps: 4, rate: 0.7, voice: 'ALT' }] })]);
       await T.saveSettings({ myVoices: ['ALT'], lyricsFontSize: 23, language: 'en' });
       const s = await sichern(ALLES); return { text: s.text, soll: await bestand() };

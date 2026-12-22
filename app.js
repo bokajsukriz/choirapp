@@ -17991,7 +17991,7 @@ function showRecExportProgressDialog(titleKey = 'rec.exportTitle', textKey = 're
   const box = el('div', { class: 'dialog' },
     el('h2', { text: t(titleKey) }),
     el('p', { text: t(textKey) }),
-    el('div', { class: 'meter' }, bar),
+    el('div', { class: 'progress' }, bar),
     status);
   const layer = el('div', { class: 'overlay' }, box);
   mountModal(layer, { busy: true });
@@ -23050,17 +23050,13 @@ const BACKUP_READ_CHUNK = 8 * 1024 * 1024;
 const JSON_QUOTE_BYTE = 0x22; // '"' — Base64 selbst enthält nie ein Anführungszeichen.
 
 function findByteFrom(buf, from, byte) {
-  for (let i = from; i < buf.length; i++) if (buf[i] === byte) return i;
-  return -1;
+  return buf.indexOf(byte, from);
 }
 
 function findBytesFrom(buf, from, needle) {
-  const end = buf.length - needle.length;
-  outer: for (let i = from; i <= end; i++) {
-    for (let j = 0; j < needle.length; j++) {
-      if (buf[i + j] !== needle[j]) continue outer;
-    }
-    return i;
+  // indexOf springt schnell über die langen Tondaten hinweg.
+  for (let i = buf.indexOf(needle[0], from); i >= 0; i = buf.indexOf(needle[0], i + 1)) {
+    if (needle.every((byte, j) => buf[i + j] === byte)) return i;
   }
   return -1;
 }
@@ -23089,6 +23085,17 @@ function backupReadReason(text, reason) {
 }
 
 async function readBackupFile(file) {
+  // Bei 1 GB dauert das Durchsuchen auf dem Handy eine Weile.
+  const progress = file.size > BACKUP_PROGRESS_THRESHOLD && file.size <= BACKUP_MAX_FILE_BYTES
+    ? showBackupProgressDialog(file.size, { title: t('backup.readingTitle'), text: t('backup.readingText') }) : null;
+  try {
+    return await scanBackupFile(file, (done) => progress?.update(done));
+  } finally {
+    progress?.close();
+  }
+}
+
+async function scanBackupFile(file, onProgress) {
   // Größte, billigste Prüfung zuerst: die rohe Dateigröße, bevor auch nur ein
   // Chunk gelesen wird (AUDIT-FIXPLAN.md AP-01).
   if (file.size > BACKUP_MAX_FILE_BYTES) {
@@ -23106,6 +23113,7 @@ async function readBackupFile(file) {
   let pendingSpan = -1; // spans-Index eines Base64-Werts, der über eine Chunk-Grenze hinaus weiterläuft
 
   for (let offset = 0; offset < file.size; offset += BACKUP_READ_CHUNK) {
+    onProgress(offset);
     const chunkBuf = new Uint8Array(
       await file.slice(offset, Math.min(offset + BACKUP_READ_CHUNK, file.size)).arrayBuffer());
     const buf = carry.length ? concatBytes(carry, chunkBuf) : chunkBuf;
@@ -23219,6 +23227,7 @@ async function readBackupFile(file) {
   return {
     data,
     truncated,
+    audioBytes: decodedTotalEstimate,
     /** Wie resolveAudioBase64(), aber gleich als Blob und stückweise gelesen — auch für sehr große Dateien. */
     async resolveAudioBlob(placeholder, mimeType) {
       if (!isPlaceholder(placeholder)) return base64ToBlob(String(placeholder), mimeType);
@@ -23773,13 +23782,14 @@ async function showBackupOptionsDialog({ auto = false, initial = null } = {}) {
 const BACKUP_PROGRESS_THRESHOLD = 10 * 1024 * 1024; // ab 10 MB eigener Fortschrittsbalken statt nur Banner
 
 /** Fortschrittsbalken für große Sicherungen — dieselbe Optik wie der Speicherbalken in den Einstellungen. */
-function showBackupProgressDialog(estimatedTotal) {
+function showBackupProgressDialog(estimatedTotal, { title = t('backup.runningTitle'), text = t('backup.runningText') } = {}) {
   const bar = el('i');
-  const status = el('p', { class: 'small muted', style: 'margin:10px 0 0', text: t('backup.running') });
+  const status = el('p', { class: 'small muted', style: 'margin:10px 0 0', text: t('backup.progress').replace('{pct}', 0)
+    .replace('{done}', fmtBytes(0)).replace('{total}', fmtBytes(estimatedTotal)) });
   const box = el('div', { class: 'dialog' },
-    el('h2', { text: t('backup.runningTitle') }),
-    el('p', { text: t('backup.runningText') }),
-    el('div', { class: 'meter' }, bar),
+    el('h2', { text: title }),
+    el('p', { text }),
+    el('div', { class: 'progress' }, bar),
     status);
   const layer = el('div', { class: 'overlay' }, box);
   mountModal(layer, { busy: true });
@@ -25081,12 +25091,32 @@ async function restoreBackupSettings(raw, freshDevice) {
  * schon echtes Base64.
  * @returns {Promise<boolean>} false, wenn die Rückfrage abgebrochen wurde
  */
-async function restoreBackup(...args) {
+async function restoreBackup(data, audio = {}, opts = {}) {
   restoreRunning++;
-  try { return await restoreBackupNow(...args); } finally { restoreRunning--; }
+  let progress = null;
+  let done = 0;
+  const counted = audio.resolveAudioBlob ? {
+    ...audio,
+    async resolveAudioBlob(...args) {
+      const blob = await audio.resolveAudioBlob(...args);
+      progress?.update(done += blob.size);
+      return blob;
+    },
+  } : audio;
+  // Erst nach der Rückfrage, und nur, wenn es länger dauert.
+  const onStart = () => {
+    if (!(audio.audioBytes > BACKUP_PROGRESS_THRESHOLD)) return;
+    progress = showBackupProgressDialog(audio.audioBytes, { title: t('backup.restoringTitle'), text: t('backup.restoringText') });
+  };
+  try {
+    return await withScreenAwake(() => restoreBackupNow(data, counted, { ...opts, onStart }));
+  } finally {
+    progress?.close();
+    restoreRunning--;
+  }
 }
 
-async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = false } = {}) {
+async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = false, onStart = null } = {}) {
   validateBackupSkeleton(data, pkg);
   migrateBackup(data);
   const {
@@ -25154,6 +25184,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     okLabel: t('common.merge'),
   });
   if (!ok) return false;
+  onStart?.();
 
   const freshDevice = !songs.length
     && !(await Promise.all(['loop', 'playlist', 'note', 'lyricsNote', 'recording'].map((type) => DB.metaByType(type)))).some((list) => list.length);
