@@ -5955,6 +5955,49 @@ const Audio = {
 // vorheriger Import-Versuch verlängert) fälschlich als Aussetzer gelten.
 let lastPosLog = { wall: performance.now(), pos: 0 };
 
+let loopJumpTimer = null;
+
+/** Rücksprung an den Anfang des A-B-Loops. */
+function loopJump(el) {
+  clearTimeout(loopJumpTimer); loopJumpTimer = null;
+  el.currentTime = Audio.loop.start;
+  Audio.position = Audio.loop.start;
+  updateRecTakePosition();
+  Audio.onPosition?.(Audio.loop.start);
+  // Der Rücksprung läuft nicht über audioSeek() — dieselbe Diskontinuität
+  // explizit auslösen, sonst bleibt der alte Überlappungspuffer des
+  // Zeitdehners gerade beim Loop am hörbarsten stehen.
+  hdApplyTransition('loop', { discontinuous: true });
+  Audio.onLoopWrap?.();
+}
+
+/** Wartezeit (ms) bis zum Loop-Ende, oder null, wenn bis dahin noch Zeit für
+ *  ein weiteres `timeupdate` ist. */
+function loopJumpDelay(position, end, rate) {
+  const ms = ((end - position) / (rate || 1)) * 1000;
+  return ms > 600 ? null : Math.max(0, ms);
+}
+
+/** Plant den Rücksprung genau aufs Loop-Ende, sobald es nah ist. */
+function planLoopJump(el) {
+  clearTimeout(loopJumpTimer); loopJumpTimer = null;
+  const loop = Audio.loop;
+  if (!loop || !Audio.playing || el.paused || el.seeking) return;
+  // Reicht der Loop bis ans Songende, knapp davor springen: am Ende stünde das Element.
+  // Der HD-Zeitdehner gibt den Ton verzögert aus, sonst fehlte das Ende des Loops.
+  const lag = hdEngaged() ? Audio.hdLatency * Audio.rate : 0;
+  const end = Math.min(loop.end + lag, (el.duration || Infinity) - 0.03);
+  const delay = loopJumpDelay(el.currentTime, end, Audio.rate);
+  if (delay === null) return;
+  loopJumpTimer = setTimeout(() => {
+    loopJumpTimer = null;
+    // Zwischendurch pausiert, gesprungen oder ein anderer Loop: nichts tun.
+    if (el !== Audio.el || Audio.loop !== loop || !Audio.playing || el.paused || el.seeking || trackLoad) return;
+    if (el.currentTime >= end - 0.005) loopJump(el);
+    else if (el.currentTime >= loop.start) planLoopJump(el);
+  }, delay);
+}
+
 /**
  * Baut das <audio>-Element, den AudioContext und die Kanal-Matrix auf und
  * verdrahtet sie. Ausgelagert aus audioInit(), damit rebuildAudioGraph()
@@ -5985,22 +6028,15 @@ async function setupAudioGraph() {
   el.addEventListener('timeupdate', () => {
     const s = el.currentTime;
 
-    // A-B-Loop: der Rücksprung ist hier bestenfalls auf ein paar hundert
-    // Millisekunden genau — `timeupdate` liefert keine sample-genaue
-    // Position mehr, wie es der frühere Worklet-Ansatz konnte.
+    // A-B-Loop: `timeupdate` meldet sich nur etwa alle 250 ms. Kurz vor dem
+    // Ende übernimmt deshalb ein Timer (planLoopJump); hier greift es, wenn der
+    // zu spät kommt, etwa im gedrosselten Hintergrund.
     Audio.loopFromEnd = !!Audio.loop && s >= Audio.loop.end && el.ended;
     if (Audio.loop && s >= Audio.loop.end) {
-      el.currentTime = Audio.loop.start;
-      Audio.position = Audio.loop.start;
-      updateRecTakePosition();
-      Audio.onPosition?.(Audio.loop.start);
-      // Der Rücksprung läuft nicht über audioSeek() — dieselbe Diskontinuität
-      // explizit auslösen, sonst bleibt der alte Überlappungspuffer des
-      // Zeitdehners gerade beim Loop am hörbarsten stehen.
-      hdApplyTransition('loop', { discontinuous: true });
-      Audio.onLoopWrap?.();
+      loopJump(el);
       return;
     }
+    planLoopJump(el);
 
     // Grenzen einer REC-Vorschau mit Trim-Auswahl (siehe previewRecordingBlob()):
     // anders als beim A-B-Loop kein Rücksprung mitten in der Wiedergabe,
@@ -6101,14 +6137,21 @@ async function setupAudioGraph() {
     // Das Songende meldet sich auch als „pause" — nach einem Loop-Rücksprung
     // steht `ended` dann schon wieder auf false.
     if (!Audio.playing || el.ended || Audio.loopFromEnd) return;
-    dlog('audio:interrupted', { ctxState: Audio.ctx?.state, visibility: document.visibilityState });
-    Audio.playing = false;
-    setPlayIcon(false);
-    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
-    updateHdLoadVisibility();
-    audioNoteIdle('interrupted');
-    updateWakeLock();
-    banner(t('msg.playbackInterrupted'));
+    noteAudioInterrupted();
+  });
+
+  // Nach einer Ansage oder einem kurzen Anruf startet das System das Element
+  // selbst wieder. Dann zieht die App nach: Knopf, Sperrbildschirm, und der
+  // Leerlauf-Timer darf den Ton nicht mitten im Lied anhalten. Eigene Starts
+  // laufen über audioPlay() (audioPlayPending bzw. schon Audio.playing).
+  el.addEventListener('playing', () => {
+    if (el !== Audio.el || !audioResumedByItself(el)) return;
+    dlog('audio:resumed', { ctxState: Audio.ctx?.state, visibility: document.visibilityState });
+    audioPlay().then(() => {
+      setPlayIcon(Audio.playing);
+      if (Audio.playing) { interruptedNotice?.(); interruptedNotice = null; }
+      if (audioPreview) { updateRecPreviewButton(); updateRecTakePosition(); renderRecordingList(); syncBackingPlayState(); }
+    });
   });
 
   el.addEventListener('error', () => dlog('audio:error', { code: el.error?.code }));
@@ -6267,7 +6310,7 @@ async function rebuildAudioGraph(reason) {
     const savedBlobUrl = Audio.blobUrl;
     const savedPosition = Audio.position;
 
-    audioPause();
+    audioPause({ keepWish: true });
 
     const oldEl = Audio.el;
     const oldCtx = Audio.ctx;
@@ -6339,7 +6382,8 @@ async function rebuildAudioGraph(reason) {
     }
 
     await hdApplyTransition('rebuild');
-    if (wasPlaying) await audioPlay();
+    // Lädt gerade eine Spur, startet deren Ende die Wiedergabe.
+    if (wasPlaying && !trackLoad) await audioPlay();
     // Der frische Kontext startet je nach Browser sofort im Zustand „running" —
     // ohne Wiedergabe gleich wieder in den Leerlauf schicken.
     if (!Audio.playing) audioNoteIdle('rebuild');
@@ -6441,11 +6485,30 @@ async function repairSuspectAudioGraph(reason) {
  * `el.paused` bleibt davon unberührt: das Element denkt, es spiele, nur kommt
  * kein Ton mehr durch die Matrix.
  */
-// Nur ein Start-/Resume-Vorgang gleichzeitig: audioPlay() und diese Funktion
-// dürfen nicht beide gleichzeitig an ctx.resume() ziehen — der zweite Aufruf
-// hängt sich an denselben, schon laufenden Versuch an, statt einen eigenen
-// zu starten (Stufe 3 in SLOWPLAY-HD-FIX-PLAN.md).
-let audioStartMutex = null;
+/** Spielt das Element, ohne dass die App es gestartet hat? */
+function audioResumedByItself(el) {
+  return !el.paused && !el.ended && !Audio.playing && !audioPlayPending && !trackLoad && !audioRebuildInFlight;
+}
+
+let interruptedNotice = null; // schließt den Hinweis, sobald es von selbst weitergeht
+
+/** Das System hat die Wiedergabe angehalten: Anzeige und Zustand nachziehen. */
+function noteAudioInterrupted() {
+  dlog('audio:interrupted', { ctxState: Audio.ctx?.state, visibility: document.visibilityState });
+  Audio.playing = false;
+  if (trackLoad) trackLoad.play = false;
+  setPlayIcon(false);
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+  updateHdLoadVisibility();
+  audioNoteIdle('interrupted');
+  updateWakeLock();
+  interruptedNotice?.();
+  interruptedNotice = banner(t('msg.playbackInterrupted'));
+}
+
+// ctx.resume() bleibt offen, solange das Gerät nicht starten darf (etwa im
+// Anruf). Danach gilt der Versuch als gescheitert, statt für immer zu warten.
+const AUDIO_RESUME_TIMEOUT_MS = 2500;
 
 /**
  * Lässt Audio.ctx anlaufen, falls nötig, und liefert erst zurück, wenn
@@ -6456,20 +6519,16 @@ async function audioResumeContext() {
   const ctx = Audio.ctx;
   if (!ctx) return true;
   if (ctx.state === 'running') return true;
-  if (!audioStartMutex) {
-    audioStartMutex = (async () => {
-      try {
-        await ctx.resume();
-      } catch (err) {
-        dlog('audio:ctxresume:fail', { name: err?.name });
-      }
-    })();
-  }
-  const job = audioStartMutex;
+  // Jeder Aufruf versucht es selbst: ein neuer Tipp darf nicht an einem alten,
+  // hängenden Versuch kleben.
+  let timer = null;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, AUDIO_RESUME_TIMEOUT_MS); });
   try {
-    await job;
+    await Promise.race([ctx.resume(), timeout]);
+  } catch (err) {
+    dlog('audio:ctxresume:fail', { name: err?.name });
   } finally {
-    if (audioStartMutex === job) audioStartMutex = null;
+    clearTimeout(timer);
   }
   return ctx === Audio.ctx && ctx.state === 'running';
 }
@@ -6486,13 +6545,8 @@ async function onAudioContextStateChange() {
   if (ctx !== Audio.ctx || !Audio.playing) return;
 
   if (!ok) {
-    dlog('audio:interrupted', { ctxState: ctx.state, visibility: document.visibilityState });
-    Audio.playing = false;
-    setPlayIcon(false);
-    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
-    audioNoteIdle('interrupted');
-    updateWakeLock();
-    banner(t('msg.playbackInterrupted'));
+    noteAudioInterrupted();
+    Audio.el?.pause(); // sonst liefe der Song stumm weiter
   }
 }
 
@@ -6500,6 +6554,51 @@ async function onAudioContextStateChange() {
 // schneller zweiter Stimmwechsel mit `el.src` und den Listenern des ersten
 // kollidieren, bevor dessen `loadedmetadata` eingetroffen ist.
 let audioLoadMutex = null;
+
+/* Was nach dem Laden gelten soll. Solange eine Spur lädt, steht das Element
+   noch auf der alten Spur; Tippen auf Play, Pause oder die Zeitleiste ändert
+   deshalb nur diesen Vermerk, und erst das Ende des Ladens führt ihn aus.
+   { play, pos, count, swapped, done } oder null. Überlappende Ladevorgänge
+   teilen sich einen Vermerk (count), ausgeführt wird er vom letzten. */
+let trackLoad = null;
+
+function beginTrackLoad(play) {
+  if (trackLoad) { trackLoad.count++; return trackLoad; }
+  let finish;
+  const done = new Promise((resolve) => { finish = resolve; });
+  trackLoad = { play, pos: null, count: 1, swapped: false, done, finish };
+  return trackLoad;
+}
+
+/** Ein Ladevorgang ist durch; der letzte stellt Position und Wiedergabe her. */
+async function endTrackLoad(load) {
+  // Nicht mehr der gültige Vermerk, wenn ein REC den Song vertritt (takeTrackLoad).
+  if (load !== trackLoad || --load.count > 0) return;
+  trackLoad = null;
+  try {
+    if (!playerSong || audioPreview) return;
+    if (load.swapped && load.pos !== null) updateSeekUI(audioSeek(load.pos));
+    if (load.play && !Audio.playing) await audioPlayFromControls();
+  } finally {
+    if (!trackLoad) setPlayIcon(Audio.playing);
+    if (!Audio.playing) audioNoteIdle('loaded');
+    load.finish();
+  }
+}
+
+/** Beendet den Vermerk ohne ihn auszuführen und liefert den Wunsch „spielen". */
+function takeTrackLoad() {
+  const load = trackLoad;
+  if (!load) return false;
+  trackLoad = null;
+  load.finish();
+  return load.play;
+}
+
+/** Läuft die Wiedergabe, oder soll sie nach dem Laden laufen? */
+function audioWanted() {
+  return trackLoad ? trackLoad.play : Audio.playing;
+}
 
 // Bumped: analysis now decodes/measures at min(sourceSampleRate, 32 kHz)
 // instead of the source's own rate (see NORMALIZATION_ANALYSIS_SAMPLE_RATE)
@@ -8038,8 +8137,9 @@ async function analyzeNormalizationBuffer(buffer, interrupted = () => false) {
 }
 
 /** Lädt eine Spur in das Element. Läuft schon dieselbe, ist nichts zu tun. */
-async function audioLoadTrack(track) {
-  if (audioLoadMutex) await audioLoadMutex.catch(() => {});
+async function audioLoadTrack(track, stillWanted = () => true) {
+  while (audioLoadMutex) await audioLoadMutex.catch(() => {});
+  if (!stillWanted()) return; // beim Warten schon überholt
   if (Audio.currentKey === track.fileKey) return;
 
   const job = audioLoadTrackNow(track);
@@ -8094,7 +8194,12 @@ async function audioLoadTrackNow(track) {
     // Audio.playing noch auf true vorfindet und fälschlich als „von außen
     // unterbrochen" gilt (siehe der pause-Listener in audioInit()) — derselbe
     // Kniff wie in previewRecordingBlob()/audioReset().
-    if (Audio.playing) audioPause();
+    if (trackLoad) {
+      // Bis hierher lief die alte Spur weiter: an ihrem jetzigen Stand geht es weiter.
+      if (Audio.playing || trackLoad.pos === null) trackLoad.pos = audioLivePosition();
+      trackLoad.swapped = true;
+    }
+    if (Audio.playing) audioPause({ keepWish: true });
     try {
       await new Promise((resolve, reject) => {
         const onReady = () => { cleanup(); resolve(); };
@@ -8110,6 +8215,7 @@ async function audioLoadTrackNow(track) {
       });
     } catch (err) {
       URL.revokeObjectURL(url);
+      Audio.currentKey = null; // die alte Spur ist nicht mehr im Element
       throw err;
     }
 
@@ -8197,6 +8303,8 @@ async function rememberDuration(track, duration, sourceMetadata = null) {
  * sie danach mit „spielt" (LOG-4).
  */
 let audioPauseGeneration = 0;
+let audioStartCount = 0;      // der jüngste Startversuch meldet ein Scheitern
+let playFailedNotice = null;  // nur ein Hinweis, auch bei mehrfachem Tippen
 
 /**
  * Startet die Wiedergabe.
@@ -8206,6 +8314,20 @@ let audioPauseGeneration = 0;
  *   während es still blieb (LOG-3).
  */
 async function audioPlay() {
+  if (trackLoad) {
+    const load = trackLoad;
+    load.play = true;
+    setPlayIcon(true);
+    // Safari erlaubt den späteren Start nur, wenn das Element schon in der
+    // Nutzergeste einmal gestartet wurde. Sofort wieder angehalten, also stumm.
+    if (Audio.el && !Audio.playing) {
+      Audio.el.play().catch(() => {});
+      Audio.el.pause();
+      audioResumeContext();
+    }
+    await load.done;
+    return Audio.playing;
+  }
   // Läuft der Start noch (el.play() + Context-Resume), darf kein Leerlauf-
   // Suspend dazwischenfunken. Der Aufruf unten bleibt synchron — el.play()
   // ist weiter der erste await (Safari-Geste).
@@ -8246,11 +8368,15 @@ async function audioPlayStart() {
   // zeigt die App „spielt", während noch kein Ton kommt, und ein frühes
   // statechange fände Audio.playing noch auf false vor und würde verworfen
   // (Befund 7 in SLOWPLAY-HD-FIX-PLAN.md).
+  const start = ++audioStartCount;
   const ctxOk = await audioResumeContext();
   if (!ctxOk) {
+    if (start !== audioStartCount) return false; // ein neuerer Tipp versucht es noch
     dlog('audio:play:fail', { name: 'ctx-not-running' });
     Audio.el.pause();
-    bannerError(t('msg.playbackStartFailed'), 'AUDIO-PLAY', new Error('Der AudioContext lief nicht an.'));
+    audioNoteIdle('play-failed');
+    playFailedNotice?.();
+    playFailedNotice = bannerError(t('msg.playbackStartFailed'), 'AUDIO-PLAY', new Error('Der AudioContext lief nicht an.'));
     return false;
   }
 
@@ -8263,6 +8389,7 @@ async function audioPlayStart() {
   }
 
   Audio.playing = true;
+  playFailedNotice?.(); playFailedNotice = null;
   // Nach einer Freigabe der Mediensteuerung (siehe mediaSessionRelease) alles
   // wieder anmelden, bevor der Zustand „playing" gesetzt wird.
   if (mediaSessionReleased) updateMediaSession();
@@ -8291,8 +8418,9 @@ async function audioPlayFromControls() {
   return audioPlay();
 }
 
-function audioPause() {
+function audioPause({ keepWish = false } = {}) {
   audioPauseGeneration++;
+  if (trackLoad && !keepWish) trackLoad.play = false;
   if (!Audio.ready) return;
   Audio.el.pause();
   Audio.playing = false;
@@ -8403,6 +8531,8 @@ function audioSeek(seconds) {
   // sonst stoppte der Sprung sofort an der Grenze, siehe timeupdate).
   const b = Audio.previewBound;
   if (b) s = Math.max(b.start, Math.min(s, Math.max(b.start, b.end - 0.15)));
+  // Während des Ladens ist die Länge kurz unbekannt; dann bleibt der Vermerk stehen.
+  if (trackLoad && Audio.duration > 0) trackLoad.pos = s;
   Audio.position = s;
   if (Audio.el) Audio.el.currentTime = s;
   lastPosLog = { wall: performance.now(), pos: s };
@@ -8967,7 +9097,7 @@ async function audioReset() {
   // audioLoadTrackNow bliebe für immer offen, der Mutex für immer belegt,
   // und jeder künftige Stimmwechsel würde auf ewig hängen.
   const resetToken = openPlayerToken;
-  if (audioLoadMutex) await audioLoadMutex.catch(() => {});
+  while (audioLoadMutex) await audioLoadMutex.catch(() => {});
   // Inzwischen wurde doch schon ein neuer Song geöffnet (schneller
   // Doppel-Tipp: schließen, sofort einen anderen Song öffnen) — dessen
   // gerade geladene Spur gehört nicht mehr uns, nichts mehr anfassen.
@@ -11732,11 +11862,12 @@ let loadToken = 0;
  */
 async function selectTrack(track, userChoice = false) {
   if (!playerSong || track.broken) return;
+  const token = ++loadToken;
   // Eine laufende REC-Vorschau hat Audio.el gerade belegt — vor dem
   // Stimmwechsel erst normal weiterlaufen lassen, sonst würde audioLoadTrack()
   // gleich wieder wegwerfen, was previewRecordingBlob() sich fürs Zurück gemerkt hat.
   await endRecordingPreview();
-  const token = ++loadToken;
+  if (!playerSong || token !== loadToken) return;
 
   playerVoice = track.fileKey;
   if (userChoice && track.voice !== 'OTHER' && settings.lastVoice !== track.voice) {
@@ -11744,35 +11875,25 @@ async function selectTrack(track, userChoice = false) {
   }
   renderVoiceSelect();
 
-  if (Audio.currentKey === track.fileKey) {
+  if (Audio.currentKey === track.fileKey && !audioLoadMutex) {
     renderVoiceSelect();
     updateMediaSession();
     return;
   }
 
-  const pos = Audio.position;
-  const wasPlaying = Audio.playing;
-
+  const load = beginTrackLoad(Audio.playing);
   try {
-    await audioLoadTrack(track);
+    await audioLoadTrack(track, () => !!playerSong && token === loadToken);
   } catch (err) {
     // Inzwischen wurde eine andere Stimme oder ein anderer Song gewählt, oder
     // der Player wurde ganz geschlossen — dann gehört der Fehler nicht mehr
     // zur aktuellen Auswahl.
     if (playerSong && token === loadToken) markBroken(track, err);
-    return;
+  } finally {
+    await endTrackLoad(load);
   }
-  // playerSong: der Player kann während des Ladens geschlossen worden sein
-  // (closePlayer setzt es auf null, ohne loadToken anzufassen) — dann darf
-  // hier nicht plötzlich wieder Ton losgehen.
   if (!playerSong || token !== loadToken) return;
 
-  audioSeek(pos);
-  if (wasPlaying) await audioPlay();
-
-  // Beim Songwechsel stellt openPlayer() das Symbol auf „Abspielen", der neue
-  // Song läuft aber gleich weiter.
-  setPlayIcon(Audio.playing);
   renderVoiceSelect();
   updateMediaSession();
 }
@@ -11863,6 +11984,7 @@ function updateSeekUI(seconds) {
 }
 
 function setPlayIcon(playing) {
+  if (trackLoad) playing = trackLoad.play; // zeigt, was nach dem Laden gilt
   updateMiniPlayerPlayState(playing);
   // Bei einem Platzhalter-Song hält setPlayerFootUnavailable() das
   // Verbotssymbol — kein anderer Aufrufer (Mediensitzung, REC-Vorschau,
@@ -12023,8 +12145,9 @@ async function tryPlaySongFromRecording(song, token) {
     // lief es kurz an und wurde danach wieder pausiert — auf dem iPhone, wo
     // der AudioContext-Start Hunderte Millisekunden dauert, war es dabei
     // hörbar und lief teils weiter, während der Knopf „Pause" zeigte.
-    const autoplay = pendingAutoPlay;
-    pendingAutoPlay = false;
+    //
+    // Ab hier übernimmt die Vorschau das Laden (sie wartet sonst auf den Vermerk).
+    const autoplay = takeTrackLoad();
     await previewRecordingBlob(blob, { savedId: best.id, anchor: best.anchor, asSong: true }, recordingTrimRange(best), { autoplay });
   } catch (err) {
     bannerError(t('msg.recordingPlayFailed'), 'REC-PLAY', err);
@@ -12034,8 +12157,17 @@ async function tryPlaySongFromRecording(song, token) {
 }
 
 async function openPlayer(songId) {
-  if (recHost === 'player') recStartGeneration++;
   const token = ++openPlayerToken;
+  const hold = { load: null };
+  try {
+    await openPlayerSong(songId, token, hold);
+  } finally {
+    if (hold.load) await endTrackLoad(hold.load);
+  }
+}
+
+async function openPlayerSong(songId, token, hold) {
+  if (recHost === 'player') recStartGeneration++;
   // Während der neue Datensatz noch aus IndexedDB kommt, gehört playerSong
   // weiterhin zum vorigen Titel. Das Menü kurz sperren, statt eine Suche mit
   // diesem veralteten Zustand zuzulassen.
@@ -12052,6 +12184,20 @@ async function openPlayer(songId) {
     showView('songs');
     return;
   }
+
+  // Der bisherige Song hält sofort an, sonst spielte er unter dem neuen Titel
+  // weiter, bis dieser geladen ist. Lief er, läuft gleich der neue; ein Song,
+  // der nur einen REC hat, startet nur auf ausdrücklichen Wunsch. Was mit der
+  // Aufnahme zusammen gestartet wurde, endet auch mit ihr.
+  const wasPlaying = Audio.playing;
+  const carryOn = audioWanted() && !!preferredTrack(song)
+    && !(recHost === 'player' && recMediaRecorder?.__recSession?.stopSong);
+  hold.load = beginTrackLoad(false);
+  trackLoad.play = pendingAutoPlay || carryOn;
+  trackLoad.pos = 0;
+  pendingAutoPlay = false;
+  loadToken++; // ein noch ladender Stimmwechsel gehört zum alten Song
+  if (wasPlaying) audioPause({ keepWish: true });
 
   // Der Player ist ein dauerhafter Reiter — ein Songwechsel läuft nie über
   // closePlayer(), sondern direkt über einen erneuten openPlayer()-Aufruf.
@@ -12144,7 +12290,7 @@ async function openPlayer(songId) {
   // unhörbar. Vor dem Laden der neuen Spur, sonst kämen sich Neuaufbau und
   // Ladevorgang um dasselbe Element in die Quere — und nur bei stehender
   // Wiedergabe, sonst spielte der Neuaufbau kurz den alten Titel weiter.
-  if (!Audio.playing) await repairSuspectAudioGraph('song-change');
+  if (!wasPlaying) await repairSuspectAudioGraph('song-change');
   if (token !== openPlayerToken) return;
   // Erst jetzt steht der AudioContext; renderSlowMode() hängt daran, ob der
   // Zeitdehner schon versucht wurde (siehe hdInitBlocked).
@@ -12224,31 +12370,22 @@ async function openPlayer(songId) {
     } else {
       banner(t('msg.noRecordingForSong'), { kind: 'error' });
     }
-    // Die Absicht „gleich losspielen" galt dem übersprungenen Song, nicht
-    // dem übernächsten Handgriff — sonst startet der nächste von Hand
-    // geöffnete Song ungefragt von selbst.
-    pendingAutoPlay = false;
     return;
   }
 
   $('#player-foot').hidden = false;
   await selectTrack(first);
   if (token !== openPlayerToken) return;
+  // Nicht ladbar: Play darf nicht die Spur des vorigen Songs starten.
+  if (first.broken && !song.tracks.some((tr) => tr.fileKey === Audio.currentKey)) Audio.currentKey = null;
 
   // Setlisten-Programm: Stimme/Tempo des aktuellen Schritts gelten für jeden
   // Song neu, weil jeder Song eigene Spuren hat (siehe 5.2 der Anweisung).
   if (routine?.scope === 'setlist' && playQueue && routine.targetId === playQueue.id) {
-    // Abwarten: das gleich folgende pendingAutoPlay darf erst loslaufen, wenn
-    // die Stimme dieses Schritts wirklich geladen ist (siehe routineApplyStep).
+    // Abwarten: gestartet wird erst, wenn die Stimme dieses Schritts wirklich
+    // geladen ist (siehe routineApplyStep).
     await routineApplyStep();
     if (token !== openPlayerToken) return;
-  }
-
-  // Beim automatischen Weiterschalten in einer Playlist gleich losspielen.
-  if (pendingAutoPlay) {
-    pendingAutoPlay = false;
-    await audioPlay();
-    setPlayIcon(Audio.playing);
   }
 
   showReplacedNotice(song);
@@ -12436,7 +12573,7 @@ async function renderQueue() {
       'aria-label': unplayable ? `${songLabel(song)} — ${t('songs.placeholderBadge')}` : null,
       onclick: song ? () => {
         playQueue.index = index;
-        pendingAutoPlay = Audio.playing;
+        pendingAutoPlay = audioWanted();
         navigate(`#song/${item.id}`, { replace: true });
       } : null,
     }, song ? songLabel(song) : item.title);
@@ -12481,7 +12618,7 @@ function removeFromQueue(index) {
     // Der laufende Titel ist weg — zum jetzt an seiner Stelle stehenden
     // (verfügbaren) Titel weiterschalten, so wie „Nächstes Lied" es tut.
     playQueue.index = index - 1;
-    playlistStep(1, Audio.playing);
+    playlistStep(1, audioWanted());
   } else {
     if (index < playQueue.index) playQueue.index -= 1;
     renderQueue();
@@ -12628,7 +12765,7 @@ function closePlayer() {
 /* ---------- Bedienelemente ---------------------------------------------- */
 
 $('#btn-play').addEventListener('click', async () => {
-  if (Audio.playing) {
+  if (audioWanted()) {
     audioPause();
     setPlayIcon(false);
     // Von Hand pausiert: die Wiedergabe steht, ein fälliger Neuaufbau (siehe
@@ -12637,7 +12774,7 @@ $('#btn-play').addEventListener('click', async () => {
     // 05.09. war das genau der Fall: markiert, aber nie eingelöst. Nicht
     // abgewartet, das Symbol soll sofort umspringen; audioPlayFromControls()
     // wartet von sich aus, falls gleich wieder gestartet wird.
-    repairSuspectAudioGraph('pause').catch((err) => dlog('audio:repair', { name: err?.name }));
+    if (!trackLoad) repairSuspectAudioGraph('pause').catch((err) => dlog('audio:repair', { name: err?.name }));
   } else {
     await audioPlayFromControls();
     setPlayIcon(Audio.playing);
@@ -12651,19 +12788,22 @@ $('#btn-play').addEventListener('click', async () => {
   if (audioPreview) { updateRecPreviewButton(); updateRecTakePosition(); renderRecordingList(); syncBackingPlayState(); }
 });
 
-$('#btn-restart').addEventListener('click', () => {
+/** „Zurück", im Player wie auf dem Sperrbildschirm. */
+function playerBack() {
   // Während einer REC-Vorschau gilt „Zurück" dem REC selbst —
   // ein Sprung zum vorherigen Song wäre hier nur verwirrend.
-  if (audioPreview) { updateSeekUI(audioSeek(0)); return; }
+  // Vertritt der REC den Song, zählt er wie einer.
+  if (audioPreview && !audioPreview.tag?.asSong) { updateSeekUI(audioSeek(0)); return; }
   // Wie bei echten Musik-Playern: ist man schon (fast) am Anfang, springt
   // „Zurück" zum vorherigen Titel statt stur bei 0 stehen zu bleiben.
-  if (Audio.position < 2) {
-    if (playQueue) { playlistStep(-1, Audio.playing); return; }
-    goToPreviousLibrarySong(Audio.playing);
+  if (Audio.position - seekWindow().base < 2) {
+    if (playQueue) { playlistStep(-1, audioWanted()); return; }
+    goToPreviousLibrarySong(audioWanted());
     return;
   }
   updateSeekUI(audioSeek(0));
-});
+}
+$('#btn-restart').addEventListener('click', playerBack);
 
 /**
  * Nächster Song der Bibliothek in alphabetischer Reihenfolge — so lässt
@@ -12728,8 +12868,8 @@ $('#btn-next').addEventListener('click', async () => {
   // Anders als „Zurück" hat „Weiter" keine REC-eigene Bedeutung — läuft
   // gerade eine Vorschau, erst sauber beenden statt sie hängen zu lassen.
   if (audioPreview) await endRecordingPreview();
-  if (playQueue) { playlistStep(1, Audio.playing); return; }
-  goToNextLibrarySong(Audio.playing);
+  if (playQueue) { playlistStep(1, audioWanted()); return; }
+  goToNextLibrarySong(audioWanted());
 });
 $('#btn-back10').addEventListener('click', () => updateSeekUI(audioSeek(Audio.position - 10)));
 
@@ -13005,13 +13145,18 @@ function activateLoop() {
   updateLoopUI();
 }
 
+/** Genaue Stelle für A und B; während des Ladens die, an der es weitergeht. */
+function songPositionNow() {
+  return trackLoad?.pos ?? audioLivePosition();
+}
+
 $('#btn-loop-a').addEventListener('click', async () => {
   // Audio.position gehört sonst dem gerade angehörten REC, nicht dem Song.
   await endRecordingPreview();
   // Lief ein gespeicherter Loop, beginnt hier ein neuer spontaner — dessen
   // Ende darf nicht vom gespeicherten übrig bleiben.
   if (activeLoopId !== null) { loopB = null; loopOn = false; }
-  loopA = Audio.position;
+  loopA = songPositionNow();
   if (loopB !== null && loopB <= loopA) loopB = null;
   activeLoopId = null;
   updateLoopUI();
@@ -13022,7 +13167,7 @@ $('#btn-loop-a').addEventListener('click', async () => {
 $('#btn-loop-b').addEventListener('click', async () => {
   await endRecordingPreview();
   if (activeLoopId !== null) { loopA = null; loopOn = false; }
-  loopB = Audio.position;
+  loopB = songPositionNow();
   if (loopA !== null && loopA >= loopB) loopA = null;
   activeLoopId = null;
   renderLoopList();
@@ -13480,6 +13625,10 @@ function recConstraints() {
    die aber nicht jeder Browser herausgibt (Safari meist nicht). */
 const REC_HEADSET_LABEL_RE = /bluetooth|airpods|air pods|beats|buds|headset|hands[\s-]?free|freisprech|\bhfp\b|\bbt\b/i;
 const REC_BUILTIN_LABEL_RE = /built[\s-]?in|internal|eingebaut|integriert|microphone array|mikrofonarray|wbudowan/i;
+// Handys nennen ihr eigenes Mikrofon anders: „iPhone Mikrofon", bei Chrome
+// unter Android „Speakerphone". „Headset earpiece" steht dort immer dabei.
+const REC_PHONE_MIC_RE = /(iphone|ipad).*mi[ck]ro|mi[ck]ro.*(iphone|ipad)|^speakerphone$/i;
+const REC_NO_HEADSET_RE = /earpiece|wired|usb/i;
 
 function isLikelyHeadsetInput(label) {
   return REC_HEADSET_LABEL_RE.test(String(label || ''));
@@ -13628,10 +13777,6 @@ function setRecUI(recording) {
 // Länge des Takes — sonst lägen Wellenform, Zuschnitt und Dauer daneben.
 let recPausedMs = 0;
 let recPauseStartedAt = 0;
-// Handys nennen ihr eigenes Mikrofon anders: „iPhone Mikrofon", bei Chrome
-// unter Android „Speakerphone". „Headset earpiece" steht dort immer dabei.
-const REC_PHONE_MIC_RE = /(iphone|ipad).*mi[ck]ro|mi[ck]ro.*(iphone|ipad)|^speakerphone$/i;
-const REC_NO_HEADSET_RE = /earpiece|wired|usb/i;
 
 /** Bisher aufgenommene Sekunden, ohne Pausen. */
 function recElapsedSec() {
@@ -14121,6 +14266,7 @@ async function startRecording({ withSong = false } = {}) {
     micNotice = banner(t(micErrorKey(err)), { kind: 'error' });
     return;
   }
+  micNotice?.(); micNotice = null;
   updateRecInputWarning(recStream);
 
   recMimeType = pickRecMimeType();
@@ -14174,7 +14320,7 @@ async function startRecording({ withSong = false } = {}) {
   if (withSong) {
     const recorder = recMediaRecorder;
     recStarting = true;
-    const playing = Audio.playing || await audioPlay();
+    const playing = (Audio.playing && !trackLoad) || await audioPlay();
     recStarting = false;
     setPlayIcon(Audio.playing);
     if (!playing || !stillCurrent() || recMediaRecorder !== recorder) {
@@ -14210,6 +14356,18 @@ async function startRecording({ withSong = false } = {}) {
   startLevelMeter(recStream);
   updateWakeLock();
 }
+
+/** Wo man das Mikrofon nachträglich erlaubt, hängt vom Gerät ab: die
+ *  installierte App hat keine Adresszeile, das iPhone regelt es zentral. */
+function micDeniedKey({ ios, android, installed }) {
+  if (ios) return 'msg.micDeniedIos';
+  return android && installed ? 'msg.micDeniedAndroid' : 'msg.micDenied';
+}
+
+// Für den Tuner und die Übungen im iframe (gleiche Herkunft).
+window.chorMicDeniedText = () => t(micErrorKey({ name: 'NotAllowedError' }));
+
+let micNotice = null; // nur ein Mikrofon-Hinweis, auch bei mehrfachem Tippen
 
 /** Passender Hinweistext zu einem getUserMedia-Fehler. */
 function micErrorKey(err) {
@@ -14266,7 +14424,6 @@ let levelPaused = false;
 // Wellenform auf der Take-Karte (siehe drawTakeWaveform). Gedeckelt bei
 // LEVEL_TAKE_MAX Spalten (~27 Minuten bei 80ms/Spalte); ist der Deckel
 // erreicht, wird die bisherige Liste ausgedünnt und ab da nur noch jede
-  micNotice?.(); micNotice = null;
 // levelTakeStride-te Spalte übernommen — die Form bleibt, der Speicher bleibt
 // begrenzt. Zurückgesetzt bei startLevelMeter() sowie beim Verwerfen/
 // Speichern des Takes, nicht bei stopLevelMeter().
@@ -14357,18 +14514,6 @@ function startLevelMeter(stream) {
     // Ein einzelner Sample-Ausschlag nahe Vollausschlag bedeutet bereits
     // Verzerrung — die Textwarnung bleibt kurz stehen, sonst wäre ein
     // Spitzenwert bei 60 Bildern pro Sekunde kaum zu sehen.
-/** Wo man das Mikrofon nachträglich erlaubt, hängt vom Gerät ab: die
- *  installierte App hat keine Adresszeile, das iPhone regelt es zentral. */
-function micDeniedKey({ ios, android, installed }) {
-  if (ios) return 'msg.micDeniedIos';
-  return android && installed ? 'msg.micDeniedAndroid' : 'msg.micDenied';
-}
-
-// Für den Tuner und die Übungen im iframe (gleiche Herkunft).
-window.chorMicDeniedText = () => t(micErrorKey({ name: 'NotAllowedError' }));
-
-let micNotice = null; // nur ein Mikrofon-Hinweis, auch bei mehrfachem Tippen
-
     if (peak >= 0.985) levelClipUntil = Date.now() + 1500;
     rn('meterWarning').hidden = Date.now() >= levelClipUntil;
 
@@ -15223,12 +15368,23 @@ async function previewRecordingBlob(blob, tag, range, { autoplay = true } = {}) 
     catch (err) { bannerError(t('msg.recPrepareFailed'), 'AUDIO-INIT', err); return; }
   }
 
+  // Lädt noch die Spur des Songs, erst fertig werden lassen — sonst landete sie
+  // hinterher über dem REC im selben Element. Ihr Startwunsch gilt fürs Zurück.
+  let songWanted = false;
+  const openedSong = openPlayerToken;
+  while (trackLoad) {
+    songWanted = trackLoad.play;
+    trackLoad.play = false;
+    await trackLoad.done;
+    if (openedSong !== openPlayerToken) return; // inzwischen ein anderer Song
+  }
+
   // Läuft schon eine Vorschau, gilt weiter der allererste Rücksprungpunkt —
   // sonst würde ein zweiter angehörter REC den echten Song überschreiben.
   const prior = audioPreview;
   const returnTrack = prior ? prior.returnTrack : (playerVoice ? trackByVoiceKey(playerVoice) : null);
   const returnPos = prior ? prior.returnPos : audioLivePosition();
-  const returnPlaying = prior ? prior.returnPlaying : Audio.playing;
+  const returnPlaying = prior ? prior.returnPlaying : (Audio.playing || songWanted);
   const returnFootHidden = prior ? prior.returnFootHidden : $('#player-foot').hidden;
   const returnFootUnavailable = prior ? prior.returnFootUnavailable : $('#player-foot').classList.contains('player-foot--unavailable');
 
@@ -19269,7 +19425,7 @@ function updateMediaSession() {
     ms.metadata = new MediaMetadata({
       title: playerSong.title,
       artist: voiceLabel || t('player.mediaArtistFallback'),
-      album: (playerSong.collections || [])[0] || 'BVG',
+      album: (playerSong.collections || [])[0] || '',
       artwork: [{ src: './icon-512.png', sizes: '512x512', type: 'image/png' }],
     });
   } catch { /* ältere Browser ohne MediaMetadata */ }
@@ -19285,16 +19441,13 @@ function updateMediaSession() {
   set('seekto', (d) => { if (d?.seekTime != null) updateSeekUI(audioSeek(d.seekTime)); });
   // Dieselbe Bedeutung wie die Knöpfe im Player: außerhalb einer Playlist
   // führt „weiter" durch die Bibliothek, statt gar nichts zu tun.
-  set('previoustrack', async () => {
-    if (audioPreview) await endRecordingPreview();
-    if (playQueue) playlistStep(-1);
-  });
+  set('previoustrack', playerBack);
   set('nexttrack', async () => {
     // Wie beim Knopf im Player: läuft eine REC-Vorschau, erst sauber
     // beenden statt sie beim Songwechsel hängen zu lassen.
     if (audioPreview) await endRecordingPreview();
     if (playQueue) playlistStep(1);
-    else goToNextLibrarySong(Audio.playing);
+    else goToNextLibrarySong(audioWanted());
   });
 
   updateMediaPosition();
@@ -20948,11 +21101,11 @@ function playlistStep(delta, autoplay) {
   playQueue.index = i;
   if (playerSong && playerSong.id === playQueue.items[i].id) {
     updateSeekUI(audioSeek(0));
-    if (autoplay ?? Audio.playing) audioPlay().then(() => setPlayIcon(Audio.playing));
+    if (autoplay ?? audioWanted()) audioPlay().then(() => setPlayIcon(Audio.playing));
     renderQueue();
     return;
   }
-  pendingAutoPlay = autoplay ?? Audio.playing;
+  pendingAutoPlay = autoplay ?? audioWanted();
   navigate(`#song/${playQueue.items[i].id}`, { replace: true });
 }
 
@@ -25015,6 +25168,25 @@ function runSelfTests() {
     failed.push('ohne Alternative müsste pickBuiltInMicId beim Headset bleiben');
   }
   checks++;
+  // So nennen Handys ihr eigenes Mikrofon.
+  for (const [labels, want] of [
+    [['iPhone Mikrofon', 'AirPods Pro'], 'd0'], [['Soundcore', 'iPad-Mikrofon'], 'd1'], [['iPhone Microphone'], null],
+    [['Speakerphone', 'Headset earpiece', 'Bluetooth headset'], 'd0'], [['Speakerphone', 'Headset earpiece'], null],
+    [['MacBook Pro-Mikrofon', 'iPhone Mikrofon'], null], [['iPhone Mikrofon', 'USB Audio'], null],
+  ]) {
+    const got = pickBuiltInMicId(labels.map((label, i) => ({ kind: 'audioinput', deviceId: `d${i}`, label })));
+    if (got !== want) failed.push(`pickBuiltInMicId(${labels.join(', ')}): ${got} statt ${want}`);
+  }
+  for (const [env, want] of [
+    [{ ios: true, installed: true }, 'msg.micDeniedIos'], [{ ios: true }, 'msg.micDeniedIos'],
+    [{ android: true, installed: true }, 'msg.micDeniedAndroid'], [{ android: true }, 'msg.micDenied'], [{ installed: true }, 'msg.micDenied'],
+  ]) if (micDeniedKey(env) !== want) failed.push(`micDeniedKey(${JSON.stringify(env)}) ist nicht ${want}`);
+  if (Math.abs(loopJumpDelay(9.8, 10, .5) - 400) > 1) {
+    failed.push('loopJumpDelay(): rechnet das Tempo nicht ein');
+  }
+  if (loopJumpDelay(5, 10, 1) !== null || loopJumpDelay(10.1, 10, 1) !== 0) {
+    failed.push('loopJumpDelay(): plant zu früh oder in die Vergangenheit');
+  }
   if (pickBuiltInMicId(undefined) !== null) {
     failed.push('pickBuiltInMicId müsste eine fehlende Geräteliste verkraften');
   }
@@ -25168,25 +25340,6 @@ function runSelfTests() {
   // Unsinnige Werte dürfen nicht in ein NaN laufen, das später stumm im
   // schedule() des Zeitdehners landet.
   checks++;
-  // So nennen Handys ihr eigenes Mikrofon.
-  for (const [labels, want] of [
-    [['iPhone Mikrofon', 'AirPods Pro'], 'd0'], [['Soundcore', 'iPad-Mikrofon'], 'd1'], [['iPhone Microphone'], null],
-    [['Speakerphone', 'Headset earpiece', 'Bluetooth headset'], 'd0'], [['Speakerphone', 'Headset earpiece'], null],
-    [['MacBook Pro-Mikrofon', 'iPhone Mikrofon'], null], [['iPhone Mikrofon', 'USB Audio'], null],
-  ]) {
-    const got = pickBuiltInMicId(labels.map((label, i) => ({ kind: 'audioinput', deviceId: `d${i}`, label })));
-    if (got !== want) failed.push(`pickBuiltInMicId(${labels.join(', ')}): ${got} statt ${want}`);
-  }
-  for (const [env, want] of [
-    [{ ios: true, installed: true }, 'msg.micDeniedIos'], [{ ios: true }, 'msg.micDeniedIos'],
-    [{ android: true, installed: true }, 'msg.micDeniedAndroid'], [{ android: true }, 'msg.micDenied'], [{ installed: true }, 'msg.micDenied'],
-  ]) if (micDeniedKey(env) !== want) failed.push(`micDeniedKey(${JSON.stringify(env)}) ist nicht ${want}`);
-  if (Math.abs(loopJumpDelay(9.8, 10, .5) - 400) > 1) {
-    failed.push('loopJumpDelay(): rechnet das Tempo nicht ein');
-  }
-  if (loopJumpDelay(5, 10, 1) !== null || loopJumpDelay(10.1, 10, 1) !== 0) {
-    failed.push('loopJumpDelay(): plant zu früh oder in die Vergangenheit');
-  }
   if (hdSemitonesForRate(0) !== 0) failed.push('hdSemitonesForRate(0) müsste 0 liefern');
   checks++;
   if (hdSemitonesForRate(-1) !== 0) failed.push('hdSemitonesForRate(-1) müsste 0 liefern');
@@ -30665,7 +30818,7 @@ function loadGrooveLab() {
 async function openGrooveLab(entry = 'egg') {
   // Zwei Audioquellen sollen nie gegeneinander spielen. Die vorhandene
   // Aufnahme wird sauber pausiert, bevor das unabhängige Lab startet.
-  if (Audio.playing) audioPause();
+  if (audioWanted()) audioPause();
   try {
     const lab = await loadGrooveLab();
     lab.open({
@@ -30896,7 +31049,7 @@ function metronomeInBackground() {
 }
 
 function openToolFrame(page, titleKey, query = '') {
-  if (Audio.playing) audioPause();
+  if (audioWanted()) audioPause();
   const host = $('#tool-frame');
   // Andere Tools gibt es immer nur einmal; das Metronom bleibt, falls es läuft.
   for (const other of host.querySelectorAll('iframe:not([data-tool="metronome"])')) {
@@ -31014,12 +31167,15 @@ function updateMetronomeFab() {
   $('#metronome-fab-stop').setAttribute('aria-label', t('tools.metronomeFab.stopAria'));
 }
 
+let metronomePulseTimer = null;
 function pulseMetronomeFab(level) {
   const fab = $('#metronome-fab');
   if (!fab || fab.hidden || !level) return;
   const ring = $('#metronome-fab-open');
   ring.classList.remove('is-beat', 'is-accent');
   ring.classList.add(level >= 3 ? 'is-accent' : 'is-beat');
+  clearTimeout(metronomePulseTimer);
+  metronomePulseTimer = setTimeout(() => ring.classList.remove('is-beat', 'is-accent'), 120);
 }
 
 function stopBackgroundMetronome() {
@@ -31206,7 +31362,6 @@ function sanitizeProgress(raw) {
     };
   }
   return out;
-let metronomePulseTimer = null;
 }
 
 /** Tage älter als PROGRESS_DAYS (relativ zu `today`) entfernen. */
@@ -31214,8 +31369,6 @@ function pruneProgress(data, today = progressDate()) {
   const [y, m, d] = today.split('-').map(Number);
   const cutoff = progressDate(new Date(y, m - 1, d - (PROGRESS_DAYS - 1)));
   for (const date of Object.keys(data.days)) if (date < cutoff) delete data.days[date];
-  clearTimeout(metronomePulseTimer);
-  metronomePulseTimer = setTimeout(() => ring.classList.remove('is-beat', 'is-accent'), 120);
   for (const area of Object.keys(data.recent)) {
     data.recent[area] = data.recent[area].filter((r) => r.d >= cutoff);
     if (!data.recent[area].length) delete data.recent[area];
