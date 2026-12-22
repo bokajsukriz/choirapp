@@ -2014,6 +2014,11 @@ export const STRINGS = {
     'backup.restoreDiscardedRecs': ' {recs} verworfen, weil die Audiodaten fehlen oder beschädigt sind.',
     'backup.restoreDiscardedTracks': ' {tracks} verworfen, weil der Inhalt beschädigt ist oder nicht zu einer Audiodatei passt.',
     'backup.restoreDiscardedScores': ' {scores} verworfen, weil der Inhalt beschädigt ist oder nicht zu einer PDF-Datei passt.',
+    'backup.restoreDiscardedHint': ' Ist dein Handy fast voll? Dann schaffe Platz und spiele die Datei noch einmal ein; es wird nichts doppelt angelegt.',
+    'backup.restoreUnread': 'Nicht gelesen: {files}. Schaffe etwas Platz auf dem Handy und spiele die Sicherung noch einmal ein; es wird nichts doppelt angelegt.',
+    'count.fileOne': '1 Datei',
+    'count.fileMany': '{n} Dateien',
+    'count.fileFew': '{n} Dateien',
 
     /* Meldungen, Dialoge und Listentexte, die JavaScript erzeugt. */
     'common.delete': 'Löschen',
@@ -4978,6 +4983,11 @@ export const STRINGS = {
     'backup.restoreDiscardedRecs': ' {recs} discarded because the audio data is missing or damaged.',
     'backup.restoreDiscardedTracks': ' {tracks} discarded because the content is damaged or does not match an audio file.',
     'backup.restoreDiscardedScores': ' {scores} discarded because the content is damaged or does not match a PDF file.',
+    'backup.restoreDiscardedHint': ' Is your phone almost full? Then free up some space and restore the file again; nothing is added twice.',
+    'backup.restoreUnread': 'Could not read {files} just now. Free up some space on your phone and restore the backup again; nothing is added twice.',
+    'count.fileOne': '1 file',
+    'count.fileMany': '{n} files',
+    'count.fileFew': '{n} files',
 
     /* Meldungen, Dialoge und Listentexte, die JavaScript erzeugt. */
     'common.delete': 'Delete',
@@ -7942,6 +7952,11 @@ export const STRINGS = {
     'backup.restoreDiscardedRecs': ' Odrzucono: {recs}, bo brakuje danych dźwiękowych albo są uszkodzone.',
     'backup.restoreDiscardedTracks': ' Odrzucono: {tracks}, bo treść jest uszkodzona albo nie pasuje do pliku dźwiękowego.',
     'backup.restoreDiscardedScores': ' Odrzucono: {scores}, bo treść jest uszkodzona albo nie pasuje do pliku PDF.',
+    'backup.restoreDiscardedHint': ' Telefon jest prawie pełny? Zwolnij miejsce i wczytaj plik jeszcze raz; nic się nie zdubluje.',
+    'backup.restoreUnread': 'Nie udało się teraz odczytać: {files}. Zwolnij trochę miejsca w telefonie i wczytaj kopię jeszcze raz; nic się nie zdubluje.',
+    'count.fileOne': '1 plik',
+    'count.fileMany': '{n} plików',
+    'count.fileFew': '{n} pliki',
 
     /* Meldungen, Dialoge und Listentexte, die JavaScript erzeugt. */
     'common.delete': 'Usuń',

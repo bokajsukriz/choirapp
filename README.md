@@ -153,6 +153,8 @@ befüllt).
 - **Zusammenführen** heißt: Fehlendes kommt dazu, nichts wird ersetzt. Erst
   Texte, Loops, Setlisten und Einstellungen, dann eigene PDFs und RECs, zuletzt
   die Songdateien — wird der Speicher voll, fehlt nur neu Importierbares.
+  Lässt sich eine Datei nicht lesen (volles Gerät), versucht die App es noch
+  einmal; nach drei solchen Dateien in Folge bricht sie mit Hinweis ab.
   Doppelt ist ein REC mit gleichem Aufnahmezeitpunkt und gleicher Größe, ein
   Loop an gleicher Stelle, eine Setliste mit gleichem Namen und gleichen
   Liedern (sonst „Name (2)“). Einem Song mit Audio werden fehlende Stimmen und
