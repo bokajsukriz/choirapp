@@ -341,6 +341,7 @@ function clearErrorLog() {
  */
 function bannerError(text, code, err, opts = {}) {
   logAppError(code, err);
+  if (isDiskFullError(err)) text = `${text} ${t('msg.diskFullHint')}`;
   return banner(`${text} (Code ${code})`, { ...opts, kind: 'error' });
 }
 
@@ -1139,6 +1140,30 @@ function watchWrites(stores) {
   return () => { if (changes.length) onDataChanged(changes); };
 }
 
+/**
+ * Lehnt erst beim Abbruch ab und nennt den Grund. Im `error`-Ereignis ist
+ * `t.error` noch leer, nur die Anfrage selbst kennt ihn — so meldet Safari
+ * vollen Speicher.
+ */
+function rejectWithCause(t, reject) {
+  let cause = null;
+  t.onerror = (e) => { cause = cause || e.target?.error || null; };
+  t.onabort = () => reject(t.error || cause || new Error('Transaktion abgebrochen'));
+}
+
+/**
+ * Ist das Gerät voll? Nur Safari und das Öffnen der Datenbank melden das mit
+ * dem vorgesehenen Fehlernamen; Chromium nennt es beim Schreiben „Failed to
+ * write blobs“ oder nur im Text. Schätzungen des freien Platzes helfen nicht.
+ */
+function isDiskFullError(err) {
+  for (let e = err, n = 0; e && n < 4; e = e.cause, n++) {
+    if (e.name === 'QuotaExceededError') return true;
+    if (/NO_SPACE|failed to write blobs|full disk|disk (is )?full|no space left|not enough (disk |storage )?space/i.test(String(e.message || ''))) return true;
+  }
+  return false;
+}
+
 function txOn(db, storeNames, mode, fn) {
   const names = Array.isArray(storeNames) ? storeNames : [storeNames];
   return new Promise((resolve, reject) => {
@@ -1147,8 +1172,7 @@ function txOn(db, storeNames, mode, fn) {
     const written = mode === 'readwrite' ? watchWrites(stores) : null;
     let out;
     t.oncomplete = () => { written?.(); resolve(out); };
-    t.onerror    = () => reject(t.error);
-    t.onabort    = () => reject(t.error || new Error('Transaktion abgebrochen'));
+    rejectWithCause(t, reject);
     try {
       out = fn(...stores, t);
     } catch (err) {
@@ -2064,6 +2088,7 @@ function applySettingsSideEffects(patch) {
    in den Vordergrund kommt. Klappt es, werden die echten Einstellungen
    übernommen und der Hinweis verschwindet. */
 let closeSettingsLoadBanner = null;
+let diskFullAtStart = false;
 let settingsRetryTimer = null;
 /** Patches, die während settingsLoadFailed nur im Speicher landen konnten. */
 let pendingSettingsPatch = {};
@@ -2072,7 +2097,7 @@ const SETTINGS_RETRY_DELAYS_MS = [3000, 10000, 30000];
 function showSettingsLoadFailed() {
   if (!closeSettingsLoadBanner) {
     logAppError('SETTINGS-LOAD', new Error('settings read failed twice'));
-    closeSettingsLoadBanner = banner(t('msg.settingsLoadFailed'), {
+    closeSettingsLoadBanner = banner(t(diskFullAtStart ? 'msg.diskFull' : 'msg.settingsLoadFailed'), {
       kind: 'error',
       timeout: 0,
       action: { label: t('common.reload'), onClick: () => location.reload() },
@@ -2978,7 +3003,7 @@ async function renderSongs() {
     songsRenderSignature = null;
     host.textContent = '';
     host.append(el('div', { class: 'card' },
-      el('p', { class: 'small', text: t('msg.songListFailed') })));
+      el('p', { class: 'small', text: t(isDiskFullError(err) ? 'msg.diskFull' : 'msg.songListFailed') })));
     return;
   }
   // Songs ohne Spur zeigen, ob es wenigstens eigene RECs gibt (songStatusBadge).
@@ -7335,8 +7360,7 @@ async function commitTrackMutation(fileKey, mutate) {
     };
     req.onerror = () => reject(req.error);
     t.oncomplete = () => { written(); resolve(outcome); };
-    t.onerror = () => reject(t.error);
-    t.onabort = () => reject(t.error || new Error('Transaktion abgebrochen'));
+    rejectWithCause(t, reject);
   })).then((outcome) => { if (outcome) dropSongCache(); return outcome; });
 }
 
@@ -10658,7 +10682,7 @@ async function runImport() {
     dlog('import:run:abort', { name: err?.name, message: err?.message, songsImported: report.songsImported, done, doneBytes });
     // Safari meldet vollen Speicher teils nur als UnknownError — dann per
     // Schätzung gegenprüfen, damit der Bericht die richtige Ursache nennt.
-    let quotaLike = err && err.name === 'QuotaExceededError';
+    let quotaLike = isDiskFullError(err);
     if (!quotaLike && err?.importFlush && navigator.storage?.estimate) {
       const est = await navigator.storage.estimate().catch(() => null);
       if (est?.quota && est.usage / est.quota > 0.9) quotaLike = true;
@@ -22504,7 +22528,7 @@ async function autoBackupDirHandle() {
 
 function autoBackupErrorKind(err) {
   if (err?.name === 'NotFoundError') return 'notFound';
-  if (err?.name === 'QuotaExceededError') return 'quota';
+  if (isDiskFullError(err)) return 'quota';
   if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') return 'permission';
   return 'failed';
 }
@@ -25557,6 +25581,18 @@ function runSelfTests() {
     const songs = [{ title: 'Blaue Augen', normTitle: normalizeTitle('Blaue Augen') }, { title: 'Andere', normTitle: normalizeTitle('Andere') }];
     if (filterSongsByQuery(songs, 'blaue AUGEN').length !== 1) failed.push('filterSongsByQuery müsste Groß-/Kleinschreibung ignorieren');
     if (filterSongsByQuery(songs, '').length !== songs.length) failed.push('filterSongsByQuery mit leerer Suche müsste alles liefern');
+  }
+
+  checks++;
+  {
+    const fehler = (name, message, cause) => ({ name, message, cause });
+    for (const e of [fehler('QuotaExceededError', ''), fehler('DataError', 'Failed to write blobs.'), fehler('UnknownError', 'IO error: x.log: FILE_ERROR_NO_SPACE'),
+      fehler('UnknownError', 'Encountered full disk while opening backing store'), fehler('Error', 'x', fehler('QuotaExceededError', ''))]) {
+      if (!isDiskFullError(e)) failed.push(`isDiskFullError: „${e.name} ${e.message}“ nicht erkannt`);
+    }
+    for (const e of [null, undefined, fehler('InvalidStateError', 'connection is closing'), fehler('AbortError', '')]) {
+      if (isDiskFullError(e)) failed.push(`isDiskFullError: „${e?.name}“ fälschlich als voller Speicher erkannt`);
+    }
   }
 
   // Umbenannter Song: unter dem früheren Titel weiter auffindbar, der genaue
@@ -31959,6 +31995,10 @@ async function boot() {
       storageUnavailable = true;
       logAppError('DB-UNAVAILABLE', err);
       banner(t('msg.storageUnavailable'), { kind: 'error', timeout: 0 });
+    } else if (isDiskFullError(err)) {
+      // Den Hinweis zeigt gleich showSettingsLoadFailed(), ein Banner genügt.
+      logAppError('DB-OPEN', err);
+      diskFullAtStart = true;
     } else {
       bannerError(t('msg.dbOpenFailed'), 'DB-OPEN', err);
     }
