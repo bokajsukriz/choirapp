@@ -345,11 +345,12 @@ function bannerError(text, code, err, opts = {}) {
   return banner(`${text} (Code ${code})`, { ...opts, kind: 'error' });
 }
 
+/** Zum Weitergeben, deshalb ohne die Datei- und Songnamen, die in den Meldungen stecken können. */
 function errorLogText() {
   if (!errorLog.length) return 'Keine Fehler aufgezeichnet.';
   return errorLog.map((e) => {
     const time = new Date(e.time).toLocaleString(currentLocale());
-    const tech = [e.name, e.message].filter(Boolean).join(': ');
+    const tech = [e.name, redactErrorMessage(e.message)].filter(Boolean).join(': ');
     return `${time} · ${e.code}${tech ? ` · ${tech}` : ''}`;
   }).join('\n') + startLogText();
 }
@@ -18751,11 +18752,11 @@ function canonicalMarkdown(text) {
    Eine Komponente für beide Arten (`lyricsNote`/`note`). Bearbeitet wird
    WYSIWYG in einem contenteditable; gespeichert wird erst mit ✓ — es gibt
    kein Autospeichern mehr. Als Absturzschutz liegt während der Bearbeitung
-   ein Entwurf im Meta-Datensatz `editorDraft` (ohne `type`: so sammeln ihn
+   ein Entwurf je Song und Art unter `editorDraft:<Art>:<Song>` (ohne `type`: so sammeln ihn
    weder Sicherung noch Song-Paket noch Export ein, die alle über
    metaByType() lesen). Escape und die Zurück-Geste laufen wie ✕. */
 
-const EDITOR_DRAFT_KEY = 'editorDraft';
+const EDITOR_DRAFT_KEY = 'editorDraft'; // allein: der eine Entwurf älterer Fassungen
 const EDITOR_DRAFT_DELAY = 1000;
 
 const mdEditorLayer = $('#md-editor');
@@ -18786,14 +18787,57 @@ function mdEditorUpdateToolbar() {
   }
 }
 
-/** Liefert den Entwurf, falls er zu dieser Art und diesem Song gehört. */
-async function readEditorDraft(kind, song) {
-  const draft = await DB.metaGet(EDITOR_DRAFT_KEY).catch(() => null);
-  return draft && draft.kind === kind && draft.songId === song.id && typeof draft.text === 'string' ? draft : null;
+async function allEditorDrafts() {
+  let drafts = [];
+  await tx('meta', 'readonly', (meta) => {
+    meta.getAll(IDBKeyRange.bound(EDITOR_DRAFT_KEY, `${EDITOR_DRAFT_KEY}:\uffff`)).onsuccess = (e) => { drafts = e.target.result; };
+  });
+  return drafts.filter((d) => typeof d.text === 'string')
+    .sort((x, y) => String(y.updatedAt || '').localeCompare(String(x.updatedAt || '')));
 }
 
-function deleteEditorDraft() {
-  return DB.metaDelete(EDITOR_DRAFT_KEY).catch((err) => console.warn('[editor] Entwurf löschen', err));
+/** Gehört der Entwurf zu diesem Song? Nach dem Umbenennen zählt der frühere Titel. */
+function isDraftOf(draft, song) {
+  return draft.songId === song.id || findSongByTitle([song], draft.songTitle || '') === song;
+}
+
+/** Liefert den jüngsten Entwurf zu dieser Art und diesem Song. */
+async function readEditorDraft(kind, song) {
+  const drafts = await allEditorDrafts().catch(() => []);
+  return drafts.find((d) => d.kind === kind && isDraftOf(d, song)) || null;
+}
+
+function editorDraftKey(kind, song) {
+  return `${EDITOR_DRAFT_KEY}:${kind}:${song.id}`;
+}
+
+function deleteEditorDraft(kind, song) {
+  return allEditorDrafts()
+    .then((drafts) => Promise.all(drafts.filter((d) => d.kind === kind && isDraftOf(d, song)).map((d) => DB.metaDelete(d.key))))
+    .catch((err) => console.warn('[editor] Entwurf löschen', err));
+}
+
+/** Beim Start: an einen ungespeicherten Text erinnern, sonst fände ihn nur, wer genau ihn wieder öffnet. */
+async function hintEditorDrafts() {
+  const drafts = await allEditorDrafts();
+  if (!drafts.length) return;
+  const [songs, notes, lyrics] = await Promise.all(['song', 'note', 'lyricsNote'].map((type) => DB.metaByType(type)));
+  for (const draft of drafts) {
+    const song = songs.find((s) => isDraftOf(draft, s));
+    if (!song || (draft.kind !== 'note' && draft.kind !== 'lyricsNote')) continue;
+    const stored = (draft.kind === 'note' ? notes : lyrics).find((n) => n.songId === song.id)?.text || '';
+    if (draft.text === canonicalMarkdown(stored)) continue;
+    banner(t(draft.kind === 'note' ? 'editor.draftNote' : 'editor.draftLyrics').replace('{song}', song.title), {
+      timeout: 0,
+      action: { label: t('editor.draftOpen'), onClick: async () => {
+        await openPlayer(song.id);
+        if (playerSong?.id !== song.id) return;
+        setPlayerTab(draft.kind === 'note' ? 'notes' : 'lyrics');
+        if (draft.kind === 'note') editPlayerNote(); else await editPlayerLyrics();
+      } },
+    });
+    return; // einer genügt, der nächste kommt beim nächsten Start
+  }
 }
 
 /** Entwurf sofort schreiben (bzw. wegräumen, wenn nichts geändert ist). */
@@ -18804,12 +18848,12 @@ function writeEditorDraft() {
   if (!session) return;
   const text = mdEditorText();
   if (text === session.baseline) {
-    if (session.draftStored) { session.draftStored = false; deleteEditorDraft(); }
+    if (session.draftStored) { session.draftStored = false; deleteEditorDraft(session.kind, session.song); }
     return;
   }
   session.draftStored = true;
   DB.metaPut({
-    key: EDITOR_DRAFT_KEY, kind: session.kind, songId: session.song.id, songTitle: session.song.title,
+    key: editorDraftKey(session.kind, session.song), kind: session.kind, songId: session.song.id, songTitle: session.song.title,
     text, baseText: session.stored, updatedAt: new Date().toISOString(),
   }).catch((err) => console.warn('[editor] Entwurf sichern', err));
 }
@@ -18847,7 +18891,7 @@ async function openMarkdownEditor({ kind, song, stored, text = null, ignoreDraft
         okLabel: t('editor.restoreOk'), cancelLabel: t('editor.restoreDiscard'),
       });
       if (restore) { startText = draft.text; fromDraft = true; }
-      else await deleteEditorDraft();
+      else await deleteEditorDraft(kind, song);
     }
   }
   if (mdEditorSession) return;
@@ -18897,7 +18941,7 @@ function closeMarkdownEditor({ fromPop = false } = {}) {
   clearTimeout(mdEditorDraftTimer);
   mdEditorDraftTimer = null;
   mdEditorSession = null;
-  if (session.draftStored) deleteEditorDraft();
+  if (session.draftStored) deleteEditorDraft(session.kind, session.song);
   if (mdEditorSelectionInside()) document.getSelection().removeAllRanges();
   mdEditorLayer.hidden = true;
   closeModal(mdEditorLayer);
@@ -19969,8 +20013,8 @@ const PRINTABLE_OLD_RULE = '='.repeat(40);
 /**
  * Baut aus den ausgewählten Einträgen gültiges, lesbares Markdown: Kennung,
  * Überschrift, Datum, dann je Song „## Titel“ und darunter der Text (der
- * ist schon im Liedtext-Format; eine eigene Zeile „## …“ kann er nicht
- * enthalten, der Serializer maskiert „#“ am Zeilenanfang).
+ * ist schon im Liedtext-Format). Der Editor maskiert „#“ am Zeilenanfang;
+ * bei älteren Texten geschieht das hier, sonst begänne dort ein neuer Song.
  */
 function printableToMarkdown(kind, heading, items) {
   const lines = [
@@ -19981,7 +20025,7 @@ function printableToMarkdown(kind, heading, items) {
     '',
   ];
   for (const item of items) {
-    lines.push(`## ${String(item.songTitle).replace(/\s+/g, ' ').trim()}`, '', String(item.text).trimEnd(), '');
+    lines.push(`## ${String(item.songTitle).replace(/\s+/g, ' ').trim()}`, '', String(item.text).trimEnd().replace(/^##(?=[ \t])/gm, '\\##'), '');
   }
   return lines.join('\n');
 }
@@ -20035,20 +20079,24 @@ const PRINTABLE_IMPORT_MAX_ITEMS = 10000;
  * (printableToMarkdown) und das ältere Klartextformat mit „=====“-Linien
  * (dessen Texte sind reiner Text und werden deshalb maskiert). Exporte aus
  * älteren App-Versionen ohne maschinenlesbare Kopfzeile bleiben kompatibel.
+ * Steht ein Titel mehrfach da, kommen seine Texte untereinander. Unlesbare
+ * Einträge kosten nur sich selbst; ihre Titel landen in `skipped`.
  * → [{ songTitle, text }] im Liedtext-Format; wirft WRONG_KIND,
  * INVALID_FORMAT oder TOO_MANY_ITEMS.
  */
-function parsePrintableText(text, expectedKind) {
+function parsePrintableText(text, expectedKind, skipped = []) {
   const normalized = String(text).replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
   const lines = normalized.split('\n');
   const items = [];
-  const seenTitles = new Set();
+  const byTitle = new Map();
   const addItem = (songTitle, entryText) => {
-    if (!songTitle || !entryText.trim()) throw new Error('INVALID_FORMAT');
     const normalizedTitle = normalizeTitle(songTitle);
-    if (seenTitles.has(normalizedTitle)) throw new Error('INVALID_FORMAT');
-    seenTitles.add(normalizedTitle);
-    items.push({ songTitle, text: entryText });
+    if (!normalizedTitle || songTitle.length > BACKUP_MAX_TITLE_LEN || !entryText.trim()) { skipped.push(songTitle || '?'); return; }
+    const same = byTitle.get(normalizedTitle);
+    if (same) { same.text += `\n\n${entryText}`; return; }
+    const item = { songTitle, text: entryText };
+    byTitle.set(normalizedTitle, item);
+    items.push(item);
     if (items.length > PRINTABLE_IMPORT_MAX_ITEMS) throw new Error('TOO_MANY_ITEMS');
   };
 
@@ -20081,7 +20129,7 @@ function parsePrintableText(text, expectedKind) {
 
   for (let i = 0; i < lines.length;) {
     if (lines[i] !== PRINTABLE_OLD_RULE) { i++; continue; }
-    if (i + 2 >= lines.length || lines[i + 2] !== PRINTABLE_OLD_RULE) throw new Error('INVALID_FORMAT');
+    if (i + 2 >= lines.length || lines[i + 2] !== PRINTABLE_OLD_RULE) { skipped.push(lines[i + 1]?.trim() || '?'); i++; continue; }
     const songTitle = lines[i + 1].trim();
     i += 3;
     const content = [];
@@ -20094,11 +20142,14 @@ function parsePrintableText(text, expectedKind) {
 
 async function importPrintableFile(kind, file) {
   if (!file || file.size > PRINTABLE_IMPORT_MAX_BYTES) throw new Error('FILE_TOO_LARGE');
-  const items = parsePrintableText(await file.text(), kind);
+  const skipped = [];
+  const items = parsePrintableText(await file.text(), kind, skipped);
+  const skippedText = skipped.length
+    ? ` ${t('settings.data.importSkipped').replace('{list}', skipped.slice(0, 5).map((x) => `„${x.slice(0, 60)}“`).join(', ') + (skipped.length > 5 ? ' …' : ''))}` : '';
   const label = kind === 'note' ? t('settings.data.importNotesLabel') : t('settings.data.importLyricsLabel');
   const ok = await confirmDialog({
     title: t('settings.data.importConfirmTitle'),
-    text: printableImportText('settings.data.importConfirmText', kind, items.length, label),
+    text: printableImportText('settings.data.importConfirmText', kind, items.length, label) + skippedText,
     okLabel: t('settings.data.importAction'),
   });
   if (!ok) return;
@@ -24015,7 +24066,7 @@ function sanitizeRecAnchor(anchor) {
  * kaputter Eintrag wird übersprungen, nicht die ganze Sicherung verworfen",
  * und das soll so bleiben (siehe AP-01-Notiz zu Alles-oder-nichts-Rollback).
  */
-function validateBackupSkeleton(data) {
+function validateBackupSkeleton(data, pkg = null) {
   if (!data || typeof data !== 'object') {
     throw new Error('Diese Sicherung hat kein gültiges Grundgerüst.');
   }
@@ -24033,7 +24084,11 @@ function validateBackupSkeleton(data) {
   checkArray('lyricsNotes', BACKUP_MAX_LYRICS_NOTES);
   checkArray('recordings', BACKUP_MAX_RECORDINGS);
   checkArray('recChains', BACKUP_MAX_REC_CHAINS);
-  checkArray('songAudio', BACKUP_MAX_SONGS);
+  // Die Rückfrage eines Song-Pakets nennt nur einen Song, also darf auch nur
+  // einer dazukommen.
+  checkArray('songs', pkg === 'song' ? 1 : BACKUP_MAX_SONGS);
+  checkArray('songAudio', pkg === 'song' ? 1 : BACKUP_MAX_SONGS);
+  checkArray('routines', BACKUP_MAX_SONGS + BACKUP_MAX_PLAYLISTS);
 
 }
 
@@ -24206,7 +24261,7 @@ async function restoreBackup(...args) {
 }
 
 async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = false } = {}) {
-  validateBackupSkeleton(data);
+  validateBackupSkeleton(data, pkg);
   migrateBackup(data);
   const {
     resolveAudioBlob = async (v, mimeType) => base64ToBlob(v, mimeType),
@@ -24483,7 +24538,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
         const lyricsOk = typeof meta.lyrics === 'string' && meta.lyrics && meta.lyrics.length <= BACKUP_MAX_TEXT_LEN;
         let changed = false;
         if (!known.lyrics && lyricsOk) { known.lyrics = meta.lyrics; changed = true; }
-        if (!known.artist && typeof meta.artist === 'string' && meta.artist) { known.artist = meta.artist; changed = true; }
+        if (!known.artist && typeof meta.artist === 'string' && meta.artist && meta.artist.length <= BACKUP_MAX_TITLE_LEN) { known.artist = meta.artist; changed = true; }
         if (changed) { filledSongs.push(known); lyricsFilled++; }
         continue;
       }
@@ -24496,7 +24551,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
         lyrics: typeof meta.lyrics === 'string' && meta.lyrics.length <= BACKUP_MAX_TEXT_LEN ? meta.lyrics : null,
         importedAt: new Date().toISOString(),
       };
-      if (typeof meta.artist === 'string') song.artist = meta.artist;
+      if (typeof meta.artist === 'string' && meta.artist.length <= BACKUP_MAX_TITLE_LEN) song.artist = meta.artist;
       const aliases = backupAliases(meta.aliases, songs);
       if (aliases.length) song.aliases = aliases;
       if (song.lyrics) lyricsFilled++;
@@ -24786,7 +24841,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     const parts = songPackageParts({
       lyrics: lyricsFilled > 0, loops: addedLoops, notes: addedNotes, lyricsNotes: addedLyricsNotes,
       recordings: addedRecordings, tracks: tracksRestored, scores: scoresRestored,
-    });
+    }) || (songsTouched.size && !relinked ? t('song.import.partsNone') : '');
     const message = parts
       ? t('song.import.done').replace('{song}', songTitleIn).replace('{parts}', parts)
         + (songsSkipped ? t('song.import.audioKept') : '') + (relinked ? t('song.import.relinked') : '')
@@ -24814,7 +24869,8 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     [addedChains, (n) => tPlural(n, 'rec.chain.countOne', 'rec.chain.countMany')],
   ].filter(([n]) => n).map(([n, text]) => text(n)).join(', ');
   const needImport = songMetaIn.length > 0 && !songAudioWithTracks && songs.some((s) => !s.tracks?.length);
-  banner((addedList ? t('backup.restoreMain').replace('{list}', addedList) : t('backup.restoreNothing'))
+  const nothingNew = !addedList && !songsTouched.size && !tracksRestored && !scoresRestored && !practiceRestored.tools && !practiceRestored.progress;
+  banner((addedList ? t('backup.restoreMain').replace('{list}', addedList) : nothingNew ? t('backup.restoreNothing') : '')
     + (songsTouched.size ? t('backup.restoreSongs').replace('{songs}', nSongs(songsTouched.size)) : '')
     + (tracksRestored ? t('backup.restoreTracks').replace('{tracks}', tPlural(tracksRestored, 'count.trackOne', 'count.trackMany')) : '')
     + (scoresRestored ? t('backup.restoreScores').replace('{scores}', nScores(scoresRestored)) : '')
@@ -25415,6 +25471,10 @@ function runSelfTests() {
     }
     try { parsePrintableText(md, 'note'); failed.push('Markdown-Export: falsche Art müsste abgelehnt werden'); }
     catch (err) { if (err.message !== 'WRONG_KIND') failed.push('Markdown-Export: falsche Art nicht eindeutig erkannt'); }
+    const skipped = [];
+    const messy = parsePrintableText(printableToMarkdown('note', 'N', [
+      { songTitle: 'A', text: 'eins\n## zwei' }, { songTitle: 'a', text: 'drei' }, { songTitle: 'Leer', text: ' ' }]), 'note', skipped);
+    if (JSON.stringify(messy) !== '[{"songTitle":"A","text":"eins\\n\\\\## zwei\\n\\ndrei"}]' || skipped.join() !== 'Leer') failed.push(`parsePrintableText: ${JSON.stringify(messy)} / ${skipped}`);
     const foreign = parsePrintableText('# Meine Notizen\n\nVorspann\n\n## Song X\nText *x*\n\n### Unterpunkt\n## Song Y\n\n- a\n', 'note');
     if (foreign.length !== 2 || foreign[0].text !== 'Text *x*\n\n### Unterpunkt' || foreign[1].text !== '- a') {
       failed.push('Fremde Markdown-Datei müsste nach „## Titel“ gelesen werden');
@@ -32881,6 +32941,7 @@ async function boot() {
 
   if (!storageUnavailable && !settingsLoadFailed && settings.setupDoneAt) {
     offerRecDrafts().catch((err) => logAppError('REC-DRAFT', err));
+    hintEditorDrafts().catch((err) => console.warn('[editor] Entwürfe', err));
   }
   initAutoBackup();
   initSafetyCopy();

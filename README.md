@@ -277,13 +277,13 @@ alles Übrige zählt nur mit seinem Text. Die Höhe folgt `dvh` bzw.
   sofort zu. Der Editor legt beim Öffnen einen eigenen Verlaufseintrag an
   (`history.state.mdEditor`), „zurück“ schließt deshalb nur ihn.
 - **Kein Autospeichern, aber Absturzschutz:** während der Bearbeitung liegt
-  ein Entwurf im Meta-Datensatz `editorDraft`
+  ein Entwurf je Song und Art im Meta-Datensatz `editorDraft:<Art>:<Song>`
   (`{ kind, songId, text, baseText, updatedAt }`, ohne `type`), entprellt
   nach 1 s und sofort bei `visibilitychange`→hidden/`pagehide`; Speichern
   und Verwerfen löschen ihn. Öffnet man denselben Text desselben Songs
   wieder und der Entwurf weicht vom gespeicherten Text ab, fragt die App
-  „Ungespeicherte Änderungen wiederherstellen?“. Es gibt nur einen Entwurf;
-  ein neuer ersetzt einen älteren. Weil er keinen `type` hat, landet er
+  „Ungespeicherte Änderungen wiederherstellen?“. Beim Start weist die App auf
+  einen liegen gebliebenen Entwurf hin (`hintEditorDrafts()`). Weil er keinen `type` hat, landet er
   weder in Sicherung noch Song-Paket noch Export (die alle über
   `metaByType()` sammeln).
 - **Lyrics-Reiter:** „Bearbeiten“ gilt auch beim offiziellen Text — ohne
