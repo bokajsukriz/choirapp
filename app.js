@@ -5849,6 +5849,13 @@ async function setupAudioGraph() {
 
   el.addEventListener('ended', () => {
     dlog('audio:ended', { pos: Math.round(Audio.position) });
+    if (Audio.loopFromEnd) {
+      // timeupdate ist schon an den Loop-Anfang zurückgesprungen; das Element
+      // steht dort nur noch. Weiter, außer ein Übe-Programm hat angehalten.
+      Audio.loopFromEnd = false;
+      if (Audio.playing) audioPlay().then(() => setPlayIcon(Audio.playing));
+      return;
+    }
     Audio.playing = false;
     updateWakeLock();
     updateHdLoadVisibility();
@@ -5863,7 +5870,7 @@ async function setupAudioGraph() {
   // Songende setzt `el.ended`; beides wird hier deshalb übersprungen.
   el.addEventListener('pause', () => {
     // Das Songende meldet sich auch als „pause" — nach einem Loop-Rücksprung
-    // steht `ended` dann schon wieder auf false (siehe onPlaybackEnded()).
+    // steht `ended` dann schon wieder auf false.
     if (!Audio.playing || el.ended || Audio.loopFromEnd) return;
     dlog('audio:interrupted', { ctxState: Audio.ctx?.state, visibility: document.visibilityState });
     Audio.playing = false;
@@ -12315,16 +12322,10 @@ function onPlaybackEnded() {
   // Reicht der Loop bis (fast) ans Songende, kommt „ended" vor dem Rücksprung
   // in timeupdate: genauso behandeln, statt zum nächsten Song zu springen.
   if (Audio.loop) {
-    // Ist timeupdate doch noch zuvorgekommen, steht das Element schon wieder am
-    // Anfang — dann nicht ein zweites Mal zählen (Übe-Programme zählen mit) und
-    // eine Pause des Programms nicht aufheben.
-    const wrapped = !Audio.el.ended;
-    Audio.loopFromEnd = false;
-    if (wrapped && !Audio.playing) return;
-    if (!wrapped) updateSeekUI(audioSeek(Audio.loop.start));
+    updateSeekUI(audioSeek(Audio.loop.start));
     audioPlay().then(() => {
       setPlayIcon(Audio.playing);
-      if (!wrapped) Audio.onLoopWrap?.(); // erst jetzt: ein Übe-Programm hält hier womöglich gleich wieder an
+      Audio.onLoopWrap?.(); // erst jetzt: ein Übe-Programm hält hier womöglich gleich wieder an
     });
     return;
   }
