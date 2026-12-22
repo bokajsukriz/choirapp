@@ -5160,6 +5160,7 @@ class DropboxSyncError extends Error {
 }
 
 let dropboxSyncRunning = false;
+let dropboxQuietRun = null;   // laufende Prüfung beim Start, null sonst
 
 /**
  * Eingabe der Server-Adresse → Herkunft ohne Pfad oder null. Erlaubt sind nur
@@ -5214,8 +5215,11 @@ async function editSyncWorkerUrl() {
   banner(t(url ? 'sync.workerSaved' : 'sync.workerRemoved'), { kind: 'info', timeout: 2500 });
 }
 
+/** Wartezeiten vor einem neuen Versuch, wenn der Server gerade überlastet ist. */
+const DROPBOX_SYNC_RETRY_MS = [1500, 5000];
+
 /** Eine Anfrage an den Worker. Der Link ist der Zugangsschutz (siehe README). */
-async function dropboxSyncFetch(endpoint, path) {
+async function dropboxSyncFetch(endpoint, path, attempt = 0) {
   const worker = dropboxSyncWorker();
   if (!worker) throw new DropboxSyncError('noWorker');
   let res;
@@ -5229,6 +5233,11 @@ async function dropboxSyncFetch(endpoint, path) {
   }
   if (res.status === 401) throw new DropboxSyncError('unauthorized');
   if (res.status === 503) throw new DropboxSyncError('setup');
+  if ((res.status === 429 || res.status >= 500) && attempt < DROPBOX_SYNC_RETRY_MS.length) {
+    const asked = Number(res.headers.get('Retry-After')) * 1000;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(15000, Math.max(asked || 0, DROPBOX_SYNC_RETRY_MS[attempt]))));
+    return dropboxSyncFetch(endpoint, path, attempt + 1);
+  }
   if (!res.ok) throw new DropboxSyncError('http', `${endpoint} ${res.status}`);
   return res;
 }
@@ -5265,18 +5274,23 @@ async function dropboxSyncListAll() {
   const files = [];
   const queue = [''];
   let folders = 0;
-  while (queue.length) {
-    if (++folders > DROPBOX_SYNC_MAX_FOLDERS) throw new DropboxSyncError('tooBig');
-    let entries;
+  const list = async (path) => {
     try {
-      entries = await (await dropboxSyncFetch('list', queue.shift())).json();
+      return dropboxSyncParseListing(await (await dropboxSyncFetch('list', path)).json());
     } catch (err) {
       if (err instanceof DropboxSyncError) throw err;
       throw new DropboxSyncError('badListing', err?.message);
     }
-    const parsed = dropboxSyncParseListing(entries);
-    files.push(...parsed.files);
-    queue.push(...parsed.folders);
+  };
+  while (queue.length) {
+    // Einige Ordner zugleich: nacheinander dauerte es bei vielen Songs lange.
+    const next = queue.splice(0, 4);
+    folders += next.length;
+    if (folders > DROPBOX_SYNC_MAX_FOLDERS) throw new DropboxSyncError('tooBig');
+    for (const parsed of await Promise.all(next.map(list))) {
+      files.push(...parsed.files);
+      queue.push(...parsed.folders);
+    }
     if (files.length > IMPORT_MAX_ENTRIES) throw new DropboxSyncError('tooBig');
   }
   return files;
@@ -5410,7 +5424,7 @@ function showDropboxSyncError(err) {
 /** Knopf in der Import-Ansicht und Eintrag im +-Menü. Lädt nichts, öffnet nur
  *  die Auswahlmaske. */
 async function startDropboxSync() {
-  if (dropboxSyncRunning || pick) return;
+  if ((dropboxSyncRunning && !dropboxQuietRun) || pick) return;
   if (!dropboxSyncWorker()) {
     const worker = await askSyncWorkerUrl();
     if (!worker) return;
@@ -5424,8 +5438,10 @@ async function startDropboxSync() {
     renderDropboxSetting();
   }
   if (!(await ensureDropboxSyncNotice())) return;
-  dropboxSyncRunning = true;
   const close = banner(t('sync.checking'), { timeout: 0 });
+  await dropboxQuietRun;   // die Prüfung beim Start erst zu Ende laufen lassen
+  if (dropboxSyncRunning || pick) { close(); return; }
+  dropboxSyncRunning = true;
   try {
     await ensureMyVoice();
     const { songs, notes } = await dropboxSyncScan();
@@ -5488,7 +5504,10 @@ async function dropboxQuietCheck() {
 
 function scheduleDropboxQuietCheck() {
   if (!dropboxSyncWorker()) return;
-  setTimeout(() => { dropboxQuietCheck().catch((err) => console.warn('[sync] Prüfung beim Start', err)); }, DROPBOX_SYNC_START_DELAY_MS);
+  setTimeout(() => {
+    dropboxQuietRun = dropboxQuietCheck().catch((err) => console.warn('[sync] Prüfung beim Start', err))
+      .finally(() => { dropboxQuietRun = null; });
+  }, DROPBOX_SYNC_START_DELAY_MS);
 }
 
 /**
