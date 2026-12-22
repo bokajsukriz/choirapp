@@ -20205,6 +20205,12 @@
   /** Tuner als Werkzeug (Tools-Kachel, ?mode=tuner): Zurück schließt das
    *  Tool statt zur Singen-Übersicht zu führen; das Mikrofon startet gleich. */
   let tunerTool = false;
+  let tunerMicDue = false; // erst nach setTab() einschalten: das gibt das Mikrofon beim Reiterwechsel frei
+  function startTunerMic() {
+    if (!tunerMicDue) return;
+    tunerMicDue = false;
+    if (!voice.analyser) micOn('tuner');
+  }
   function enterTunerTool() {
     tunerTool = true;
     const back = $('[data-exview="voice"] .back-btn');
@@ -20214,7 +20220,7 @@
       back.setAttribute('aria-label', 'Zurück'); back.title = 'Zurück';
     }
     $('[data-exview="voice"] .ex-area').textContent = 'Tools';
-    if (!voice.analyser) micOn('tuner');
+    tunerMicDue = true;
   }
   function applyModeParam(p) {
     if (!p || quickRun) return;
@@ -20320,7 +20326,7 @@
   const unbooted = () => document.documentElement.classList.remove('is-booting');
   if (!storage) { applyQuickParams(quickParams); applyModeParam(modeParams); applyGroovesParam(); }
   setTab(state.tab);
-  if (!storage) { baselineLevels(); unbooted(); }
+  if (!storage) { startTunerMic(); baselineLevels(); unbooted(); }
   if (storage) {
     Promise.all([Promise.resolve(storage.load(STORAGE_ID)), Promise.resolve(storage.load(CALIBRATION_ID)).catch(() => null)]).then(([data, cal]) => {
       if (run.playing || ear.task || voice.analyser) { baselineLevels(); unbooted(); return; }
@@ -20333,9 +20339,10 @@
       applyModeParam(modeParams);
       applyGroovesParam();
       setTab(state.tab);
+      startTunerMic();
       baselineLevels();
       unbooted();
-    }).catch(() => { applyAreaOnly(); applyQuickParams(quickParams); applyModeParam(modeParams); applyGroovesParam(); setTab(state.tab); baselineLevels(); unbooted(); });
+    }).catch(() => { applyAreaOnly(); applyQuickParams(quickParams); applyModeParam(modeParams); applyGroovesParam(); setTab(state.tab); startTunerMic(); baselineLevels(); unbooted(); });
   }
 })();
 </script>

@@ -725,13 +725,19 @@ function editRecordingDialog(recording) {
 
     const drawEditWave = async () => {
       try {
-        const rec = await DB.fileGet(recording.fileKey);
-        if (!rec) return;
-        const buffer = await decodeToPcm(recordBlob(rec, recording.mimeType));
-        const bucketCount = Math.max(1, Math.floor((canvas.getBoundingClientRect().width || 280) / (LEVEL_COLUMN_WIDTH + LEVEL_COLUMN_GAP)));
-        const { ctx, width, height } = setupLevelCanvas(canvas);
-        drawLevelHistory(ctx, waveformPeaksFromBuffer(buffer, bucketCount), width, height);
         setShade();
+        const bucketCount = Math.max(1, Math.floor((canvas.getBoundingClientRect().width || 280) / (LEVEL_COLUMN_WIDTH + LEVEL_COLUMN_GAP)));
+        let columns = recordingPeaks(recording, bucketCount);
+        if (!columns) {
+          // Nur fürs Bild wird keine lange Aufnahme dekodiert: 90 Minuten
+          // belegen dabei über 1 GB Arbeitsspeicher.
+          if (recording.duration > 0 && !recDecodeFits(recording.duration, 0, REC_WAVE_MAX_PCM_BYTES)) return;
+          const rec = await DB.fileGet(recording.fileKey);
+          if (!rec) return;
+          columns = waveformPeaksFromBuffer(await decodeToPcm(recordBlob(rec, recording.mimeType)), bucketCount);
+        }
+        const { ctx, width, height } = setupLevelCanvas(canvas);
+        drawLevelHistory(ctx, columns, width, height);
       } catch { /* Wellenform ist nur zur Orientierung — kein Blocker, wenn sie mal ausfällt */ }
     };
 
@@ -748,7 +754,7 @@ function editRecordingDialog(recording) {
 
       const range = recordingTrimRange(recording);
       let result;
-      try { result = await pickTrimRange(blob, range.start, range.end); }
+      try { result = await pickTrimRange(blob, range.start, range.end, recording); }
       catch (err) { bannerError(t('msg.recTrimOpenFailed'), 'REC-TRIM', err); return; }
       if (!result) return;
 
@@ -3122,6 +3128,7 @@ async function renameSong(song) {
     for (const playlist of changedPlaylists) store.put(playlist);
     if (key !== song.key) store.delete(song.key);
   });
+  dropSongCache();
   if (playerSong?.id === song.id) playerSong = renamed;
   playQueue = null;
   await renderStorageManager();
@@ -5854,6 +5861,7 @@ async function setupAudioGraph() {
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
     updateHdLoadVisibility();
     audioNoteIdle('interrupted');
+    updateWakeLock();
     banner(t('msg.playbackInterrupted'));
   });
 
@@ -6237,6 +6245,7 @@ async function onAudioContextStateChange() {
     setPlayIcon(false);
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
     audioNoteIdle('interrupted');
+    updateWakeLock();
     banner(t('msg.playbackInterrupted'));
   }
 }
@@ -11533,6 +11542,9 @@ async function selectTrack(track, userChoice = false) {
   audioSeek(pos);
   if (wasPlaying) await audioPlay();
 
+  // Beim Songwechsel stellt openPlayer() das Symbol auf „Abspielen", der neue
+  // Song läuft aber gleich weiter.
+  setPlayIcon(Audio.playing);
   renderVoiceSelect();
   updateMediaSession();
 }
@@ -11893,6 +11905,7 @@ async function openPlayer(songId) {
     return;
   }
   if (token !== openPlayerToken) return;
+  if (!Audio.playing) audioNoteIdle('open'); // nur geöffnet: der Kontext muss nicht laufen
   // Läuft gerade nichts (Songende, oder von Hand ein anderes Lied gewählt
   // während Pause), ist ein hier fälliger Neuaufbau (siehe audioGraphSuspect)
   // unhörbar. Vor dem Laden der neuen Spur, sonst kämen sich Neuaufbau und
@@ -12287,6 +12300,19 @@ function onPlaybackEnded() {
     renderRecordingList();
     updateRecPreviewButton();
     updateRecTakePosition();
+    return;
+  }
+  // Reicht der Loop bis (fast) ans Songende, kommt „ended" vor dem Rücksprung
+  // in timeupdate: genauso behandeln, statt zum nächsten Song zu springen.
+  if (Audio.loop) {
+    // Ist timeupdate doch noch zuvorgekommen, steht das Element schon wieder am
+    // Anfang — dann nicht ein zweites Mal zählen (Übe-Programme zählen mit).
+    const wrapped = !Audio.el.ended;
+    if (!wrapped) updateSeekUI(audioSeek(Audio.loop.start));
+    audioPlay().then(() => {
+      setPlayIcon(Audio.playing);
+      if (!wrapped) Audio.onLoopWrap?.(); // erst jetzt: ein Übe-Programm hält hier womöglich gleich wieder an
+    });
     return;
   }
   dlog('playback:ended', { repeatMode: settings.repeatMode, hasQueue: !!playQueue });
@@ -13537,6 +13563,7 @@ async function loadRecDraft(head) {
     take: {
       blob: new Blob(chunks.map((c) => c.data), { type: head.mimeType }), mimeType: head.mimeType,
       duration: chunks.at(-1).elapsed, anchor: head.anchor || null, anchorSongId: head.songId || null,
+      peaks: takePeaks(levels.map(([amp]) => ({ amp, clipping: false }))),
       recordedAt: head.startedAt, draft: { id: head.id, end: () => deleteRecDraft(head.id) },
     },
     levels: levels.map(([amp, clipping]) => ({ amp, clipping: !!clipping })),
@@ -14102,6 +14129,7 @@ function teardownRecording() {
   setRecUI(false);
   updateRecInputWarning(null);
   updateWakeLock();
+  if (!Audio.playing) audioNoteIdle('rec-end'); // die Pegelanzeige hat den Kontext geweckt
   startNormalizationWorker();
 }
 
@@ -14140,7 +14168,7 @@ async function onRecordingStopped() {
     return;
   }
   if (interrupted) banner(t('msg.recInterrupted'), { kind: 'error' });
-  const take = { blob: new Blob(chunks, { type: mimeType }), mimeType, duration, anchor, draft };
+  const take = { blob: new Blob(chunks, { type: mimeType }), mimeType, duration, anchor, draft, peaks: takePeaks(levelTakeHistory) };
   // Wegen eines Songwechsels angehalten: direkt beim bisherigen Song sichern
   // (siehe openPlayer), nicht als offene Take-Karte beim neuen Song zeigen.
   if (autoTarget) { autoSaveTake(take, autoTarget); return; }
@@ -14175,6 +14203,7 @@ async function autoSaveTake(take, { song, name, voice }) {
       createdAt: new Date().toISOString(),
     };
     if (anchor) recording.anchor = anchor;
+    if (take.peaks?.length) recording.peaks = take.peaks;
     if (trimStart || trimEnd != null) {
       recording.trimStart = trimStart || 0;
       recording.trimEnd = trimEnd ?? duration;
@@ -14695,6 +14724,7 @@ async function onTakeSaveClick() {
       createdAt: take.recordedAt || new Date().toISOString(),
     };
     if (anchor) recording.anchor = anchor;
+    if (take.peaks?.length) recording.peaks = take.peaks;
     if (trimStart || trimEnd != null) {
       recording.trimStart = trimStart || 0;
       recording.trimEnd = trimEnd ?? duration;
@@ -15272,6 +15302,15 @@ const REC_DECODE_RATE = 44100;
  * (LOG-7) — solche RECs gehen stattdessen im Originalformat raus.
  */
 const REC_EXPORT_MAX_PCM_BYTES = 512 * 1024 * 1024;
+const REC_WAVE_MAX_PCM_BYTES = 200 * 1024 * 1024; // nur für ein Wellenform-Bild
+
+/** Wellenform aus den beim Aufnehmen gemerkten Pegeln; null bei RECs ohne solche. */
+function recordingPeaks(recording, bucketCount) {
+  if (!Array.isArray(recording.peaks) || !recording.peaks.length) return null;
+  return bucketizeColumns(recording.peaks.map((amp) => ({ amp: Math.max(0.04, Math.min(1, Number(amp) || 0)), clipping: false })), bucketCount);
+}
+/** Pegel des gerade aufgenommenen Takes in der Form, in der sie am REC gespeichert werden. */
+const takePeaks = (columns) => bucketizeColumns(columns, Math.min(200, columns.length)).map((c) => Math.round(c.amp * 100) / 100);
 
 /**
  * WebM/Opus oder MP4/AAC zu rohem PCM dekodieren. Bevorzugt über einen
@@ -15350,7 +15389,8 @@ function sliceAudioBuffer(audioBuffer, startSec, endSec) {
  * Zuschneide-Dialog: zeigt die echte Wellenform von `audioBuffer` mit zwei
  * ziehbaren Griffen für Anfang und Ende, dazu eine Wiedergabe zur Kontrolle.
  * Löst mit { startSec, endSec } auf, oder null bei Abbruch — reine
- * Auswahl, siehe Kommentar oben.
+ * Auswahl, siehe Kommentar oben. Statt eines AudioBuffers geht auch
+ * `{ duration, columns(n) }`, dann ohne Wiedergabe (siehe pickTrimRange()).
  */
 function trimSelectDialog(audioBuffer, initialStart = 0, initialEnd = audioBuffer.duration) {
   return new Promise((resolve) => {
@@ -15462,6 +15502,7 @@ function trimSelectDialog(audioBuffer, initialStart = 0, initialEnd = audioBuffe
     });
 
     const previewRow = el('div', { class: 'trim-preview-row' }, playBtn, label, endBtn);
+    if (audioBuffer.columns) playBtn.hidden = endBtn.hidden = true;
 
     const done = (result) => {
       stopPreview();
@@ -15483,7 +15524,7 @@ function trimSelectDialog(audioBuffer, initialStart = 0, initialEnd = audioBuffe
     document.body.append(layer);
 
     const bucketCount = Math.max(1, Math.floor((canvas.getBoundingClientRect().width || 280) / (LEVEL_COLUMN_WIDTH + LEVEL_COLUMN_GAP)));
-    const columns = waveformPeaksFromBuffer(audioBuffer, bucketCount);
+    const columns = audioBuffer.columns ? audioBuffer.columns(bucketCount) : waveformPeaksFromBuffer(audioBuffer, bucketCount);
     const { ctx, width, height } = setupLevelCanvas(canvas);
     drawLevelHistory(ctx, columns, width, height);
 
@@ -15498,7 +15539,12 @@ function trimSelectDialog(audioBuffer, initialStart = 0, initialEnd = audioBuffe
  * bei „Übernehmen" nur die Auswahl { startSec, endSec }, sonst null bei
  * Abbruch. Der Blob bleibt unangetastet (siehe Kommentar oben).
  */
-async function pickTrimRange(blob, initialStart, initialEnd) {
+async function pickTrimRange(blob, initialStart, initialEnd, recording = null) {
+  // Zu lang zum Dekodieren: Auswahl über die gemerkten Pegel, ohne Anspielen
+  // im Dialog (anhören lässt sich der Ausschnitt danach in der REC-Liste).
+  if (recording?.duration > 0 && !recDecodeFits(recording.duration)) {
+    return trimSelectDialog({ duration: recording.duration, columns: (n) => recordingPeaks(recording, n) || [] }, initialStart, initialEnd);
+  }
   const audioBuffer = await decodeToPcm(blob);
   return trimSelectDialog(audioBuffer, initialStart, initialEnd);
 }
@@ -15797,8 +15843,7 @@ async function exportRecording(recording, anchorBtn) {
 
     // Zu lang für die Umwandlung im Speicher des Geräts? Dann das Original
     // weitergeben (WebM/M4A spielt jede gängige App ab) statt abzustürzen.
-    const estPcmBytes = (Number(recording.duration) || 0) * REC_DECODE_RATE * 4;
-    if (estPcmBytes > REC_EXPORT_MAX_PCM_BYTES) {
+    if (recording.duration > 0 && !recDecodeFits(recording.duration)) {
       progress.close();
       const mime = sourceBlob.type || recording.mimeType || 'audio/webm';
       const ext = audioExtForMime(mime);
@@ -15990,10 +16035,10 @@ function shouldOfferRecCompression({ size, durationSec }) {
   return (size * 8) / durationSec / 1000 > REC_COMPRESS_MIN_KBPS;
 }
 
-/** Passt die Aufnahme dekodiert in den Speicher? Dieselbe Grenze wie beim MP3-Export (REC_EXPORT_MAX_PCM_BYTES). */
-function recDecodeFits(durationSec, channels) {
+/** Passt die Aufnahme dekodiert in den Speicher? Unbekannte Kanalzahl zählt als Stereo. */
+function recDecodeFits(durationSec, channels, limit = REC_EXPORT_MAX_PCM_BYTES) {
   if (!(durationSec > 0)) return false;
-  return durationSec * REC_DECODE_RATE * (channels > 0 ? channels : 2) * 4 <= REC_EXPORT_MAX_PCM_BYTES;
+  return durationSec * REC_DECODE_RATE * (channels > 0 ? channels : 2) * 4 <= limit;
 }
 
 /** Lässt sich diese WAV stückweise, ohne decodeAudioData, zu MP3 kodieren (siehe encodeWavToMp3())? */
@@ -25051,7 +25096,7 @@ function runSelfTests() {
     }
     checks++;
     if (!recDecodeFits(60, 2) || recDecodeFits(3600, 2) || recDecodeFits(0, 1) || !recDecodeFits(3000, 1)
-        || recDecodeFits(3100, 1) || recDecodeFits(1600, 0) !== recDecodeFits(1600, 2)) {
+        || recDecodeFits(3100, 1) || recDecodeFits(1600, 0) !== recDecodeFits(1600, 2) || recDecodeFits(900, 0, REC_WAVE_MAX_PCM_BYTES)) {
       failed.push('recDecodeFits: Grenze REC_EXPORT_MAX_PCM_BYTES falsch angewandt');
     }
 
