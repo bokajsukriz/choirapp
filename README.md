@@ -1064,6 +1064,16 @@ ausgeblendet. Die Setlisten-Zeile hängt `applyDesign()` bei Serious in den
 farbigen Player-Kopf um; `--sc-voice` (Farbe der gewählten Stimme) setzt
 `updateSeriousVoiceColor()`.
 
+**Dunkel:** Beide Designs haben eine dunkle Fassung (`data-theme="dark"` am
+`<html>`-Element, Farben am Ende des `<style>`-Blocks in `index.html` und von
+`ueben.css`). Sie folgt dem Handy (`prefers-color-scheme`), solange
+„Dunkles Design“ eingeschaltet ist (`darkWithPhone`). Beim ersten dunklen Start
+oder Wechsel fragt die App einmal nach (`maybeAskDarkMode()`,
+`darkModeAsked`). Damit die App beim Start nicht kurz falsch aufleuchtet, steht
+die Wahl schon in `theme-start.css`; `syncThemeStart()` legt dafür bei „immer
+hell“ eine angepasste Kopie in den Shell-Cache. Notenblätter, Druck, Textanzeige
+und Lichtshow bleiben unverändert.
+
 ## Bedienung: Meldungen, Zurück, Leisten
 
 - **Meldungen** (`banner()`): Fehler bleiben oben stehen, bis man sie schließt.

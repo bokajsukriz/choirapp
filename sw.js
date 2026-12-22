@@ -12,7 +12,7 @@
 // weiter unten erhöhen — nicht nur bei index.html/sw.js/manifest.json (siehe
 // die ausführlichere Failsafe-Regel in CLAUDE.md). Daraus leitet sich der
 // Cache-Name ab; ein neuer Name = frischer Shell-Cache.
-const SW_VERSION = 'v603';
+const SW_VERSION = 'v604';
 const CACHE_NAME = `chor-app-shell-${SW_VERSION}`;
 // Samples (echte Instrumente in „Einsatz finden“, Klavier für Übungen und
 // piano.html, ./samples/*.mp3): eigener
@@ -68,6 +68,7 @@ const SHELL_REQUIRED = [
 // ohne sie fällt Serious offline auf die System-Schrift zurück.
 const SHELL_OPTIONAL = [
   './boot-guard.js',
+  './theme-start.css', // app.js legt hier ggf. eine angepasste Fassung ab (syncThemeStart)
   './lame.min.js',
   './harmony.js',
   './piano-samples.js',

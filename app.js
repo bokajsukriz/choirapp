@@ -1366,6 +1366,8 @@ const DEFAULT_SETTINGS = {
   accentColor: '#F868B0',     // Akzentfarbe — siehe ACCENT_PRESETS/applyAccentColor
   design: 'konfetti',         // 'konfetti' | 'serious' — App-Design, siehe DESIGNS/applyDesign
   seriousAccent: 'indigo',    // Akzentfarbe NUR im Design „Serious Cartoonist“ — id aus SERIOUS_ACCENTS (accentColor bleibt davon unberührt)
+  darkWithPhone: true,        // dunkles Design, sobald das Handy auf Dunkel steht; false = immer hell — siehe themeDecision
+  darkModeAsked: false,       // einmalige Frage dazu beantwortet oder Schalter selbst bedient (maybeAskDarkMode)
   language: 'de',             // 'de' | 'en' | 'pl' — siehe STRINGS/t()/applyTranslations()
   firstUseAt: null,           // Zeitstempel der allerersten Nutzung — Basis für den Kompatibilitätshinweis
   compatWarningsShown: [],    // welche Tages-Schwellen (0/3/7/30) den Hinweis schon gezeigt bekamen
@@ -1513,8 +1515,12 @@ function contrastRatio(rgbA, rgbB) {
 }
 /** Mischt in Gamma-Raum wie CSS' `color-mix(in srgb, …)` — dieselbe Formel wie --surface-2/--line im CSS. */
 function mixWithWhiteSrgb(rgb, pct) {
+  return mixSrgb(rgb, [255, 255, 255], pct);
+}
+/** `color-mix(in srgb, rgb pct%, base)` */
+function mixSrgb(rgb, base, pct) {
   const f = pct / 100;
-  return rgb.map((c) => Math.round(c * f + 255 * (1 - f)));
+  return rgb.map((c, i) => Math.round(c * f + base[i] * (1 - f)));
 }
 function rgbToHsl([r, g, b]) {
   r /= 255; g /= 255; b /= 255;
@@ -1578,6 +1584,47 @@ function deriveAccentForeground(hex) {
   return rgbToHex(rgb);
 }
 
+/* Gründe des dunklen Designs, gegen die Akzentschrift 4,5:1 halten muss —
+   dieselben Werte wie im Block „DUNKLES DESIGN“ in index.html. */
+const DARK_KONFETTI = { bg: '#171027', surface: '#261c40', surface2: '#2e234b', tint: '#281d43' };
+const DARK_SERIOUS = { bg: '#121019', surface: '#1f1c2a', surface2: '#2b2738' };
+
+/** Hellt eine Farbe auf, bis sie auf allen `backgrounds` 4,5:1 erreicht. */
+function lightenForContrast(rgb0, backgrounds) {
+  let [h, s, l] = rgbToHsl(rgb0);
+  let rgb = rgb0;
+  while (l < 1 && Math.min(...backgrounds.map((bg) => contrastRatio(rgb, bg))) < ACCENT_FOREGROUND_MIN_CONTRAST) {
+    l = Math.min(1, l + 0.01);
+    rgb = hslToRgb([h, s, l]);
+  }
+  return rgb;
+}
+
+/** Gegenstück zu deriveAccentForeground() für den dunklen Grund. */
+function deriveAccentForegroundDark(hex) {
+  const rgb = hexToRgbArray(hex);
+  const { bg, surface, surface2, tint } = DARK_KONFETTI;
+  return rgbToHex(lightenForContrast(rgb, [
+    hexToRgbArray(bg), mixSrgb(rgb, hexToRgbArray(surface), 16),
+    mixSrgb(rgb, hexToRgbArray(surface2), 7), mixSrgb(rgb, hexToRgbArray(tint), 16),
+  ]));
+}
+
+/** Dunkle Fassung eines Serious-Akzents: aufgehellter Ton mit dunkler Schrift
+ *  darauf, dazu gedeckte Flächen (gleiche Felder wie SERIOUS_ACCENTS). */
+function seriousAccentDark(ac) {
+  const { bg, surface, surface2 } = DARK_SERIOUS;
+  const flats = [bg, surface, surface2].map(hexToRgbArray);
+  const main = lightenForContrast(hexToRgbArray(ac.main), flats);
+  const tint = mixSrgb(main, flats[1], 24);
+  const tint2 = mixSrgb(main, flats[1], 12);
+  const fg = lightenForContrast(main, [...flats, tint, tint2]);
+  return {
+    main: rgbToHex(main), on: '#17151F', fg: rgbToHex(fg),
+    tint: rgbToHex(tint), tint2: rgbToHex(tint2), dark: rgbToHex(fg),
+  };
+}
+
 /**
  * Schaltet --accent, --accent-rgb und die daraus abgeleitete --accent-foreground
  * auf dem Wurzelelement um. Prüft `hex` selbst noch einmal per Regex (Defense
@@ -1585,12 +1632,12 @@ function deriveAccentForeground(hex) {
  * IndexedDB gelandet sein könnten) und fällt sonst auf die Standardfarbe
  * zurück — siehe sanitizeSettingsPatch() zur eigentlichen Prüfung.
  */
-function applyAccentColor(hex) {
+function applyAccentColor(hex, dark = false) {
   const root = document.documentElement.style;
   const safeHex = (typeof hex === 'string' && /^#[0-9a-f]{6}$/i.test(hex)) ? hex : DEFAULT_SETTINGS.accentColor;
   root.setProperty('--accent', safeHex);
   root.setProperty('--accent-rgb', hexToRgbTriplet(safeHex));
-  root.setProperty('--accent-foreground', deriveAccentForeground(safeHex));
+  root.setProperty('--accent-foreground', dark ? deriveAccentForegroundDark(safeHex) : deriveAccentForeground(safeHex));
 }
 
 /* ==========================================================================
@@ -1624,6 +1671,101 @@ const DESIGNS = [
 /** theme-color je Design: Konfetti-Creme (wie im Markup) bzw. der Serious-Hintergrund. */
 const THEME_COLOR_KONFETTI = '#fff7ec';
 const THEME_COLOR_SERIOUS = '#F6F4FB';
+
+const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+
+/**
+ * Dunkel oder hell, und ist die einmalige Frage dazu fällig? Reine Funktion
+ * (siehe Selbsttest „Dunkles Design“).
+ * @param {{darkWithPhone:boolean, darkModeAsked:boolean}} s Einstellungen
+ * @param {boolean} systemDark steht das Handy auf Dunkel?
+ * @returns {{dark:boolean, ask:boolean}}
+ */
+function themeDecision(s, systemDark) {
+  const dark = systemDark && s.darkWithPhone !== false;
+  return { dark, ask: dark && !s.darkModeAsked };
+}
+
+function isDarkTheme() {
+  return document.documentElement.dataset.theme === 'dark';
+}
+
+/** Offene Tool-Seiten umfärben. Beim Laden holen sie sich data-theme selbst
+ *  (Skript in ihrem <head>), hier geht es nur ums Umschalten bei offenem Tool. */
+function applyThemeToTools() {
+  const root = document.documentElement;
+  for (const frame of document.querySelectorAll('#tool-frame iframe')) {
+    try {
+      const doc = frame.contentDocument.documentElement;
+      doc.dataset.theme = root.dataset.theme;
+      for (const v of ['--accent', '--accent-rgb', '--accent-foreground']) doc.style.setProperty(v, root.style.getPropertyValue(v));
+    } catch { /* noch nicht geladen */ }
+  }
+  const lab = document.querySelector('chor-groove-lab');
+  if (lab) lab.dataset.theme = root.dataset.theme;
+}
+
+/**
+ * Merkt „immer hell“ für den nächsten Start vor: legt theme-start.css im
+ * Shell-Cache so ab, dass ihre Media-Abfrage nie zutrifft (oder wieder normal).
+ * Damit steht die Wahl schon beim ersten Bild fest, obwohl IndexedDB nur
+ * asynchron lesbar ist. Bloß eine Kopie: Maßgeblich bleiben die Einstellungen,
+ * ohne Service Worker startet die App einfach nach dem Handy.
+ */
+async function syncThemeStart() {
+  if (settingsLoadFailed || !('caches' in window)) return;
+  const [normal, never] = ['(prefers-color-scheme: dark)', '(width: 0px)'];
+  const [from, to] = settings.darkWithPhone === false ? [normal, never] : [never, normal];
+  try {
+    for (const name of await caches.keys()) {
+      if (!name.startsWith('chor-app-shell-')) continue;
+      const cache = await caches.open(name);
+      const css = await (await cache.match('./theme-start.css'))?.text();
+      if (!css?.includes(from)) continue;
+      await cache.put('./theme-start.css', new Response(css.replace(from, to), { headers: { 'Content-Type': 'text/css' } }));
+    }
+  } catch (err) { console.warn('[theme] Startfarbe nicht vorgemerkt', err); }
+}
+
+/* Die einmalige Frage „mit dem Handy wechseln?“. Sie wartet, bis nichts
+   anderes offen ist oder läuft, und kommt höchstens einmal je Start — ohne
+   Antwort geschlossen fragt der nächste Start wieder. */
+let darkAskTimer = null;
+let darkAskedNow = false;
+
+function darkAskBlocked() {
+  return document.hidden || !settings.setupDoneAt || settingsLoadFailed || onbOpen || modalStack.length > 0
+    || importOpen || recorderOpen || reloadWouldLose() || !$('#tool-frame').hidden || !!document.querySelector('chor-groove-lab')
+    || !$('#lightshow-stage').hidden || !$('#lyrics-present').hidden;
+}
+
+function maybeAskDarkMode() {
+  clearTimeout(darkAskTimer);
+  if (darkAskedNow || !themeDecision(settings, systemDarkQuery.matches).ask) return;
+  darkAskTimer = setTimeout(() => {
+    if (darkAskBlocked()) maybeAskDarkMode();
+    else askDarkMode().catch((err) => console.error('[theme]', err));
+  }, 1500);
+}
+
+async function askDarkMode() {
+  darkAskedNow = true;
+  const answer = await choiceDialog({
+    title: t('dark.askTitle'),
+    text: t('dark.askText'),
+    options: [
+      { label: t('dark.askYes'), value: 'yes', primary: true },
+      { label: t('dark.askNo'), value: 'no' },
+    ],
+    cancelLabel: null,
+  });
+  if (!answer) return;
+  await saveSettings({ darkWithPhone: answer === 'yes', darkModeAsked: true });
+}
+
+function renderDarkToggle() {
+  $('#btn-dark-toggle')?.setAttribute('aria-checked', settings.darkWithPhone === false ? 'false' : 'true');
+}
 
 function isSeriousDesign() {
   return document.documentElement.dataset.design === 'serious';
@@ -1669,11 +1811,14 @@ function renderLyricsAlignPicker() {
 function applyDesign() {
   const root = document.documentElement;
   const serious = settings.design === 'serious';
+  const { dark } = themeDecision(settings, systemDarkQuery.matches);
   root.dataset.design = serious ? 'serious' : 'konfetti';
+  root.dataset.theme = dark ? 'dark' : 'light';
   applyLyricsAlign();
   const sc = ['--sc-accent-tint', '--sc-accent-tint-2', '--sc-accent-dark'];
   if (serious) {
-    const ac = seriousAccentById(settings.seriousAccent);
+    const chosen = seriousAccentById(settings.seriousAccent);
+    const ac = dark ? seriousAccentDark(chosen) : chosen;
     root.style.setProperty('--accent', ac.main);
     root.style.setProperty('--accent-rgb', hexToRgbTriplet(ac.main));
     root.style.setProperty('--accent-foreground', ac.fg);
@@ -1684,10 +1829,11 @@ function applyDesign() {
   } else {
     root.style.removeProperty('--accent-ink');
     for (const v of sc) root.style.removeProperty(v);
-    applyAccentColor(settings.accentColor || DEFAULT_SETTINGS.accentColor);
+    applyAccentColor(settings.accentColor || DEFAULT_SETTINGS.accentColor, dark);
   }
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', serious ? THEME_COLOR_SERIOUS : THEME_COLOR_KONFETTI);
+  if (meta) meta.setAttribute('content', dark ? (serious ? DARK_SERIOUS : DARK_KONFETTI).bg : serious ? THEME_COLOR_SERIOUS : THEME_COLOR_KONFETTI);
+  applyThemeToTools();
   // Platzhalter der Songsuche je Design (applyTranslations() liest data-i18n-placeholder).
   const search = document.getElementById('search');
   if (search) {
@@ -1847,6 +1993,7 @@ async function loadSettings() {
 /** Nebenwirkungen eines Settings-Patches auf die schon sichtbare Oberfläche — unabhängig davon, ob der Patch am Ende auch gespeichert werden konnte. */
 function applySettingsSideEffects(patch) {
   if ('accentColor' in patch || 'design' in patch || 'seriousAccent' in patch) applyDesign();
+  if ('darkWithPhone' in patch) { applyDesign(); renderDarkToggle(); syncThemeStart(); }
   if ('lyricsAlign' in patch) applyLyricsAlign();
   if ('lyricsAlign' in patch || 'design' in patch) renderLyricsAlignPicker();
   if ('language' in patch) {
@@ -3424,6 +3571,7 @@ async function renderSettings() {
   renderLyricsAlignPicker();
   renderLanguagePicker();
   renderDesignPicker();
+  renderDarkToggle();
   renderAccentPicker();
   renderPresentThemePicker();
   renderSongSearchServicePicker();
@@ -4344,6 +4492,9 @@ function renderSongSearchServicePicker() {
 $('#song-search-service-picker').addEventListener('change', async (e) => {
   await saveSettings({ songSearchService: e.target.value });
 });
+
+$('#btn-dark-toggle').addEventListener('click', () => saveSettings({ darkWithPhone: settings.darkWithPhone === false, darkModeAsked: true }));
+systemDarkQuery.addEventListener?.('change', () => { applyDesign(); maybeAskDarkMode(); });
 
 function renderScreenMode() {
   $('#btn-screen-toggle').setAttribute('aria-checked', settings.keepScreenOn ? 'true' : 'false');
@@ -11338,6 +11489,7 @@ async function registerServiceWorker() {
       worker.addEventListener('statechange', () => {
         // controller vorhanden ⇒ es ist ein Update, keine Erstinstallation.
         if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+          syncThemeStart(); // auch im neuen Shell-Cache
           offerUpdate(worker);
         }
       });
@@ -21526,6 +21678,7 @@ async function buildBackupParts(opts, onProgress, { sink = null, dry = false, ex
       myVoices: settings.myVoices, lyricsFontSize: settings.lyricsFontSize, lyricsAlign: settings.lyricsAlign,
       defaultPlayerTab: settings.defaultPlayerTab, accentColor: settings.accentColor, language: settings.language,
       design: settings.design, seriousAccent: settings.seriousAccent,
+      darkWithPhone: settings.darkWithPhone, darkModeAsked: settings.darkModeAsked,
       lightshowOffsetMs: settings.lightshowOffsetMs, lightshowVoice: settings.lightshowVoice,
       lightshowShow: settings.lightshowShow, lightshowSeed: settings.lightshowSeed,
       voiceProfile: settings.voiceProfile,
@@ -22893,7 +23046,7 @@ function sanitizeSettingsPatch(raw) {
   }
   if (TOOL_SOLFA.includes(raw.toolSolfa)) patch.toolSolfa = raw.toolSolfa;
   if (raw.repeatMode === 'song' || raw.repeatMode === 'next') patch.repeatMode = raw.repeatMode;
-  for (const key of ['shuffleMode', 'keepScreenOn', 'recBacking', 'recCountIn']) {
+  for (const key of ['shuffleMode', 'keepScreenOn', 'recBacking', 'recCountIn', 'darkWithPhone', 'darkModeAsked']) {
     if (typeof raw[key] === 'boolean') patch[key] = raw[key];
   }
   if (PRESENT_THEMES.some((th) => th.id === raw.presentTheme)) patch.presentTheme = raw.presentTheme;
@@ -23939,7 +24092,7 @@ function choiceDialog({ title, text, options, cancelLabel = t('common.cancel') }
           class: `btn btn--block${o.primary ? ' btn--primary' : ''}${o.danger ? ' btn--danger' : ''}`,
           type: 'button', text: o.label, onclick: () => done(o.value),
         })),
-        el('button', { class: 'btn btn--block', type: 'button', text: cancelLabel, onclick: () => done(null) })));
+        cancelLabel && el('button', { class: 'btn btn--block', type: 'button', text: cancelLabel, onclick: () => done(null) })));
     const layer = el('div', { class: 'overlay' }, box);
     layer.addEventListener('click', (e) => { if (e.target === layer) done(null); });
     mountModal(layer, { onEscape: () => done(null) });
@@ -25138,6 +25291,38 @@ function runSelfTests() {
       ];
       for (const [name, ratio] of pairs) {
         if (ratio < ACCENT_FOREGROUND_MIN_CONTRAST) failed.push(`Serious-Akzent „${ac.id}": ${name} nur ${ratio.toFixed(2)}:1, gefordert ${ACCENT_FOREGROUND_MIN_CONTRAST}:1`);
+      }
+    }
+  }
+
+  // Dunkles Design: Entscheidung (dunkel ja/nein, fragen ja/nein) …
+  checks++;
+  {
+    const cases = [
+      // [mit dem Handy, beantwortet, Handy dunkel, erwartet dunkel, erwartet fragen]
+      [true, false, true, true, true],
+      [true, false, false, false, false],
+      [true, true, true, true, false],
+      [false, true, true, false, false],
+      [false, false, true, false, false],
+    ];
+    for (const [darkWithPhone, darkModeAsked, phone, dark, ask] of cases) {
+      const got = themeDecision({ darkWithPhone, darkModeAsked }, phone);
+      if (got.dark !== dark || got.ask !== ask) failed.push(`Dunkles Design: themeDecision(${darkWithPhone}, ${darkModeAsked}, Handy ${phone}) lieferte ${JSON.stringify(got)}`);
+    }
+    if ('darkWithPhone' in sanitizeSettingsPatch({ darkWithPhone: 'ja' })) failed.push('Dunkles Design: sanitizeSettingsPatch müsste nur true/false durchlassen');
+    // … und Akzentschrift auf dunklem Grund, alle Farben beider Designs.
+    const at = (fg, bg) => contrastRatio(hexToRgbArray(fg), hexToRgbArray(bg));
+    for (const preset of ACCENT_PRESETS) {
+      const fg = deriveAccentForegroundDark(preset.hex);
+      for (const bg of Object.values(DARK_KONFETTI)) {
+        if (at(fg, bg) < ACCENT_FOREGROUND_MIN_CONTRAST) failed.push(`Dunkles Design: Akzentschrift „${preset.name}“ auf ${bg} nur ${at(fg, bg).toFixed(2)}:1`);
+      }
+    }
+    for (const base of SERIOUS_ACCENTS) {
+      const ac = seriousAccentDark(base);
+      for (const [fg, bg] of [[ac.on, ac.main], [ac.dark, ac.tint], ...Object.values(DARK_SERIOUS).map((bg) => [ac.fg, bg])]) {
+        if (at(fg, bg) < ACCENT_FOREGROUND_MIN_CONTRAST) failed.push(`Dunkles Design: Serious-Akzent „${base.id}“ ${fg} auf ${bg} nur ${at(fg, bg).toFixed(2)}:1`);
       }
     }
   }
@@ -30436,6 +30621,7 @@ async function openGrooveLab(entry = 'egg') {
     const lab = await loadGrooveLab();
     lab.open({
       accent: settings.accentColor || DEFAULT_SETTINGS.accentColor,
+      theme: isDarkTheme() ? 'dark' : 'light',
       // groove-lab.js wird erst hier nachgeladen und ist ein klassisches
       // Skript ohne eigenen STRINGS-Zugriff — es bekommt t() und die
       // Sprache (für den Neuaufbau nach einem Sprachwechsel) gereicht.
@@ -31536,6 +31722,8 @@ async function boot() {
     offerRecDrafts().catch((err) => logAppError('REC-DRAFT', err));
   }
   initAutoBackup();
+  maybeAskDarkMode();
+  syncThemeStart();
   registerServiceWorker();
   window.__chorBooted = true;
 }

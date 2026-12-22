@@ -9,6 +9,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
 <title>Ausbildung</title>
+<!-- Dunkel oder hell wie die App, schon vor dem ersten Bild (Farben: Ende von ueben.css). -->
+<script>try { document.documentElement.dataset.theme = window.parent.document.documentElement.dataset.theme || 'light'; } catch { /* eigenständig geöffnet */ }</script>
 <!-- In der App eingebettet: nichts zeigen, bis der gespeicherte Stand geladen
      und die Ansicht gewählt ist (unbooted() hebt es auf). Schon hier im Kopf,
      sonst malt der Browser beim Nachladen von harmony.js/piano-samples.js
@@ -10155,7 +10157,7 @@
       g.lineWidth = isTarget ? 2 : 1;
       g.beginPath(); g.moveTo(34, y(m)); g.lineTo(w, y(m)); g.stroke();
       if (isC || isTarget || [4, 7].includes(mod(m, 12))) {
-        g.fillStyle = isTarget ? '#2f9e5b' : css.getPropertyValue('--muted');
+        g.fillStyle = isTarget ? css.getPropertyValue('--good') : css.getPropertyValue('--muted');
         g.fillText(noteLabel(m), 6, y(m));
       }
     }

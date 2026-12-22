@@ -17,6 +17,17 @@
    nach oben blubbert — nur mit einem Listener in der Einfangphase (dritter
    Parameter true) auf window erreichbar.
    ========================================================================== */
+/* Dunkel oder hell, bevor app.js die Einstellungen kennt: theme-start.css sagt
+   es über --start-theme (dort steht, warum). app.js setzt danach den echten
+   Wert; im Normalfall ist es derselbe, es springt also nichts um. Auch der
+   Fehlerkasten unten hat so die richtigen Farben. */
+{
+  const root = document.documentElement;
+  const dark = getComputedStyle(root).getPropertyValue('--start-theme').trim() === 'dark';
+  root.dataset.theme = dark ? 'dark' : 'light';
+  if (dark) document.querySelector('meta[name="theme-color"]')?.setAttribute('content', '#171027');
+}
+
 window.addEventListener('error', (e) => {
   const target = e.target;
   if (!(target instanceof HTMLScriptElement)) return;

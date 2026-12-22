@@ -1,0 +1,12 @@
+/* Der allererste Augenblick, bevor app.js die Einstellungen aus IndexedDB
+   kennt. Steht das Handy auf Dunkel, bleibt die Seite dunkel und leer, bis
+   boot-guard.js data-theme setzt (es liest dafür --start-theme) — sonst
+   blitzte die helle Oberfläche auf.
+   Wer „immer hell“ gewählt hat, bekommt eine Fassung, deren Media-Abfrage nie
+   zutrifft: app.js (syncThemeStart) legt sie an dieser Stelle in den
+   Shell-Cache. Darum hier genau eine Media-Abfrage lassen. */
+@media (prefers-color-scheme: dark) {
+  :root { --start-theme: dark; }
+  :root:not([data-theme]) { color-scheme: dark; background: #171027; }
+  :root:not([data-theme]) body { visibility: hidden; }
+}
