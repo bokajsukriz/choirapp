@@ -3,7 +3,7 @@
 // Modul-Top-Ebene stehen, deshalb hier vor der IIFE statt darin.
 import { LIGHTSHOW_VOICES, lightshowVoiceIndex, lightshowVoiceColor, LIGHTSHOWS, lightshowScale, lightshowMix, lightshowFrame } from './lightshow.js';
 import { STRINGS } from './strings.js';
-import { createZipReader, zipReadFailureMessage, isJunkPath, zipPrefetchStarts, canInflate, ZipError } from './zip-reader.js';
+import { createZipReader, zipFailure, isJunkPath, zipPrefetchStarts, canInflate, ZipError } from './zip-reader.js';
 
 'use strict';
 (() => {
@@ -335,25 +335,13 @@ function clearErrorLog() {
 }
 
 /**
- * Kurzer Zusatz für Banner: „ (Code IMPORT-ZIP — RangeError: Invalid …)".
- * Steht die technische Meldung schon wortgleich im verständlichen Text (z. B.
- * bei ZipError, dessen Meldung selbst schon nutzerfreundlich ist), bleibt nur
- * der Code übrig — sonst läse man denselben Satz zweimal.
- */
-function errDetail(code, text, err) {
-  const tech = [err?.name, err?.message].filter(Boolean).join(': ');
-  if (!tech || (err?.message && text.includes(err.message))) return ` (Code ${code})`;
-  return ` (Code ${code} — ${tech})`;
-}
-
-/**
  * Fehlerbanner, das den technischen Fehler zugleich ins Protokoll schreibt.
- * `text` bleibt der verständliche Satz, der Code+Original werden angehängt —
- * so lässt sich ein Fehler melden, ohne die Konsole zu öffnen.
+ * Angehängt wird nur der kurze Code; der technische Text (meist englisch)
+ * steht unter demselben Code im Fehlerprotokoll.
  */
 function bannerError(text, code, err, opts = {}) {
   logAppError(code, err);
-  return banner(text + errDetail(code, text, err), { ...opts, kind: 'error' });
+  return banner(`${text} (Code ${code})`, { ...opts, kind: 'error' });
 }
 
 function errorLogText() {
@@ -1774,6 +1762,8 @@ function t(key) {
 }
 
 function applyTranslations(root = document) {
+  // Vorlesehilfen richten ihre Aussprache danach.
+  document.documentElement.lang = settings.language || DEFAULT_SETTINGS.language;
   for (const el of root.querySelectorAll('[data-i18n]')) el.textContent = t(el.dataset.i18n);
   // Nur für die Handvoll Texte mit eingebetteter <strong>-Hervorhebung — der
   // übersetzte String selbst kommt aus STRINGS, nie aus Nutzereingaben.
@@ -1862,6 +1852,11 @@ function applySettingsSideEffects(patch) {
   if ('language' in patch) {
     applyTranslations();
     updateMetronomeFab(); // dynamisches aria-label (mit BPM)
+    // Von JavaScript gezeichnet: Songliste (auch ihr Leerzustand), Stimmennamen, Seitentitel.
+    if (currentView === 'songs') renderSongs();
+    if (playerSong) { $('#player-title').textContent = displayTitle(playerSong); renderVoiceSelect(); }
+    else if (currentView === 'player') renderPlayerEmpty();
+    announceViewName(currentView);
     // applyTranslations() setzt nur das data-i18n-Markup neu. Alles, was
     // JavaScript in die Einstellungen schreibt (Speicherstand, Sicherungsalter,
     // Fehlerprotokoll, Stimmenauswahl …), bliebe sonst in der alten Sprache
@@ -2452,14 +2447,18 @@ function showTab(name) {
 
   // Überschrift und Seitentitel je Ansicht — vorher gab es keine h1, und der
   // Titel blieb immer „BVG"; beim Wechsel hörten Screenreader nichts (U17).
-  const viewName = t(`nav.${name}`);
-  $('#view-heading').textContent = viewName;
-  document.title = `${viewName} – BVG`;
+  announceViewName(name);
 
   VIEWS[name].render?.();
   updateMiniPlayer();
   updateRecBar();
   placeToasts();
+}
+
+function announceViewName(name) {
+  const viewName = t(`nav.${name}`);
+  $('#view-heading').textContent = viewName;
+  document.title = `${viewName} – BVG`;
 }
 
 /**
@@ -2783,7 +2782,7 @@ async function renderSongs() {
   // Nur die Platzhalter-Songs mit REC zählen für die Anzeige — ein neuer
   // REC-Import ändert songCacheStamp nicht, das Zeichen aber schon.
   const recOnlyIds = songs.filter((sg) => !sg.tracks.length && recSongIds.has(sg.id)).map((sg) => sg.id).join(',');
-  const signature = `${songCacheStamp}\u0000${songQuery}\u0000${songFilter}\u0000${recOnlyIds}`;
+  const signature = `${songCacheStamp}\u0000${songQuery}\u0000${songFilter}\u0000${recOnlyIds}\u0000${settings.language}`;
   if (signature === songsRenderSignature && host.firstChild) return;
   songsRenderSignature = signature;
 
@@ -3240,9 +3239,11 @@ async function attachSimilarSongData(requests) {
 }
 
 async function deleteTrack(song, track) {
+  // Mit der letzten Stimme verschwindet der ganze Song (siehe unten).
+  const last = song.tracks.length === 1;
   const ok = await confirmDialog({
-    title: t('dlg.deleteVoiceTitle'),
-    text: t('dlg.deleteVoiceText')
+    title: t(last ? 'dlg.deleteSongTitle' : 'dlg.deleteVoiceTitle'),
+    text: t(last ? 'dlg.deleteLastVoiceText' : 'dlg.deleteVoiceText')
       .replace('{voice}', trackName(track)).replace('{song}', song.title)
       .replace('{size}', fmtBytes(track.size || 0)),
     okLabel: t('common.delete'), danger: true,
@@ -3264,7 +3265,7 @@ async function deleteTrack(song, track) {
     await DB.fileDelete([track.fileKey, ...(song.scores || []).map((s) => s.fileKey)]);
   }
   await refreshAfterDelete();
-  banner(t('msg.voiceDeleted'), { kind: 'ok' });
+  banner(t(last ? 'msg.songDeleted' : 'msg.voiceDeleted'), { kind: 'ok' });
 }
 
 async function deleteSong(song) {
@@ -3463,6 +3464,7 @@ $('#btn-debuglog-toggle').addEventListener('click', async () => {
   await saveSettings({ debugLog: !settings.debugLog });
   dlog(settings.debugLog ? 'debuglog:on' : 'debuglog:off');
   renderDebugLogState();
+  renderSlowMode();
 });
 
 $('#btn-debuglog-export').addEventListener('click', async () => {
@@ -4391,9 +4393,9 @@ function renderSlowMode() {
   // renderWebkitGraphToggle()) — in denselben Text gepackt klänge der eine
   // Fall unnötig hoffnungsvoll, der andere unnötig endgültig.
   $('#hd-unsupported-hint').hidden = !(hdInitBlocked() && !webkitBlocked);
-  // Die Werkbank hat nur Sinn, wenn HD auch läuft — sonst verwirrt sie nur.
+  // Die Werkbank ist nur für die Fehlersuche (Diagnose-Log an) und braucht laufendes HD.
   const advBtn = $('#btn-hd-advanced-toggle');
-  advBtn.hidden = mode !== 'hd' || broken;
+  advBtn.hidden = mode !== 'hd' || broken || !settings.debugLog;
   if (advBtn.hidden) {
     hdAbRestore();
     $('#hd-advanced').hidden = true;
@@ -5462,6 +5464,9 @@ try {
 // unterscheidet sie vom echten Mac.
 const isIOSDevice = /iPad|iPhone|iPod/.test(navigator.userAgent)
   || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+// Die Hilfe „Hören im Hintergrund“ beschreibt nur Android-Einstellungen.
+$('#btn-bg-help-toggle').hidden = isIOSDevice;
 
 // Nur auf dem Schreibtisch bringt ausschließlich echtes Safari WebKit mit —
 // Chrome, Firefox und Edge haben dort ihre eigene Engine. Auf iOS erzwingt
@@ -7256,21 +7261,6 @@ let normalizationDetailsExpanded = false;
 // finds are actually shown; see renderNormalizationDetailsFilterBar().
 let normalizationDetailsFilter = 'all';
 
-function fmtMiBNumber(bytes) {
-  return Number.isFinite(bytes) ? Math.round(bytes / (1024 * 1024)) : '–';
-}
-
-/** One decimal place, comma separator — matches the app's existing
- *  convention for compact numeric UI (see fmtBytes(), the crop-dialog
- *  duration display) rather than a full locale-aware number format. */
-function fmtNormalizationSeconds(ms) {
-  return Number.isFinite(ms) ? fmtDecimal(ms / 1000, 1) : null;
-}
-
-function fmtNormalizationMiBDecimal(bytes) {
-  return Number.isFinite(bytes) ? fmtDecimal(bytes / (1024 * 1024), 1) : null;
-}
-
 function fmtNormalizationMinutes(seconds) {
   if (!Number.isFinite(seconds)) return '–';
   return t('settings.normalization.detail.minutes').replace('{time}', fmtTime(seconds));
@@ -7323,16 +7313,11 @@ function normalizationDiagnostic(track) {
  *  never guessed. Records written before structured diagnostics existed
  *  carry no `measurements` at all, so the numeric detail sentence would
  *  otherwise render with literal "–" placeholders where the sizes belong
- *  ("... beträgt – MiB. Erlaubt sind – MiB.") — falling back to the plain
+ *  ("Die Datei ist – groß. Erlaubt sind höchstens –.") — falling back to the plain
  *  reason string here keeps that case honest instead of confusing. */
 function normalizationDetailText(diag) {
   if (diag.status === 'analyzed') {
-    const m = diag.measurements;
-    const text = t('settings.normalization.detail.analyzed')
-      .replace('{decodeS}', fmtNormalizationSeconds(m.decodeMs))
-      .replace('{analysisS}', fmtNormalizationSeconds(m.analysisMs))
-      .replace('{pcmMiB}', fmtNormalizationMiBDecimal(m.estimatedPcmBytes));
-    return { text, fileInfo: null };
+    return { text: t('settings.normalization.detail.analyzed'), fileInfo: null };
   }
   const m = diag.measurements || {};
   const key = `settings.normalization.detail.${diag.reasonCode}`;
@@ -7344,11 +7329,7 @@ function normalizationDetailText(diag) {
       : t(`settings.normalization.reason.${diag.reasonCode}`);
   } else if (diag.reasonCode === 'compressed') {
     text = Number.isFinite(m.compressedBytes) && Number.isFinite(m.limitBytes)
-      ? text.replace('{sizeMiB}', fmtMiBNumber(m.compressedBytes)).replace('{limitMiB}', fmtMiBNumber(m.limitBytes))
-      : t(`settings.normalization.reason.${diag.reasonCode}`);
-  } else if (diag.reasonCode === 'pcm') {
-    text = Number.isFinite(m.pcmBytes) && Number.isFinite(m.limitBytes)
-      ? text.replace('{estimatedMiB}', fmtMiBNumber(m.pcmBytes)).replace('{limitMiB}', fmtMiBNumber(m.limitBytes))
+      ? text.replace('{size}', fmtBytes(m.compressedBytes)).replace('{limit}', fmtBytes(m.limitBytes))
       : t(`settings.normalization.reason.${diag.reasonCode}`);
   }
   let fileInfo = null;
@@ -7437,8 +7418,7 @@ function buildNormalizationDetailRow(row) {
     el('div', { style: 'font-weight:600' }, track.fileName || track.label || track.voice || ''),
   ];
   if (context) children.push(el('div', { class: 'muted' }, context));
-  const textAttrs = diag.status === 'analyzed'
-    ? { class: 'muted', title: t('settings.normalization.detail.analyzedHint') } : {};
+  const textAttrs = diag.status === 'analyzed' ? { class: 'muted' } : {};
   children.push(el('div', textAttrs, text));
   if (fileInfo) children.push(el('div', { class: 'muted' }, fileInfo));
   if (diag.errorName) {
@@ -9673,6 +9653,12 @@ const { zipReadDirectory, zipExtract } = createZipReader({
   maxEntryBytes: IMPORT_MAX_ENTRY_BYTES,
 }, dlog);
 
+/** Meldung zu einem gescheiterten ZIP-Lesevorgang, in der gewählten Sprache. */
+function zipFailureText(err) {
+  const { kind, size, limit } = zipFailure(err);
+  return t(`zip.${kind}`).replace('{size}', fmtBytes(size)).replace('{limit}', fmtBytes(limit));
+}
+
 async function startZipImport(file) {
   dlog('import:zip:begin', { bytes: file.size });
   const bigWithoutWakeLock = file.size > LARGE_IMPORT_BYTES && !('wakeLock' in navigator);
@@ -9717,7 +9703,7 @@ async function startZipImport(file) {
     await openPicker({ songs, notes, skipped, source: { kind: 'zip', file, inflateBudget: { used: 0 } }, foundFiles, foundBytes });
   } catch (err) {
     close();
-    bannerError(zipReadFailureMessage(err), 'IMPORT-ZIP', err);
+    bannerError(zipFailureText(err), 'IMPORT-ZIP', err);
   }
 }
 
@@ -11637,18 +11623,10 @@ async function selectTrack(track, userChoice = false) {
 
 /** Eine nicht dekodierbare Spur wird gekennzeichnet, der Rest läuft weiter. */
 function markBroken(track, err) {
-  console.error('[player]', track.fileName, err);
+  logAppError('PLAYER-TRACK', err);
   track.broken = true;
-  track.brokenReason = errText(err);
   renderVoiceSelect();
   showBrokenNotice(track);
-}
-
-/** Name und Text der Ausnahme — auf dem Handy gibt es keine Konsole. */
-function errText(err) {
-  if (!err) return t('msg.unknownError');
-  const name = err.name && err.name !== 'Error' ? `${err.name}: ` : '';
-  return `${name}${err.message || String(err)}`;
 }
 
 // Eine Meldung je Song statt einer je Stimme: wer nacheinander vier Stimmen
@@ -11667,21 +11645,18 @@ function showBrokenNotice(track) {
 
   if (!brokenNotice || brokenNotice.songId !== song.id) {
     resetBrokenNotice();
-    brokenNotice = { songId: song.id, labels: [], reasons: new Set(), close: null };
+    brokenNotice = { songId: song.id, labels: [], close: null };
   }
   const n = brokenNotice;
   if (!n.labels.includes(trackName(track))) n.labels.push(trackName(track));
-  n.reasons.add(track.brokenReason);
   n.close?.();
-
-  const reason = [...n.reasons].join(' · ');
 
   // „Die übrigen Stimmen funktionieren" wäre gelogen, wenn keine mehr übrig
   // ist. Dann hilft nur ein neuer Import — also gleich den Weg dorthin zeigen.
   const allBroken = song.tracks.every((t) => t.broken);
   const text = allBroken
-    ? t('player.brokenAll').replace('{song}', song.title).replace('{reason}', reason)
-    : t(n.labels.length === 1 ? 'player.brokenOne' : 'player.brokenMany').replace('{reason}', reason)
+    ? t('player.brokenAll').replace('{song}', song.title)
+    : t(n.labels.length === 1 ? 'player.brokenOne' : 'player.brokenMany')
       .replace('{voices}', n.labels.map((l) => t('common.quoted').replace('{text}', l)).join(', '));
 
   n.close = banner(text, {
@@ -18378,7 +18353,7 @@ async function loadScorePreviews() {
     try {
       const rec = await DB.fileGet(score.fileKey);
       if (run.stale) return;
-      if (!rec) { head.append(el('span', { class: 'small muted', text: 'fehlt' })); continue; }
+      if (!rec) { head.append(el('span', { class: 'small muted', text: t('scores.unreadable') })); continue; }
 
       const file = new File([recordBlob(rec, 'application/pdf')], score.fileName,
         { type: 'application/pdf' });
@@ -19004,7 +18979,7 @@ async function importPrintableFile(kind, file) {
   const label = kind === 'note' ? t('settings.data.importNotesLabel') : t('settings.data.importLyricsLabel');
   const ok = await confirmDialog({
     title: t('settings.data.importConfirmTitle'),
-    text: t('settings.data.importConfirmText').replace('{count}', items.length).replace('{label}', label),
+    text: printableImportText('settings.data.importConfirmText', kind, items.length, label),
     okLabel: t('settings.data.importAction'),
   });
   if (!ok) return;
@@ -19042,7 +19017,13 @@ async function importPrintableFile(kind, file) {
   await renderExportCount();
   await renderSongs();
   if (playerSong) { await loadSongNote(); await loadSongLyricsNote(); }
-  banner(t('settings.data.importDone').replace('{count}', records.length).replace('{label}', label), { kind: 'ok' });
+  banner(printableImportText('settings.data.importDone', kind, records.length, label), { kind: 'ok' });
+}
+
+/** Anzahl wahlweise als „1 Notiz“ ({items}) oder „Wort: Zahl“ ({label}, {count}), je nach Sprache. */
+function printableImportText(key, kind, count, label) {
+  const items = kind === 'note' ? tPlural(count, 'count.noteOne', 'count.noteMany') : tPlural(count, 'count.lyricsOne', 'count.lyricsMany');
+  return t(key).replace('{items}', items).replace('{count}', count).replace('{label}', label);
 }
 
 function wirePrintableImport(buttonId, inputId, kind, errorCode) {
@@ -21089,11 +21070,22 @@ function base64Size(length, tail) {
   return Math.floor((length * 3) / 4) - (tail.match(/=/g) || []).length;
 }
 
+/** Fehler beim Lesen einer Sicherung; `reason` ist der Schlüssel der passenden Meldung. */
+class BackupReadError extends Error {
+  constructor(message, reason, options) { super(message, options); this.reason = reason; }
+}
+
+/** Beginnt der Text wie JSON, ist es wohl eine (beschädigte oder zu große) Sicherung, sonst eine fremde Datei. */
+function backupReadReason(text, reason) {
+  const start = text.replace(/^[\s\0\uFEFF]+/, '');
+  return start && start[0] !== '{' ? 'backup.foreignFile' : reason;
+}
+
 async function readBackupFile(file) {
   // Größte, billigste Prüfung zuerst: die rohe Dateigröße, bevor auch nur ein
   // Chunk gelesen wird (AUDIT-FIXPLAN.md AP-01).
   if (file.size > BACKUP_MAX_FILE_BYTES) {
-    throw new Error(`Diese Sicherung ist zu groß (${fmtBytes(file.size)}, erlaubt sind ${fmtBytes(BACKUP_MAX_FILE_BYTES)}).`);
+    throw new BackupReadError(`Diese Sicherung ist zu groß (${fmtBytes(file.size)}, erlaubt sind ${fmtBytes(BACKUP_MAX_FILE_BYTES)}).`, 'backup.tooBig');
   }
 
   const markerBytes = BACKUP_AUDIO_B64_MARKER_BYTES;
@@ -21179,7 +21171,7 @@ async function readBackupFile(file) {
     if (decodedEstimate > BACKUP_MAX_DECODED_ENTRY_BYTES) { span.end = -1; continue; } // nur dieser Eintrag fällt weg
     decodedTotalEstimate += decodedEstimate;
     if (decodedTotalEstimate > BACKUP_MAX_DECODED_TOTAL_BYTES) {
-      throw new Error(`Diese Sicherung ist insgesamt zu groß zum Einspielen (entpackt über ${fmtBytes(BACKUP_MAX_DECODED_TOTAL_BYTES)}).`);
+      throw new BackupReadError(`Diese Sicherung ist insgesamt zu groß zum Einspielen (entpackt über ${fmtBytes(BACKUP_MAX_DECODED_TOTAL_BYTES)}).`, 'backup.tooBig');
     }
   }
 
@@ -21190,7 +21182,8 @@ async function readBackupFile(file) {
   // "…"` mit Leerzeichen) — die Größenlimits griffen dann nicht, und die
   // ganze Datei landete als ein String im Speicher (SEC-FILE-7).
   if (skeletonBlob.size > BACKUP_MAX_SKELETON_BYTES) {
-    throw new Error(`Diese Sicherung ist zu groß oder ungewöhnlich aufgebaut (${fmtBytes(skeletonBlob.size)} ohne Audiodaten).`);
+    throw new BackupReadError(`Diese Sicherung ist zu groß oder ungewöhnlich aufgebaut (${fmtBytes(skeletonBlob.size)} ohne Audiodaten).`,
+      backupReadReason(await readTextBlob(file.slice(0, 256)), 'backup.tooBig'));
   }
   let data;
   let truncated = false;
@@ -21204,7 +21197,7 @@ async function readBackupFile(file) {
       data = JSON.parse(repaired);
       truncated = true;
     } catch {
-      throw new Error('Diese Datei ist keine gültige Sicherung.', { cause: err });
+      throw new BackupReadError('Diese Datei ist keine gültige Sicherung.', backupReadReason(skeletonText, 'backup.invalidFile'), { cause: err });
     }
   }
 
@@ -21885,7 +21878,7 @@ async function readBackupCandidate(file) {
   try {
     ({ data, truncated, ...audio } = await readBackupFile(file));
   } catch (err) {
-    return { error: 'backup.invalidFile', err };
+    return { error: err?.reason || 'backup.invalidFile', err };
   }
   if (!data || data.format !== BACKUP_FORMAT) return { error: 'backup.foreignFile' };
   if (typeof data.version === 'number' && data.version > BACKUP_FORMAT_VERSION) return { error: 'backup.newerVersion' };
@@ -23800,7 +23793,7 @@ async function updateBackupReminder() {
   box.append(
     el('p', { style: 'margin:0 0 10px',
       text: days === null
-        ? t('backup.reminderUnsaved').replace('{count}', workCount)
+        ? t('backup.reminderUnsaved').replace('{count}', tPlural(workCount, 'count.ownItemOne', 'count.ownItemMany'))
         : tPlural(days, 'backup.reminderDaysOne', 'backup.reminderDaysMany') }),
     el('div', { style: 'display:flex; gap:8px' },
       // Wo es geht, gleich die automatische Sicherung anbieten — dann kommt
@@ -29672,14 +29665,18 @@ async function runNormalizationWorkerTests() {
         try {
           settings.language = 'de';
           const de = normalizationDetailText(row.diag);
-          if (!de.text.includes('146 MiB') || !de.text.includes('128 MiB')) fail(`6d) DE-Text enthält nicht die erwarteten Messwerte: "${de.text}"`);
+          if (de.text !== 'Übersprungen: Aufnahme zu groß.') fail(`6d) unerwarteter DE-Text: "${de.text}"`);
+          if (/MiB|PCM|\{/.test(`${de.text} ${de.fileInfo}`)) fail(`6d) DE-Text enthält Fachwörter oder Platzhalter: "${de.text}"`);
+          if (row.diag.measurements.pcmBytes !== 153092096 || row.diag.measurements.limitBytes !== NORMALIZATION_MAX_PCM_BYTES) fail('6d) die gespeicherten Messwerte gingen verloren');
+          const big = normalizationDetailText({ status: 'skipped', reasonCode: 'compressed', measurements: { compressedBytes: 146 * 1048576, limitBytes: 60 * 1048576 } }).text;
+          if (!big.includes('146 MB') || !big.includes('60 MB')) fail(`6d) Dateigröße fehlt im Text: "${big}"`);
           if (!de.fileInfo || !de.fileInfo.includes('6:38') || !de.fileInfo.includes('Stereo') || !de.fileInfo.includes('48 kHz')) {
             fail(`6d) DE-Zusatzzeile unvollständig: "${de.fileInfo}"`);
           }
           settings.language = 'en';
           const en = normalizationDetailText(row.diag);
           if (en.text === de.text) fail('6d) Sprachwechsel hat den Diagnosetext nicht verändert');
-          if (!en.text.includes('146 MiB')) fail(`6d) EN-Text enthält nicht den Messwert: "${en.text}"`);
+          if (en.text !== 'Skipped: recording too large.') fail(`6d) unerwarteter EN-Text: "${en.text}"`);
         } finally {
           settings.language = savedLang;
         }
@@ -30672,7 +30669,8 @@ function openToolFrame(page, titleKey, query = '') {
     other.remove();
   }
   let metro = metronomeFrame();
-  if (metro && !metronomeBg.running && page !== METRONOME_PAGE) {
+  // Weg damit, wenn ein anderes Tool kommt oder die Sprache inzwischen gewechselt hat.
+  if (metro && !metronomeBg.running && (page !== METRONOME_PAGE || metro.dataset.lang !== settings.language)) {
     flushToolFrame(metro);
     metro.remove();
     metro = null;
@@ -30683,7 +30681,9 @@ function openToolFrame(page, titleKey, query = '') {
   } else {
     if (metro) metro.hidden = true;
     const frame = document.createElement('iframe');
-    frame.src = `./${page}?embedded=1${query ? `&${query}` : ''}`;
+    // Die Sprache gilt für Piano, Metronom und Tuner; die übrigen Seiten sind deutsch.
+    frame.dataset.lang = settings.language;
+    frame.src = `./${page}?embedded=1&lang=${settings.language}${query ? `&${query}` : ''}`;
     frame.title = t(titleKey);
     frame.allow = 'microphone; autoplay; screen-wake-lock; fullscreen'; // fullscreen: Zwei Hände (Vollbild-Knopf)
     if (page === METRONOME_PAGE) frame.dataset.tool = 'metronome';

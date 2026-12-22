@@ -12,7 +12,7 @@
 // weiter unten erhöhen — nicht nur bei index.html/sw.js/manifest.json (siehe
 // die ausführlichere Failsafe-Regel in CLAUDE.md). Daraus leitet sich der
 // Cache-Name ab; ein neuer Name = frischer Shell-Cache.
-const SW_VERSION = 'v601';
+const SW_VERSION = 'v602';
 const CACHE_NAME = `chor-app-shell-${SW_VERSION}`;
 // Samples (echte Instrumente in „Einsatz finden“, Klavier für Übungen und
 // piano.html, ./samples/*.mp3): eigener
@@ -21,8 +21,8 @@ const CACHE_NAME = `chor-app-shell-${SW_VERSION}`;
 // Dateien in samples/, diese Nummer erhöhen (activate räumt den alten weg).
 const SAMPLES_CACHE = 'chor-samples-v6'; // v6: ride-bell entfernt, v5: Chor 3,1 s (Loop), v4: + Chor/Bass/Gitarre tiefer, ride/tamb/shaker; v3: Klavier = Salamander Grand Piano (samples/salamander/)
 // Notausschalter: Fassungen, die im Umlauf sind und nicht starten. Normal leer.
-// Stünde hier z. B. ['v601'], übernähme eine neue Fassung bei allen, die noch
-// auf v601 sind, sofort und lüde offene Seiten neu — ohne Tipp auf
+// Stünde hier z. B. ['v600'], übernähme eine neue Fassung bei allen, die noch
+// auf v600 sind, sofort und lüde offene Seiten neu — ohne Tipp auf
 // „Aktualisieren". Nur im Notfall füllen: das bricht dort auch eine laufende
 // Aufnahme ab. Wer eine andere Fassung hat, merkt davon nichts.
 const RECALL = [];

@@ -578,6 +578,9 @@ Gerät).
   selbst, nicht auf der Tools-Seite). Ablage
   `licks` (`window.parent.chorToolStorage`), Fortschrittsbereich `licks`.
   Prüfung: `licks.selfCheck()` in der Konsole des iframes.
+- Piano, Metronom und Tuner folgen der App-Sprache (`?lang=en|pl`, gesetzt in
+  `openToolFrame()`); die Texte stehen je Seite in einer Tabelle `TEXTS`. Alle
+  anderen Tool-Seiten sind deutsch.
 - `metronom.html` — Metronom (Betonung je Schlag; Taktart, Unterteilung und
   Klang als Dropdowns in einer Zeile — der Klang umfasst die Drumloops der
   Taktart, `LOOPS`, mit echten Schlagzeug-Samples aus `samples/drums/`, Fill

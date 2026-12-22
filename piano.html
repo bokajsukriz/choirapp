@@ -15,7 +15,7 @@
   die ganze Breite), im Hochformat kompakter mit Hinweis zum Drehen.
   In der App: Einstellungen → Tools → Piano (Vollbild-iframe, ?embedded=1,
   der Schließen-Knopf gehört der App). Offline über SHELL_OPTIONAL in sw.js.
-  Nur Deutsch, keine Abhängigkeiten.
+  Deutsch, Englisch und Polnisch (Tabelle TEXTS), keine Abhängigkeiten.
 
   Klang ohne Samples und ohne Bibliotheken (Web Audio):
   - je Taste zwei leicht gegeneinander verstimmte "Saiten" (Schwebung wie
@@ -126,6 +126,46 @@
 (function () {
   'use strict';
 
+  /* ------------------------------------------------------------------------
+     SPRACHE: die der App (?lang=…, siehe openToolFrame in app.js), ohne
+     Angabe Deutsch. Schlüssel ist der deutsche Text, Werte [Englisch, Polnisch].
+     ------------------------------------------------------------------------ */
+  const LANG = ['en', 'pl'].find((l) => l === new URLSearchParams(location.search).get('lang')) || 'de';
+  const TEXTS = {
+    'Zurück': ['Back', 'Wstecz'],
+    'Piano': ['Piano', 'Pianino'],
+    'Lage': ['Range', 'Zakres'],
+    'Eine Oktave tiefer': ['One octave lower', 'O oktawę niżej'],
+    'Eine Oktave höher': ['One octave higher', 'O oktawę wyżej'],
+    'Zoom': ['Zoom', 'Powiększenie'],
+    'Herauszoomen: Tasten kleiner': ['Zoom out: smaller keys', 'Pomniejsz: mniejsze klawisze'],
+    'Tasten kleiner': ['Smaller keys', 'Mniejsze klawisze'],
+    'Hineinzoomen: Tasten größer': ['Zoom in: larger keys', 'Powiększ: większe klawisze'],
+    'Tasten größer': ['Larger keys', 'Większe klawisze'],
+    'Beschriftung': ['Labels', 'Opisy klawiszy'],
+    'Feste Silben: Do ist hier immer C – in den Übungen ist „do“ der Grundton der Tonart': ['Fixed syllables: Do is always C here – in the exercises, “do” is the keynote', 'Stałe sylaby: tutaj do to zawsze C – w ćwiczeniach „do” to dźwięk podstawowy tonacji'],
+    'Do Re Mi (fest)': ['Do Re Mi (fixed)', 'Do Re Mi (stałe)'],
+    'Pedal': ['Pedal', 'Pedał'],
+    'Pedal (am Computer: Leertaste halten)': ['Pedal (on a computer: hold the space bar)', 'Pedał (na komputerze: przytrzymaj spację)'],
+    'Letzten Ton oder Akkord nochmal': ['Repeat the last note or chord', 'Powtórz ostatni dźwięk lub akord'],
+    'Lautstärke': ['Volume', 'Głośność'],
+    'Gerät quer halten – dann gibt es mehr und größere Tasten.': ['Turn your phone sideways for more and larger keys.', 'Obróć telefon poziomo – będzie więcej i większych klawiszy.'],
+    'Hier ist Do immer C. In den Übungen ist „do“ der Grundton der Tonart.': ['Here Do is always C. In the exercises, “do” is the keynote.', 'Tutaj do to zawsze C. W ćwiczeniach „do” to dźwięk podstawowy tonacji.'],
+    'Klaviatur': ['Keyboard', 'Klawiatura'],
+  };
+  const tr = (de) => (LANG === 'de' ? de : TEXTS[de]?.[LANG === 'en' ? 0 : 1] ?? de);
+  if (LANG !== 'de') {
+    document.documentElement.lang = LANG;
+    document.title = tr(document.title);
+    const root = document.body;
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const text = walk.currentNode.data.trim();
+      if (text && !walk.currentNode.parentElement.closest('script, style')) walk.currentNode.data = walk.currentNode.data.replace(text, () => tr(text));
+    }
+    for (const attr of ['aria-label', 'title']) root.querySelectorAll(`[${attr}]`).forEach((el) => el.setAttribute(attr, tr(el.getAttribute(attr))));
+  }
+
   const EMBEDDED = new URLSearchParams(location.search).has('embedded');
   if (EMBEDDED) {
     document.documentElement.classList.add('is-embedded');
@@ -159,7 +199,10 @@
   // die neutralen Tonnamen — keine bewegliche Do-Silbe.
   const SOLF = ['Do', 'Do♯', 'Re', 'Mi♭', 'Mi', 'Fa', 'Fa♯', 'Sol', 'La♭', 'La', 'Si♭', 'Si'];
   // Tonnamen aus harmony.js (gemeinsam mit Groove Lab, Ausbildung, Einsingen).
-  const { spell, noteLabel, spellCheck } = window.ChorHarmony;
+  // Englisch A–G mit B/B♭ und Oktavzahl, sonst (auch Polnisch) wie im Deutschen mit H/B.
+  const { spellCheck } = window.ChorHarmony;
+  const spell = (pc) => window.ChorHarmony.spell(pc, null, 'major', LANG);
+  const noteLabel = (midi) => window.ChorHarmony.noteLabel(midi, null, 'major', LANG);
   const IS_BLACK = [false, true, false, true, false, false, true, false, true, false, true, false];
   const LOWEST_C = 24;   // C1
   const HIGHEST = 96;    // C7
@@ -488,11 +531,12 @@
 
   /** Tastenbeschriftung in Helmholtz-Schreibweise: jedes C mit Oktave
    *  (c′ = MIDI 60), die übrigen Tasten nur mit Namen in der Groß-/
-   *  Kleinschreibung ihrer Oktave (H, c, d … h, c′). */
+   *  Kleinschreibung ihrer Oktave (H, c, d … h, c′). Englisch steht die
+   *  Oktave als Zahl am C, die Namen bleiben groß. */
   function keyLabel(midi) {
     if (mod(midi, 12) === 0) return noteLabel(midi);
     const name = spell(midi);
-    return Math.floor(midi / 12) - 1 >= 3 ? name.toLowerCase() : name;
+    return LANG !== 'en' && Math.floor(midi / 12) - 1 >= 3 ? name.toLowerCase() : name;
   }
 
   function renderLabels() {

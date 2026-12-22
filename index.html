@@ -5491,8 +5491,7 @@ input[type="checkbox"] {
     <div class="card">
       <h2 data-i18n="lightshow.syncTitle">Zeit synchronisieren</h2>
       <p class="small muted" style="margin:8px 0 0" data-i18n="lightshow.syncInfo">
-        Vor dem Auftritt einmal mit der PTB-Serverzeit synchronisieren. Alle
-        Lichtshows verwenden anschließend diese korrigierte Uhrzeit.
+        Ganz am Anfang einmal die Uhr dieses Handys mit dem PTB-Zeitserver abgleichen. Die ermittelte Korrektur gilt danach für Vorschauen und Shows.
       </p>
       <button class="btn btn--primary btn--block" id="btn-lightshow-sync" type="button" style="margin-top:12px" data-i18n="lightshow.syncBtn">
         Mit Serverzeit synchronisieren
@@ -5544,12 +5543,10 @@ input[type="checkbox"] {
 
     <div class="card">
       <p class="small muted" style="margin:0" data-i18n="lightshow.seizureWarning">
-        Die Shows arbeiten mit hellen, wechselnden Flächen. Wer lichtempfindlich
-        ist oder zu Anfällen neigt, macht besser nicht mit oder wählt „Sternenmeer".
+        Die Shows arbeiten mit hellen, wechselnden Flächen. Wer lichtempfindlich ist oder zu Anfällen neigt, macht besser nicht mit oder wählt „Sternenmeer“.
       </p>
       <p class="small muted" id="lightshow-motion-hint" style="margin:8px 0 0" hidden data-i18n="lightshow.reducedMotionHint">
-        Dieses Gerät bevorzugt weniger Bewegung — „Sternenmeer" ist deshalb
-        vorausgewählt. Die anderen Shows lassen sich trotzdem starten.
+        Dieses Gerät bevorzugt weniger Bewegung — „Sternenmeer“ ist deshalb vorausgewählt. Die anderen Shows lassen sich trotzdem starten.
       </p>
     </div>
   </div>
@@ -5958,9 +5955,7 @@ input[type="checkbox"] {
       <div class="card">
         <h2><svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg><span data-i18n="settings.voice.title">Stimme</span></h2>
         <p class="small muted" style="margin-top:0" data-i18n="settings.voices.hint">
-          Mehrfachauswahl möglich, für alle, die zwischen Stimmen wechseln.
-          Bestimmt, welche Spuren beim Import vorausgewählt sind und welche
-          Stimme der Player zuerst zeigt.
+          Bestimmt, welche Spuren beim Import vorausgewählt sind und welche Stimme der Player zuerst zeigt.
         </p>
         <div class="chip-grid chip-grid--lg voice-pill-picker" id="voice-picker"></div>
       </div>
@@ -6109,7 +6104,7 @@ input[type="checkbox"] {
         </div>
         <div class="setting-detail" id="normalization-hint-detail" hidden>
           <p data-i18n="settings.normalization.hint">
-            Gleicht Lautstärkeunterschiede zwischen Aufnahmen aus. Die Dynamik innerhalb einer Aufnahme bleibt erhalten.
+            Gleicht Lautstärkeunterschiede zwischen Aufnahmen aus.
           </p>
           <p class="small muted" id="normalization-status" style="margin:0 0 10px" hidden
              data-i18n="settings.normalization.unavailable">
@@ -6133,7 +6128,7 @@ input[type="checkbox"] {
             <ul id="normalization-details-list" style="list-style:none;padding:0;margin:8px 0 0"></ul>
             <button id="normalization-details-more" class="btn btn--ghost" type="button" hidden></button>
             <button id="normalization-clear-all" class="btn btn--ghost" type="button" style="margin-top:8px"
-                    data-i18n="settings.normalization.clearAll">Alle Informationen löschen</button>
+                    data-i18n="settings.normalization.clearAll">Neu analysieren</button>
           </details>
         </div>
 
@@ -6179,8 +6174,7 @@ input[type="checkbox"] {
           Dieses Gerät unterstützt HD nicht — Standard funktioniert trotzdem.
         </p>
         <p class="small muted" id="hd-webkit-hint" style="margin:0 0 10px" hidden data-i18n="settings.perf.webkitHint">
-          Safari kann langsames Audio noch fehlerhaft wiedergeben. Deshalb ist HD
-          dort vorerst aus; mit „Trotzdem versuchen" lässt es sich testen.
+          Safari kann langsames Audio noch fehlerhaft wiedergeben. Deshalb ist HD dort vorerst aus; mit „Trotzdem versuchen“ lässt es sich testen.
         </p>
         <div class="row" id="webkit-force-graph-row" hidden style="margin:0 0 10px">
           <span class="small" style="max-width:70%" data-i18n="settings.perf.webkitForceGraph">
@@ -6327,10 +6321,10 @@ input[type="checkbox"] {
             <div>
               <button class="btn btn--danger btn--block" id="btn-drop-audio" type="button">
                 <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>
-                <span data-i18n="settings.data.dropAudioBtn">Nur Aufnahmen löschen</span>
+                <span data-i18n="settings.data.dropAudioBtn">Songs vom Handy löschen</span>
               </button>
               <p class="small muted" style="margin:4px 0 0" data-i18n="settings.data.dropAudioDesc">
-                Loops, Notizen, eigene Liedtexte und Setlisten bleiben erhalten und verbinden sich beim nächsten Import neu.
+                Löscht die Aufnahmen und Noten aller Songs. Deine eigenen RECs, Loops, Notizen, Liedtexte und Setlisten bleiben. Importierst du die Songs neu, ist alles wieder verbunden.
               </p>
             </div>
             <div>
@@ -6339,7 +6333,7 @@ input[type="checkbox"] {
                 <span data-i18n="settings.data.wipeBtn">Alles löschen</span>
               </button>
               <p class="small muted" style="margin:4px 0 0" data-i18n="settings.data.wipeDesc">
-                Entfernt zusätzlich Loops, Notizen, eigene Liedtexte und Setlisten.
+                Löscht auch deine RECs, Loops, Notizen, Liedtexte und Setlisten.
               </p>
             </div>
           </div>
@@ -6384,16 +6378,14 @@ input[type="checkbox"] {
       </div>
       <div id="bg-help" class="setting-panel" hidden>
         <p class="small muted" style="margin-top:0" data-i18n="settings.screen.bgHelpIntro">
-          Bricht die Wiedergabe ab, sobald du das Handy sperrst, liegt das
-          nicht an dieser App: Android entscheidet, ob eine Web-App im
-          Hintergrund weiterlaufen darf, und das steuern zwei
-          Systemeinstellungen — beide lassen sich nur von Hand ändern, keine
-          Website darf sie selbst setzen.
+          Bricht die Wiedergabe ab, sobald du das Handy sperrst? Das liegt an
+          zwei Einstellungen von Android. Du kannst sie nur selbst ändern, die
+          App darf es nicht.
         </p>
         <ol class="steps small">
           <li data-i18n-html="settings.screen.step1">Android-Einstellungen → <strong>Apps</strong> → deinen Browser
-            öffnen (z. B. <strong>Vanadium</strong> oder
-            <strong>Chrome</strong> — die App, in der du „Zum Startbildschirm
+            öffnen (z. B. <strong>Chrome</strong> oder
+            <strong>Samsung Internet</strong> — die App, in der du „Zum Startbildschirm
             hinzufügen“ verwendet hast).</li>
           <li data-i18n-html="settings.screen.step2"><strong>Akku</strong> → <strong>Nicht eingeschränkt</strong>
             wählen. Sonst beendet Android den Browser im Hintergrund, sobald
@@ -6402,13 +6394,6 @@ input[type="checkbox"] {
             verlangt dafür eine sichtbare Benachrichtigung — ohne sie darf
             keine Web-App im Hintergrund weiterspielen.</li>
         </ol>
-        <p class="small muted" style="margin:10px 0 0" data-i18n-html="settings.screen.grapheneNote">
-          Ohne Google-Play-Dienste — etwa auf GrapheneOS — legt „Zum
-          Startbildschirm hinzufügen“ meist nur eine Verknüpfung an, kein
-          eigenes App-Symbol mit eigenen Berechtigungen. Die beiden
-          Einstellungen betreffen dann den Browser selbst, nicht ein eigenes
-          „BVG“-Symbol.
-        </p>
         <p class="small" id="notif-state" style="margin:14px 0 0"></p>
         <button class="btn btn--block" id="btn-notify-request" type="button" style="margin-top:8px" data-i18n="settings.screen.notifyBtn">
           Benachrichtigungen für diese Seite erlauben
@@ -6429,12 +6414,7 @@ input[type="checkbox"] {
           <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
         </button>
         <div class="setting-panel small muted" id="panel-privacy" hidden>
-        <p style="margin:0" data-i18n="settings.about.privacy">
-          Die App selbst stellt keine automatischen Netzwerkanfragen und sendet keine
-          Daten — alles bleibt auf diesem Gerät. Nutzt man die optionale Liedsuche
-          („Online suchen“ im Menü des Songs), gehen Songtitel und ggf. Interpret an den dort gewählten
-          externen Dienst (Tidal, Spotify, Deezer, YouTube oder Google).
-        </p>
+        <p style="margin:0" data-i18n="settings.about.privacy">Deine Songs, Aufnahmen, Notizen und Einstellungen bleiben auf diesem Gerät — die App sendet keine Inhalte. Beim Öffnen fragt der Browser bei GitHub Pages (wo die App liegt) nach einer neuen Version; dabei sieht GitHub wie bei jedem Webseitenaufruf IP-Adresse und Zeitpunkt, aber keine Inhalte. Nur auf deinen Tipp hin: Die Liedsuche („Online suchen“ im Menü des Songs) schickt Songtitel und ggf. Interpret an den gewählten Dienst (Tidal, Spotify, Deezer, YouTube oder Google; bei YouTube und Google zusätzlich das Wort „Musik“), und der Zeitabgleich der Lichtshow fragt die Atomuhr der PTB (uhr.ptb.de) nach der Uhrzeit.</p>
         </div>
         <button class="setting-item setting-item--toggle setting-row-toggle" type="button"
                 aria-expanded="false" aria-controls="panel-licenses">
@@ -6462,7 +6442,7 @@ input[type="checkbox"] {
         <button class="setting-item setting-item--toggle" id="btn-audio-rebuild" type="button">
           <span class="setting-main">
             <span class="setting-label" data-i18n="settings.perf.rebuildBtn">Tonausgabe neu aufbauen</span>
-            <span class="setting-sub" data-i18n="settings.perf.rebuildHint">Hilft bei abgehacktem Ton nach langer Hintergrundwiedergabe. Nur verwenden, wenn gerade nichts läuft.</span>
+            <span class="setting-sub" data-i18n="settings.perf.rebuildHint">Bei Audioproblemen probieren.</span>
           </span>
           <span class="spinner" id="btn-audio-rebuild-spinner" hidden aria-hidden="true"></span>
           <span class="setting-chevron" id="btn-audio-rebuild-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
@@ -6554,12 +6534,7 @@ input[type="checkbox"] {
           deshalb ab Werk an. Ausschalten macht die Wiedergabe direkter, aber
           stoßweiser.
         </p>
-        <p class="small muted" style="margin:6px 0 0" data-i18n="settings.perf.advCostHint">
-          Wirklich sparsamer wird es nur über die Schrittweite oder das Preset
-          „Sparsam": eine größere Schrittweite heißt weniger Analyseblöcke je
-          Sekunde. Die Blocklänge dagegen ändert am Rechenaufwand fast nichts,
-          sie bestimmt Frequenzauflösung und Latenz.
-        </p>
+        <p class="small muted" style="margin:6px 0 0" data-i18n="settings.perf.advCostHint">Wirklich sparsamer wird es nur über die Schrittweite oder das Preset „Sparsam“: eine größere Schrittweite heißt weniger Analyseblöcke je Sekunde. Die Blocklänge dagegen ändert am Rechenaufwand fast nichts, sie bestimmt Frequenzauflösung und Latenz.</p>
 
         <p class="small muted" id="hd-semitones" style="margin:14px 0 0"></p>
         <p class="small muted" id="hd-latency" style="margin:4px 0 0"></p>

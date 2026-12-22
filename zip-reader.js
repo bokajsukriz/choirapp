@@ -152,7 +152,7 @@ function countPkMarkers(view) {
 function u64(view, offset) {
   const value = view.getBigUint64(offset, true);
   if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new ZipError('Diese ZIP-Datei ist zu groß.');
+    throw new ZipError('Diese ZIP-Datei ist zu groß.', 'unsupported');
   }
   return Number(value);
 }
@@ -200,26 +200,29 @@ async function crc32OfBlob(blob) {
 }
 
 // Exportiert (u.a. für die Parser-Selbsttests in app.js, siehe
-// runAsyncSelfTests) — zipReadFailureMessage() bleibt der reguläre Weg, eine
-// Nutzermeldung aus einem gescheiterten Lesevorgang zu gewinnen.
-export class ZipError extends Error {}
+// runAsyncSelfTests). `message` ist nur fürs Fehlerprotokoll; `kind` und die
+// Größen in Byte wählen die übersetzte Meldung (zip.<kind> in strings.js).
+export class ZipError extends Error {
+  constructor(message, kind = 'incomplete', { size, limit } = {}) {
+    super(message);
+    this.kind = kind;
+    this.size = size;
+    this.limit = limit;
+  }
+}
 
 /**
- * Nachricht für einen gescheiterten ZIP-Lesevorgang.
+ * Art eines gescheiterten ZIP-Lesevorgangs: { kind, size?, limit? }.
  *
  * Ein NotReadableError/SecurityError deutet auf einen abgebrochenen
  * Content-Provider-Zugriff hin, nicht auf eine beschädigte Datei — das
  * betrifft vor allem sehr große Archive, wenn der Bildschirm währenddessen
  * ausgeht. „Erneut aus Dropbox herunterladen" wäre dort der falsche Rat.
  */
-export function zipReadFailureMessage(err) {
-  if (err instanceof ZipError) return err.message;
-  if (err?.name === 'NotReadableError' || err?.name === 'SecurityError') {
-    return 'Die Datei ließ sich nicht zu Ende lesen. Bei sehr großen Archiven kann '
-      + 'das passieren, wenn der Bildschirm währenddessen ausgeht — Bildschirm '
-      + 'eingeschaltet lassen und noch einmal versuchen.';
-  }
-  return 'Diese Datei konnte nicht gelesen werden. Bitte den Ordner erneut aus Dropbox herunterladen.';
+export function zipFailure(err) {
+  if (err instanceof ZipError) return err;
+  if (err?.name === 'NotReadableError' || err?.name === 'SecurityError') return { kind: 'interrupted' };
+  return { kind: 'incomplete' };
 }
 
 /** macOS legt Metadaten neben die Nutzdaten — die will niemand importieren. */
@@ -334,9 +337,9 @@ export function createZipReader(limits, onDiagnostic) {
    * @returns {Promise<Array>} Einträge { path, method, compressedSize, size, headerOffset }
    */
   async function zipReadDirectory(file) {
-    if (file.size < 22) throw new ZipError('Die Datei ist zu klein für ein ZIP-Archiv.');
+    if (file.size < 22) throw new ZipError('Die Datei ist zu klein für ein ZIP-Archiv.', 'notZip');
     if (file.size > L.maxFileBytes) {
-      throw new ZipError(`Diese ZIP-Datei ist zu groß (${fmtBytes(file.size)}, erlaubt sind ${fmtBytes(L.maxFileBytes)}).`);
+      throw new ZipError(`Diese ZIP-Datei ist zu groß (${fmtBytes(file.size)}, erlaubt sind ${fmtBytes(L.maxFileBytes)}).`, 'tooBig', { limit: L.maxFileBytes });
     }
 
     // Der EOCD-Record steht am Dateiende, kann aber bis zu 64 KB Kommentar
@@ -352,15 +355,13 @@ export function createZipReader(limits, onDiagnostic) {
     // in Chrome auf demselben Gerät anschließend problemlos importieren. Ab
     // dieser Größe ist die konkrete Browser-Empfehlung darum gerechtfertigt,
     // statt die Datei fälschlich als beschädigt hinzustellen.
-    const tooBigMessage = () =>
-      `Diese Datei ist mit ${fmtBytes(file.size)} zu groß für diesen Browser (beobachtet oberhalb von etwa 2 GB). `
-      + 'Bitte in einem anderen Browser importieren (z. B. Chrome) oder den Ordner in kleinere Teile aufteilen.';
+    const unreadable = (message) => (file.size > 2 ** 31
+      ? new ZipError(`Mit ${fmtBytes(file.size)} zu groß für diesen Browser (beobachtet oberhalb von etwa 2 GB). ${message}`, 'tooBigBrowser', { size: file.size })
+      : new ZipError(message));
 
     if (tail.byteLength !== tailLen) {
       diag('import:zip:tailShort', { requested: tailLen, got: tail.byteLength, fileSize: file.size });
-      throw new ZipError(file.size > 2 ** 31
-        ? tooBigMessage()
-        : 'Diese Datei konnte nicht zu Ende gelesen werden. Bitte den Ordner erneut aus Dropbox herunterladen.');
+      throw unreadable('Diese Datei konnte nicht zu Ende gelesen werden.');
     }
 
     const eocdRel = findSigBackwards(tail, SIG_EOCD);
@@ -385,12 +386,10 @@ export function createZipReader(limits, onDiagnostic) {
       if (!pk.count) {
         const head = await sliceView(file, 0, 4);
         if (head.byteLength < 4 || head.getUint32(0, true) !== SIG_LOC) {
-          throw new ZipError('Das ist keine ZIP-Datei. Bitte den Ordner in Dropbox als ZIP herunterladen und genau diese Datei hier auswählen.');
+          throw new ZipError('Das ist keine ZIP-Datei.', 'notZip');
         }
       }
-      throw new ZipError(file.size > 2 ** 31
-        ? tooBigMessage()
-        : 'Diese Datei konnte nicht gelesen werden. Bitte den Ordner erneut aus Dropbox herunterladen.');
+      throw unreadable('Kein ZIP-Dateiende gefunden.');
     }
 
     let total  = tail.getUint16(eocdRel + 10, true);
@@ -400,12 +399,12 @@ export function createZipReader(limits, onDiagnostic) {
     // Platzhalterwerte ⇒ die echten Zahlen stehen im ZIP64-Record.
     if (total === 0xFFFF || cdSize === 0xFFFFFFFF || cdOff === 0xFFFFFFFF) {
       const locRel = findSigBackwards(tail, SIG_ZIP64_L);
-      if (locRel < 0) throw new ZipError('Diese ZIP-Datei verwendet ein Format, das die App nicht lesen kann.');
+      if (locRel < 0) throw new ZipError('Diese ZIP-Datei verwendet ein Format, das die App nicht lesen kann.', 'unsupported');
       const z64Off = u64(tail, locRel + 8);
       const z64 = await sliceView(file, z64Off, z64Off + 56);
       // Hinter dem Dateiende gekappt: sonst RangeError statt klarer Meldung.
       if (z64.byteLength < 56 || z64.getUint32(0, true) !== SIG_ZIP64_E) {
-        throw new ZipError('Diese ZIP-Datei verwendet ein Format, das die App nicht lesen kann.');
+        throw new ZipError('Diese ZIP-Datei verwendet ein Format, das die App nicht lesen kann.', 'unsupported');
       }
       total  = u64(z64, 32);
       cdSize = u64(z64, 40);
@@ -511,7 +510,7 @@ export function createZipReader(limits, onDiagnostic) {
       // Entpacken (falscher Klartext, kaputte CRC) mit einer irreführenden
       // Meldung scheitern zu lassen — General-Purpose-Bit 0.
       if (flags & 0x1) {
-        throw new ZipError(`„${path}" ist verschlüsselt — verschlüsselte Archive werden nicht unterstützt.`);
+        throw new ZipError(`„${path}" ist verschlüsselt — verschlüsselte Archive werden nicht unterstützt.`, 'encrypted');
       }
 
       // Deklarierte Größen (aus dem Inhaltsverzeichnis, noch nichts gelesen)
@@ -530,12 +529,12 @@ export function createZipReader(limits, onDiagnostic) {
         throw new ZipError(`„${path}" hat einen unplausiblen Header-Offset im Archiv.`);
       }
       if (size > L.minRatioCheckSize && size > compSize * L.maxRatio) {
-        throw new ZipError(`„${path}" hat ein verdächtig hohes Kompressionsverhältnis und wird abgelehnt.`);
+        throw new ZipError(`„${path}" hat ein verdächtig hohes Kompressionsverhältnis und wird abgelehnt.`, 'unsupported');
       }
 
       totalDeclaredSize += size;
       if (!Number.isSafeInteger(totalDeclaredSize) || totalDeclaredSize > L.maxTotalBytes) {
-        throw new ZipError(`Dieses Archiv ist ausgepackt zusammen zu groß (über ${fmtBytes(L.maxTotalBytes)}).`);
+        throw new ZipError(`Dieses Archiv ist ausgepackt zusammen zu groß (über ${fmtBytes(L.maxTotalBytes)}).`, 'tooBig', { limit: L.maxTotalBytes });
       }
 
       entries.push({ path, method, compressedSize: compSize, size, headerOffset, crc32, cdStart, cdEnd, nameLen });
@@ -553,7 +552,7 @@ export function createZipReader(limits, onDiagnostic) {
     // Vor der Überlappungsprüfung (sortiert alle Einträge): ein Archiv mit
     // Millionen Einträgen soll ohne diesen Aufwand sofort abgelehnt werden.
     if (entries.length > L.maxEntries) {
-      throw new ZipError('Dieses Archiv enthält ungewöhnlich viele Dateien — das sieht nicht nach einem Chorarchiv aus.');
+      throw new ZipError('Dieses Archiv enthält ungewöhnlich viele Dateien — das sieht nicht nach einem Chorarchiv aus.', 'tooMany');
     }
 
     // Mehrere Central-Directory-Einträge dürfen nicht denselben oder
@@ -582,7 +581,7 @@ export function createZipReader(limits, onDiagnostic) {
     // gegenüber der tatsächlichen Dateigröße verdächtig hoch sein (viele
     // knapp unterdeklarierte Einträge, siehe SEC-FILE-2/3).
     if (totalDeclaredSize > L.minRatioCheckSize && totalDeclaredSize > file.size * L.maxRatio) {
-      throw new ZipError('Dieses Archiv hat insgesamt ein verdächtig hohes Kompressionsverhältnis und wird abgelehnt.');
+      throw new ZipError('Dieses Archiv hat insgesamt ein verdächtig hohes Kompressionsverhältnis und wird abgelehnt.', 'unsupported');
     }
 
     diag('import:zip:directoryParsed', {
@@ -590,7 +589,7 @@ export function createZipReader(limits, onDiagnostic) {
     });
 
     if (!entries.length) {
-      throw new ZipError('In dieser ZIP-Datei sind keine Dateien enthalten.');
+      throw new ZipError('In dieser ZIP-Datei sind keine Dateien enthalten.', 'empty');
     }
     return entries;
   }
