@@ -1357,6 +1357,12 @@ button.card-row:focus-visible {
 
 .pick-track .grow { flex: 1; min-width: 0; }
 .pick-track .size { color: var(--muted); font-size: 0.83rem; flex: 0 0 auto; }
+.pick-voice-row { display: flex; align-items: center; gap: 10px; padding: 0 0 8px 32px; }
+.pick-voice {
+  flex: 1; min-width: 0; max-width: 220px; min-height: var(--tap); padding: 0 10px;
+  border: 1px solid var(--pill-line); border-radius: 10px;
+  background: var(--surface); color: var(--text); font: inherit;
+}
 
 input[type="checkbox"] {
   width: 22px;
@@ -5563,7 +5569,7 @@ input[type="checkbox"] {
            Song-Pakete (.json) oder die Audiodateien eines Songs. Sortiert wird
            in startFilesImport() (classifyImportFiles). -->
       <input class="visually-hidden" id="import-files-input" type="file" tabindex="-1" aria-hidden="true" multiple
-             accept=".zip,application/zip,application/x-zip-compressed,.json,application/json,.mp3,.m4a,.aac,.wav,.ogg,.opus,.flac,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/ogg,audio/opus,audio/flac,audio/x-flac">
+             accept=".zip,application/zip,application/x-zip-compressed,.json,application/json,audio/*,application/ogg,.mp3,.m4a,.aac,.wav,.ogg,.oga,.opus,.flac,.qta,.3ga,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/ogg,audio/opus,audio/flac,audio/x-flac,audio/webm,audio/3gpp">
       <button class="btn btn--primary btn--block" id="btn-import-files" type="button" style="margin-top:10px" data-i18n="import.pickFilesBtn">
         Dateien auswählen
       </button>
@@ -5873,6 +5879,7 @@ input[type="checkbox"] {
       <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
       <span data-i18n="scores.addPdf">PDF hinzufügen</span>
     </button>
+    <p class="small muted" style="margin:10px 0 0" data-i18n="scores.photoTip">Noten auf Papier? Scanne sie als PDF: auf dem iPhone in „Dateien“ über „Dokumente scannen“, auf Android in Google Drive über „Scannen“.</p>
   </div>
 </section>
 
@@ -6807,7 +6814,7 @@ input[type="checkbox"] {
      nicht erst in die Einstellungen springen muss. Nimmt eigene REC-Exporte,
      fremde Mitschnitte und REC-Pakete (.json). -->
 <input class="visually-hidden" id="scores-add-input" type="file" tabindex="-1" aria-hidden="true" accept=".pdf,application/pdf" multiple>
-<input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".mp3,.m4a,.aac,.wav,.webm,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/webm,.json,application/json" multiple>
+<input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept="audio/*,video/*,application/ogg,.mp3,.m4a,.aac,.wav,.webm,.ogg,.oga,.opus,.flac,.qta,.3gp,.3ga,.mp4,.mov,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/webm,audio/ogg,audio/opus,audio/flac,audio/3gpp,.json,application/json,.zip,application/zip,application/x-zip-compressed" multiple>
 
 <!-- Dasselbe für die Setlisten (siehe btn-playlist-add-fab, unten rechts wie
      bei den Songs). „Eigene erstellen" steht unten, also am dichtesten am
