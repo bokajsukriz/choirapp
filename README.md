@@ -1167,10 +1167,13 @@ Dunkel schaltet.
 
 ## Bedienung: Meldungen, Zurück, Leisten
 
-- **Meldungen** (`banner()`): Fehler bleiben oben stehen, bis man sie schließt.
-  Kurze Bestätigungen erscheinen unten in `#toasts` und verschwinden nach 3 s,
-  mit Knopf („Rückgängig“) nach 8 s. `placeToasts()` hält sie über Leisten und
-  Plus-Knopf.
+- **Meldungen** (`banner()`): dunkle Karten am oberen Rand (im dunklen Design
+  hell), mit Symbol, erstem Satz fett und Fehlercode als Marke. Fehler bleiben
+  stehen, bis man sie schließt; kurze Bestätigungen verschwinden nach 3 s, mit
+  Knopf („Rückgängig“) nach 8 s.
+- **Fortschritt** (`showProgressCard()`): Fenster mit Tonspur (`progressWave()`),
+  die stillsteht, wenn länger kein Fortschritt kommt. `finish()` zeigt das
+  Ergebnis im selben Fenster. Die Import-Maske nutzt dieselbe Tonspur.
 - **Zurück-Taste:** Ein offenes Fenster oder Menü schließt zuerst
   (`watchBackKey()`, `CloseWatcher`; ohne diese Schnittstelle fängt der
   `popstate`-Handler den Schritt ab). Was „zurück“ in einem Fenster heißt, sagt

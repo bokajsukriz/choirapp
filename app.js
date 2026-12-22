@@ -190,41 +190,51 @@ const MY_VOICE_CHOICES = ['SOP', 'ALT', 'TEN', 'BASS', 'LEAD'];
    BANNER — Meldungen und Sicherheitsabfragen (es gibt bewusst kein alert())
    ========================================================================== */
 
-const bannersHost = $('#banners');   // oben: Fehler und alles, was stehen bleibt
-const toastsHost  = $('#toasts');    // unten: kurze Meldungen, die von selbst gehen
+const bannersHost = $('#banners');   // am oberen Rand, über allem
 
-/** Setzt die Meldungen unten knapp über das, was dort gerade steht (Navigation,
- *  Bedienleiste, +-Knopf, Bildschirmtastatur), damit nichts verdeckt wird. */
-function placeToasts() {
-  if (!toastsHost.childElementCount) return;
-  const covered = modalStack.length > 0;
-  const shown = (sel) => {
-    const node = covered ? null : $(sel);
-    const r = node?.getBoundingClientRect();
-    return r && r.height && r.top < window.innerHeight ? r : null;
-  };
-  const vv = window.visualViewport;
-  let top = vv ? vv.offsetTop + vv.height : window.innerHeight;
-  for (const sel of ['#nav', '#mini-player', '#rec-bar', '#player-foot']) top = Math.min(top, shown(sel)?.top ?? top);
-  const fab = [...$$('.fab-add')].map((b) => (covered ? null : b.getBoundingClientRect())).find((r) => r?.height);
-  const beside = fab ? window.innerWidth - fab.left + 8 : 0;
-  if (fab && window.innerWidth - beside < 290) top = Math.min(top, fab.top);
-  toastsHost.style.bottom = `${Math.max(8, Math.round(window.innerHeight - top + 12))}px`;
-  toastsHost.style.right = fab && window.innerWidth - beside >= 290 ? `${Math.round(beside)}px` : '';
+const cardIcon = (d, w = 2.4) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const CARD_ICONS = {
+  ok: cardIcon('<path d="M5 12.5l4.6 4.6L19 7.5"/>', 2.8),
+  error: cardIcon('<path d="M12 5.5v8"/><path d="M12 18.2v.1"/>', 3.2),
+  info: cardIcon('<path d="M12 11v7"/><path d="M12 6v.1"/>', 3),
+  warn: cardIcon('<path d="M12 3l7.5 3v5.5c0 4.6-3.2 7.8-7.5 9.5-4.3-1.7-7.5-4.9-7.5-9.5V6z"/><path d="M12 8.2v4.3M12 15.8v.1"/>', 2.1),
+  busy: '<span class="ink-card-eq"><i></i><i></i><i></i></span>',
+};
+const CARD_CLOSE_ICON = cardIcon('<path d="M6 6l12 12M18 6L6 18"/>', 2);
+
+function cardBadge(kind) {
+  const badge = el('span', { class: `ink-card-badge ink-card-badge--${kind}`, 'aria-hidden': 'true' });
+  badge.innerHTML = CARD_ICONS[kind]; // feste Zeichnungen von oben
+  return badge;
 }
-window.addEventListener('resize', () => placeToasts());
+
+/** Trennt den ersten Satz ab: Er steht fett, der Rest ruhiger darunter.
+ *  Abkürzungen („z. B.“, „ca. 5“) und Zahlen beenden keinen Satz. */
+function splitLead(text) {
+  const m = /^(.+?[\p{L}\d)“”"»]{3,}[.!?…][“”"»]?)\s+(?=[„“"«]?[\p{Lu}\d])(.+)$/su.exec(String(text ?? '').trim());
+  return m ? [m[1], m[2]] : [String(text ?? '').trim(), ''];
+}
+
+/** Text einer Karte: erster Satz fett, Rest darunter, Fehlercode als Marke. */
+function cardText(text, code = '') {
+  const [lead, rest] = splitLead(text);
+  return el('p', { class: 'ink-card-text' },
+    el('b', { text: lead }),
+    rest ? el('span', { text: ` ${rest}` }) : null,
+    code ? el('span', { class: 'ink-card-code', text: `Code ${code}` }) : null);
+}
 
 /**
  * Zeigt einen Meldungsbanner.
  * @param {string} text     Text auf Deutsch, verständlich formuliert
  * @param {object} [opts]   { kind:'info'|'error'|'ok', action:{label,onClick},
- *                            timeout:ms|0 (0 = bleibt stehen) }
- *                          Fehler und bleibende Meldungen stehen oben, alle
- *                          anderen kurz unten.
+ *                            timeout:ms|0 (0 = bleibt stehen), code }
+ *                          Bleibt eine Info ohne Knopf stehen, läuft gerade
+ *                          etwas: Dann bewegt sich das Symbol.
  * @returns {() => void}    Funktion zum Schließen
  */
 function banner(text, opts = {}) {
-  const { kind = 'info', action = null } = opts;
+  const { kind = 'info', action = null, code = '' } = opts;
   const { timeout = kind === 'error' ? 0 : action ? 8000 : kind === 'ok' ? 3000 : 5000 } = opts;
 
   // Eine Meldung ohne Text ist nur eine leere Box mit Schließen-Kreuz — nie
@@ -240,7 +250,12 @@ function banner(text, opts = {}) {
   // Fehler als role=alert, damit Screenreader sie sofort ansagen — in der
   // höflichen Statusregion gingen sie hinter anderen Ansagen unter (U11).
   const node = el('div', { class: `banner banner--${kind}`, role: kind === 'error' ? 'alert' : null });
-  node.append(el('p', { text }));
+  const busy = kind === 'info' && timeout === 0 && !action;
+  const closeBtn = el('button', {
+    class: 'banner-close', type: 'button', 'aria-label': t('common.dismissAria'), onclick: () => close(),
+  });
+  closeBtn.innerHTML = CARD_CLOSE_ICON;
+  node.append(cardBadge(busy ? 'busy' : kind), cardText(text, code), closeBtn);
 
   if (action) {
     node.append(el('button', {
@@ -251,23 +266,16 @@ function banner(text, opts = {}) {
     }));
   }
 
-  node.append(el('button', {
-    class: 'banner-close',
-    type: 'button',
-    'aria-label': t('common.dismissAria'),
-    text: '×',
-    onclick: () => close(),
-  }));
-
   let timer = null;
   function close() {
     if (timer) clearTimeout(timer);
-    node.remove();
+    if (node.classList.contains('banner--out')) return;
+    node.classList.add('banner--out');
+    node.inert = true;
+    setTimeout(() => node.remove(), 200);
   }
 
-  const brief = kind !== 'error' && timeout > 0;
-  (brief ? toastsHost : bannersHost).append(node);
-  if (brief) placeToasts();
+  bannersHost.append(node);
   if (timeout > 0) timer = setTimeout(close, timeout);
   return close;
 }
@@ -342,7 +350,7 @@ function clearErrorLog() {
 function bannerError(text, code, err, opts = {}) {
   logAppError(code, err);
   if (isDiskFullError(err)) text = `${text} ${t('msg.diskFullHint')}`;
-  return banner(`${text} (Code ${code})`, { ...opts, kind: 'error' });
+  return banner(text, { ...opts, kind: 'error', code });
 }
 
 /** Zum Weitergeben, deshalb ohne die Datei- und Songnamen, die in den Meldungen stecken können. */
@@ -503,7 +511,7 @@ function openModal(layer, { initialFocus, onEscape, onBack = onEscape } = {}) {
       if (child === layer || child.hidden || child.inert) continue;
       // Meldungen liegen über Auswahlblättern und Vollbild-Ebenen: ihr × muss
       // treffen, nicht das, was gerade darunter liegt.
-      if (child === bannersHost || child === toastsHost) continue;
+      if (child === bannersHost) continue;
       child.inert = true;
       inertedSiblings.push(child);
     }
@@ -3753,7 +3761,6 @@ function showTab(name) {
   VIEWS[name].render?.();
   updateMiniPlayer();
   updateRecBar();
-  placeToasts();
 }
 
 function announceViewName(name) {
@@ -3872,7 +3879,6 @@ function applyRoute({ fromPop = false } = {}) {
   if (openPlaylist) closePlaylistView();
   showTab(VIEWS[name] ? name : 'songs');
 }
-window.addEventListener('popstate', () => requestAnimationFrame(placeToasts));
 
 $('#nav').addEventListener('click', (e) => {
   const btn = e.target.closest('.nav-btn');
@@ -11447,6 +11453,7 @@ async function leaveSheet() {
   run.asking = false;
   if (ok && importRun === run) {
     run.cancelled = true;
+    sheetImport.disabled = true;
     sheetPlan.textContent = t('import.cancelling');
   }
 }
@@ -11464,6 +11471,7 @@ function closeSheet() {
   pick = null;
   sheetProgress.hidden = true;
   sheetImport.disabled = false;
+  sheetImport.classList.add('btn--primary');
 }
 
 /** Öffnet die Auswahlmaske für ein analysiertes Ergebnis. */
@@ -12052,9 +12060,15 @@ async function runImport() {
   importRun = run;
   lockSheet(true);
 
+  // Aus „Importieren“ wird „Import abbrechen“ — kurz gesperrt, damit ein
+  // Doppeltipp nicht gleich die Rückfrage öffnet.
   sheetImport.disabled = true;
+  sheetImport.textContent = t('import.cancelOk');
+  sheetImport.classList.remove('btn--primary');
+  setTimeout(() => { if (importRun === run) sheetImport.disabled = false; }, 800);
+  const wave = progressWave(t('import.importBtn'));
+  sheetProgress.replaceChildren(wave.node);
   sheetProgress.hidden = false;
-  const bar = sheetProgress.firstElementChild;
 
   // Der Bildschirm darf während des Imports nicht ausgehen: iOS friert die
   // Seite dann ein und der Import steht, bis das Handy wieder entsperrt wird.
@@ -12108,7 +12122,7 @@ async function runImport() {
   // dauert nun einmal länger als eine 3-MB-Einzelstimme.
   const showProgress = (label) => {
     const ratio = Math.min(1, doneBytes / totalBytes);
-    bar.style.width = `${ratio * 100}%`;
+    wave.set(ratio);
     const elapsed = (Date.now() - startedAt) / 1000;
     let rest = '';
     if (ratio > 0.05 && elapsed > 3) {
@@ -13328,6 +13342,7 @@ $('#folder-input').addEventListener('change', async (e) => {
 
 $('#sheet-close').addEventListener('click', () => leaveSheet());
 $('#sheet-import').addEventListener('click', async () => {
+  if (importRun) { await leaveSheet(); return; }
   await runImport();
   await refreshOpenSong();
 });
@@ -13899,7 +13914,6 @@ function updateFooterCompact() {
   foot.classList.toggle('player-foot--compact', compact);
   btn.setAttribute('aria-expanded', String(!compact));
   btn.setAttribute('aria-label', t(compact ? 'player.footExpandAria' : 'player.footCollapseAria'));
-  placeToasts();
 }
 lowScreen.addEventListener('change', updateFooterCompact);
 $('#btn-foot-expand').addEventListener('click', () => {
@@ -15750,7 +15764,6 @@ function updateRecBar() {
   if (bar.hidden === !on) return;
   bar.hidden = !on;
   document.body.classList.toggle('has-rec-bar', on);
-  placeToasts();
 }
 $('#rec-bar').addEventListener('click', () => { showView('player'); setPlayerTab('rec'); });
 
@@ -18266,25 +18279,10 @@ function probeAudioDuration(blob) {
   });
 }
 
-/** Fortschrittsbalken beim MP3-Export eines RECs — dieselbe Optik wie showBackupProgressDialog(). */
+/** Fortschritt beim MP3-Export eines RECs, ohne Mengenangabe. */
 function showRecExportProgressDialog(titleKey = 'rec.exportTitle', textKey = 'rec.exportText') {
-  const bar = el('i');
-  const status = el('p', { class: 'small muted', style: 'margin:10px 0 0', text: '0%' });
-  const box = el('div', { class: 'dialog' },
-    el('h2', { text: t(titleKey) }),
-    el('p', { text: t(textKey) }),
-    el('div', { class: 'progress' }, bar),
-    status);
-  const layer = el('div', { class: 'overlay' }, box);
-  mountModal(layer, { busy: true });
-  return {
-    update(fraction) {
-      const pct = Math.min(100, Math.round(fraction * 100));
-      bar.style.width = `${pct}%`;
-      status.textContent = `${pct}%`;
-    },
-    close() { layer.remove(); },
-  };
+  const card = showProgressCard(t(titleKey), t(textKey));
+  return { update: (fraction) => card.update(fraction), close: () => card.close() };
 }
 
 const REC_EXPORT_SHARE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="2.6"/><circle cx="6" cy="12" r="2.6"/><circle cx="18" cy="19" r="2.6"/><path d="M8.3 10.6l7.4-4.3M8.3 13.4l7.4 4.3"/></svg>';
@@ -22597,7 +22595,6 @@ function openDraft(playlist, isNew) {
   plDirty = isNew;
   openPlaylist = plDraft;
   $('#playlist-view').hidden = false;
-  placeToasts();
   $('#pl-search').value = '';
   if (location.hash !== `#playlist/${plDraft.id}`) {
     history.pushState({}, '', `#playlist/${plDraft.id}`);
@@ -24063,27 +24060,82 @@ async function showBackupOptionsDialog({ auto = false, initial = null } = {}) {
 
 const BACKUP_PROGRESS_THRESHOLD = 10 * 1024 * 1024; // ab 10 MB eigener Fortschrittsbalken statt nur Banner
 
-/** Fortschrittsbalken für große Sicherungen — dieselbe Optik wie der Speicherbalken in den Einstellungen. */
-function showBackupProgressDialog(estimatedTotal, { title = t('backup.runningTitle'), text = t('backup.runningText') } = {}) {
-  const bar = el('i');
-  const status = el('p', { class: 'small muted', style: 'margin:10px 0 0', text: t('backup.progress').replace('{pct}', 0)
-    .replace('{done}', fmtBytes(0)).replace('{total}', fmtBytes(estimatedTotal)) });
-  const box = el('div', { class: 'dialog' },
-    el('h2', { text: title }),
-    el('p', { text }),
-    el('div', { class: 'progress' }, bar),
-    status);
-  const layer = el('div', { class: 'overlay' }, box);
-  mountModal(layer, { busy: true });
+/* Tonspur statt Balken: Striche, die sich von links Stimme für Stimme füllen.
+   Sie wiegen sich nur, solange Fortschritt gemeldet wird — steht die Arbeit,
+   steht auch die Tonspur. */
+const WAVE_BARS = 34;
+const WAVE_IDLE_MS = 4000;
+
+function progressWave(label = '') {
+  const node = el('div', { class: 'wave', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '0', 'aria-label': label || null });
+  for (let i = 0; i < WAVE_BARS; i++) {
+    const height = Math.round(26 + 74 * Math.abs(Math.sin(i * .55 + .6) * .62 + Math.sin(i * 1.37) * .38));
+    const bar = el('i');
+    bar.style.setProperty('--n', i);
+    bar.style.setProperty('--h', `${height}%`);
+    bar.style.setProperty('--c', `var(--w${1 + Math.floor(i / WAVE_BARS * 5)})`);
+    node.append(bar);
+  }
+  let idle = null;
   return {
-    update(doneBytes) {
-      const pct = estimatedTotal > 0 ? Math.min(100, Math.round((doneBytes / estimatedTotal) * 100)) : 0;
-      bar.style.width = `${pct}%`;
-      status.textContent = t('backup.progress').replace('{pct}', pct)
-        .replace('{done}', fmtBytes(doneBytes)).replace('{total}', fmtBytes(estimatedTotal));
+    node,
+    set(fraction) {
+      const ratio = Math.max(0, Math.min(1, fraction || 0));
+      const filled = Math.round(ratio * WAVE_BARS);
+      [...node.children].forEach((bar, i) => bar.classList.toggle('is-on', i < filled));
+      node.setAttribute('aria-valuenow', Math.round(ratio * 100));
+      node.classList.add('is-live');
+      clearTimeout(idle);
+      idle = setTimeout(() => node.classList.remove('is-live'), WAVE_IDLE_MS);
     },
-    close() { layer.remove(); },
   };
+}
+
+/** Fenster mit Tonspur. `finish()` zeigt das Ergebnis im selben Fenster, bis jemand OK tippt. */
+function showProgressCard(title, text) {
+  const wave = progressWave(title);
+  const pct = el('b', { text: '0 %' });
+  const detail = el('span');
+  const layer = el('div', { class: 'overlay' }, el('div', { class: 'dialog ink-card ink-card--window' },
+    el('h2', { text: title }), wave.node,
+    el('div', { class: 'ink-card-stat' }, pct, detail),
+    el('p', { class: 'ink-card-note', text })));
+  mountModal(layer, { busy: true });
+  let open = true;
+  return {
+    update(fraction, detailText = '') {
+      wave.set(fraction);
+      pct.textContent = `${Math.min(100, Math.round((fraction || 0) * 100))} %`;
+      detail.textContent = detailText;
+    },
+    close() { if (open) layer.remove(); open = false; },
+    finish(message, action = null) {
+      if (!open) return;
+      this.close();
+      const full = progressWave();
+      full.set(1);
+      full.node.classList.add('is-done');
+      full.node.removeAttribute('role');
+      full.node.setAttribute('aria-hidden', 'true');
+      const done = () => result.remove();
+      const ok = el('button', { class: 'btn btn--primary btn--block', type: 'button', text: t('common.ok'), onclick: done });
+      const result = el('div', { class: 'overlay', 'aria-label': splitLead(message)[0] }, el('div', { class: 'dialog ink-card ink-card--window' },
+        full.node,
+        el('div', { class: 'ink-card-result' }, cardBadge('ok'), cardText(message)),
+        action ? el('button', { class: 'btn btn--primary btn--block', type: 'button', text: action.label, onclick: () => { done(); action.onClick(); } }) : null,
+        action ? el('button', { class: 'ink-card-quiet', type: 'button', text: t('common.ok'), onclick: done }) : ok));
+      mountModal(result, { onEscape: done });
+    },
+  };
+}
+
+/** Fortschritt für alles, was in Bytes gezählt wird (Sicherung, Umzug). */
+function showBackupProgressDialog(estimatedTotal, { title = t('backup.runningTitle'), text = t('backup.runningText') } = {}) {
+  const card = showProgressCard(title, text);
+  const update = (doneBytes) => card.update(estimatedTotal > 0 ? doneBytes / estimatedTotal : 0,
+    t('backup.progress').replace('{done}', fmtBytes(doneBytes)).replace('{total}', fmtBytes(estimatedTotal)));
+  update(0);
+  return { update, close: () => card.close(), finish: (...args) => card.finish(...args) };
 }
 
 $('#btn-backup-export').addEventListener('click', async () => {
@@ -24540,9 +24592,10 @@ async function autoBackupPass(reason) {
     autoBackup.failedAt = 0;
     await saveSettings({ autoBackupAt: at, autoBackupSig: sig, autoBackupBytes: bytes, autoBackupFiles: files, autoBackupMissing: missing.slice(0, 50), lastBackupAt: at });
     dlog('autoBackup:done', { reason, bytes });
-    progress?.close(); progress = null;
     closeBanner?.(); closeBanner = null;
-    if (manual) banner(t('autoBackup.done').replace('{folder}', settings.autoBackupFolder).replace('{size}', fmtBytes(bytes)), { kind: 'ok' });
+    const doneText = t('autoBackup.done').replace('{folder}', settings.autoBackupFolder).replace('{size}', fmtBytes(bytes));
+    if (progress) { progress.finish(doneText); progress = null; }
+    else if (manual) banner(doneText, { kind: 'ok' });
     if (manual && missing.length) banner(backupMissingText(missing).trim(), { kind: 'error', timeout: 0 });
     outcome = 'written';
     return outcome;
@@ -25401,14 +25454,17 @@ async function restoreBackup(data, audio = {}, opts = {}) {
     progress = showBackupProgressDialog(audio.audioBytes, { title: t('backup.restoringTitle'), text: t('backup.restoringText') });
   };
   try {
-    return await withScreenAwake(() => restoreBackupNow(data, counted, { ...opts, onStart }));
+    return await withScreenAwake(() => restoreBackupNow(data, counted, {
+      ...opts, onStart,
+      onDone: (message, done) => (progress ? progress.finish(message, done.action) : banner(message, done)),
+    }));
   } finally {
     progress?.close();
     restoreRunning--;
   }
 }
 
-async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = false, onStart = null } = {}) {
+async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = false, onStart = null, onDone = banner } = {}) {
   validateBackupSkeleton(data, pkg);
   migrateBackup(data);
   const {
@@ -26019,7 +26075,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   ].filter(([n]) => n).map(([n, text]) => text(n)).join(', ');
   const needImport = songMetaIn.length > 0 && !songAudioWithTracks && songs.some((s) => !s.tracks?.length);
   const nothingNew = !addedList && !songsTouched.size && !tracksRestored && !scoresRestored && !practiceRestored.tools && !practiceRestored.progress;
-  banner((addedList ? t('backup.restoreMain').replace('{list}', addedList) : nothingNew ? t('backup.restoreNothing') : '')
+  onDone((addedList ? t('backup.restoreMain').replace('{list}', addedList) : nothingNew ? t('backup.restoreNothing') : '')
     + (songsTouched.size ? t('backup.restoreSongs').replace('{songs}', nSongs(songsTouched.size)) : '')
     + (tracksRestored ? t('backup.restoreTracks').replace('{tracks}', tPlural(tracksRestored, 'count.trackOne', 'count.trackMany')) : '')
     + (scoresRestored ? t('backup.restoreScores').replace('{scores}', nScores(scoresRestored)) : '')
@@ -26161,16 +26217,17 @@ function backupReminderDue({ days, workCount, recCount }) {
 
 async function updateBackupReminder() {
   const box = $('#backup-reminder');
+  const hintText = (text) => el('div', { class: 'ink-card-result' }, cardBadge('warn'), cardText(text));
 
   if (safetyCopy.status === 'frozen' && !safetyCopy.dismissed) {
     box.textContent = '';
     box.append(
-      el('p', { style: 'margin:0 0 10px', text: safetyCopyText() }),
-      el('div', { style: 'display:flex; flex-wrap:wrap; gap:8px' },
-        el('button', { class: 'btn', type: 'button', text: t('copy.rescue'), onclick: () => rescueFromSafetyCopy() }),
-        el('button', { class: 'btn', type: 'button', text: t('common.later'),
+      hintText(safetyCopyText()),
+      el('div', { class: 'ink-card-actions' },
+        el('button', { class: 'btn btn--primary', type: 'button', text: t('copy.rescue'), onclick: () => rescueFromSafetyCopy() }),
+        el('button', { class: 'ink-card-quiet', type: 'button', text: t('common.later'),
           onclick: () => { safetyCopy.dismissed = true; updateBackupReminder(); } }),
-        el('button', { class: 'btn', type: 'button', text: t('copy.delete'),
+        el('button', { class: 'ink-card-quiet', type: 'button', text: t('copy.delete'),
           onclick: () => askDeleteSafetyCopy().catch((err) => bannerError(t('copy.failed'), 'COPY', err)) })));
     box.hidden = false;
     return;
@@ -26185,19 +26242,18 @@ async function updateBackupReminder() {
     const permission = autoBackup.needsPermission;
     box.textContent = '';
     box.append(
-      el('p', { style: 'margin:0 0 10px',
-        text: permission
+      hintText(permission
           ? t('autoBackup.reminderPermission').replace('{folder}', settings.autoBackupFolder || '')
-          : t('autoBackup.reminderFailed').replace('{reason}', autoBackupErrorText(autoBackup.lastError)) }),
-      el('div', { style: 'display:flex; gap:8px' },
-        el('button', { class: 'btn', type: 'button',
+          : t('autoBackup.reminderFailed').replace('{reason}', autoBackupErrorText(autoBackup.lastError))),
+      el('div', { class: 'ink-card-actions' },
+        el('button', { class: 'btn btn--primary', type: 'button',
           text: permission ? t('autoBackup.allow') : t(autoBackup.lastError === 'notFound' ? 'autoBackup.changeFolder' : 'autoBackup.retry'),
           onclick: () => {
             box.hidden = true;
             const run = autoBackup.lastError === 'notFound' && !permission ? chooseAutoBackupFolder() : runAutoBackup('manual');
             run.catch((err) => bannerError(t('autoBackup.failed'), 'AUTO-BACKUP', err));
           } }),
-        el('button', { class: 'btn', type: 'button', text: t('common.later'),
+        el('button', { class: 'ink-card-quiet', type: 'button', text: t('common.later'),
           onclick: () => { autoBackupHintDismissed = true; box.hidden = true; } })));
     box.hidden = false;
     return;
@@ -26226,24 +26282,23 @@ async function updateBackupReminder() {
 
   box.textContent = '';
   box.append(
-    el('p', { style: 'margin:0 0 10px',
-      text: days === null
+    hintText(days === null
         ? t('backup.reminderUnsaved').replace('{count}', tPlural(workCount, 'count.ownItemOne', 'count.ownItemMany'))
-        : tPlural(days, 'backup.reminderDaysOne', 'backup.reminderDaysMany') }),
-    el('div', { style: 'display:flex; flex-wrap:wrap; gap:8px' },
-      el('button', { class: 'btn', type: 'button', text: t('backup.backupNow'),
+        : tPlural(days, 'backup.reminderDaysOne', 'backup.reminderDaysMany')),
+    el('div', { class: 'ink-card-actions' },
+      el('button', { class: 'btn btn--primary', type: 'button', text: t('backup.backupNow'),
         onclick: () => {
           box.hidden = true;
           quickBackup().catch((err) => bannerError(t('backup.createFailed'), 'BACKUP-EXPORT', err));
         } }),
       autoBackupSupported() && !settings.autoBackupEnabled
-        ? el('button', { class: 'btn', type: 'button', text: t('autoBackup.setupTitle'),
+        ? el('button', { class: 'ink-card-quiet', type: 'button', text: t('autoBackup.setupTitle'),
           onclick: () => {
             box.hidden = true;
             setupAutoBackup().catch((err) => bannerError(t('autoBackup.failed'), 'AUTO-BACKUP', err));
           } })
         : null,
-      el('button', { class: 'btn', type: 'button', text: t('common.later'),
+      el('button', { class: 'ink-card-quiet', type: 'button', text: t('common.later'),
         onclick: () => { reminderDismissed = true; box.hidden = true; } })));
   box.hidden = false;
 }
@@ -27617,6 +27672,12 @@ function runSelfTests() {
   // Titel eines anderen Songs geht aber vor.
   checks++;
   {
+    for (const [text, lead] of [
+      ['Fertig. Alles da.', 'Fertig.'], ['Setliste gespeichert.', 'Setliste gespeichert.'],
+      ['Das dauert z. B. Minuten. Bitte warten.', 'Das dauert z. B. Minuten.'],
+      ['„Lied.json“ wird geladen. Du findest es dort.', '„Lied.json“ wird geladen.'],
+      ['Eingespielt: 2 RECs. 48 Songs neu.', 'Eingespielt: 2 RECs.'],
+    ]) if (splitLead(text)[0] !== lead) failed.push(`splitLead: „${splitLead(text)[0]}“ statt „${lead}“`);
     for (const [state, want] of [
       [{ exists: false, mainExists: true }, 'main'],
       [{ exists: false, hinted: true, mainExists: false }, 'main'],

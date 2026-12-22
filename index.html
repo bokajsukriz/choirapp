@@ -1420,23 +1420,6 @@ input[type="checkbox"] {
   margin-bottom: 12px;
 }
 
-.progress {
-  height: 10px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  overflow: hidden;
-  border: 1px solid var(--line);
-  margin-bottom: 10px;
-}
-
-.progress > i {
-  display: block;
-  height: 100%;
-  width: 0;
-  background: var(--accent);
-  transition: width .15s linear;
-}
-
 /* Datei-Eingaben werden nie direkt gezeigt — Bedienung läuft über Buttons. */
 .visually-hidden {
   position: absolute;
@@ -3456,8 +3439,31 @@ input[type="checkbox"] {
   z-index: 90;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 8px;
   pointer-events: none;
+}
+
+/* Karten: Meldungen, Fortschrittsfenster und Sicherungshinweis. Fast schwarz,
+   damit sie sich von den hellen Flächen abheben. Im dunklen Design sind die
+   Meldungen umgekehrt hell; Fenster und Hinweis bleiben dort dunkel, damit
+   abends nichts blendet (siehe Dunkel-Block). */
+.ink-card, .banner {
+  --card: #241b3d; --card-text: #fff; --card-muted: #cfc6e2; --card-soft: rgba(255,255,255,.13);
+  --card-accent: var(--accent); --card-on-accent: var(--accent-ink);
+  --card-link: color-mix(in srgb, var(--accent) 60%, white);
+  --card-ok: #5fd9ad; --card-err: #ff9aab; --card-on: #241b3d; --card-dot: #83799c;
+  --w1: #f868b0; --w2: #4ecdc4; --w3: #6bcb77; --w4: #ffd93d; --w5: #a78bfa;
+  background: var(--card);
+  color: var(--card-text);
+  border: 0;
+  box-shadow: 0 2px 4px rgba(36,27,61,.2), 0 16px 30px -10px rgba(36,27,61,.6);
+}
+:root[data-design="serious"] :is(.ink-card, .banner) {
+  --card: #17151f; --card-muted: #c9c4d6; --card-on: #17151f;
+  --card-accent: color-mix(in srgb, var(--accent) 50%, white); --card-on-accent: #17151f;
+  --card-link: color-mix(in srgb, var(--accent) 40%, white);
+  --w1: var(--card-accent); --w2: var(--card-accent); --w3: var(--card-accent); --w4: var(--card-accent); --w5: var(--card-accent);
 }
 
 .banner {
@@ -3465,51 +3471,115 @@ input[type="checkbox"] {
      darunter (z.B. „Zurück" im Player) unerreichbar, solange die Meldung
      steht. Bedienbar sind nur die Knöpfe der Meldung. */
   pointer-events: none;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  border-left: 4px solid var(--accent);
-  border-radius: 16px;
-  padding: 12px 14px;
-  box-shadow: 0 8px 26px rgba(36,27,61,.18);
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
+  width: 100%;
+  max-width: 520px;
+  border-radius: 22px;
+  padding: 12px 4px 12px 12px;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 44px;
+  column-gap: 12px;
+  align-items: start;
   font-size: 0.93rem;
+  line-height: 1.4;
+  animation: card-in .36s cubic-bezier(.2,1.15,.4,1) both;
 }
+.banner--out { animation: card-out .2s ease-in both; }
+@keyframes card-in  { from { opacity: 0; transform: translateY(-28px); } }
+@keyframes card-out { to { opacity: 0; transform: translateY(-16px); } }
 
-/* Kurze Meldungen stehen unten, wo sie weder Titel noch Suche verdecken;
-   die genaue Höhe setzt placeToasts() je nachdem, was dort gerade steht. */
-.banners--brief { top: auto; bottom: calc(var(--nav-h) + var(--safe-bottom) + 12px); }
-.banners--brief .banner { align-items: center; padding: 6px 8px 6px 14px; }
+.ink-card-badge {
+  width: 36px; height: 36px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: var(--card-accent); color: var(--card-on-accent);
+}
+.ink-card-badge svg { width: 20px; height: 20px; }
+.ink-card-badge--ok { background: var(--card-ok); color: var(--card-on); }
+.ink-card-badge--error { background: var(--card-err); color: var(--card-on); border-radius: 12px; }
+.ink-card-badge--warn { background: #ffd23f; color: #241b3d; border-radius: 12px; }
+.ink-card-eq { display: flex; gap: 3px; align-items: center; height: 18px; }
+.ink-card-eq i { width: 3px; height: 100%; border-radius: 3px; background: currentColor; animation: ink-card-eq 1s ease-in-out infinite; }
+.ink-card-eq i:nth-child(2) { animation-delay: -.65s; }
+.ink-card-eq i:nth-child(3) { animation-delay: -.3s; }
+@keyframes ink-card-eq { 0%, 100% { transform: scaleY(.3); } 50% { transform: scaleY(1); } }
 
-.banner--error { border-left-color: var(--danger); }
-.banner--ok    { border-left-color: var(--ok); }
-.banner p { margin: 0; flex: 1; }
+.ink-card-text, .dialog .ink-card-text { margin: 0; padding: 7px 0 5px; min-width: 0; overflow-wrap: anywhere; color: var(--card-text); }
+.ink-card-text b { display: block; font-weight: 650; }
+.ink-card-text span { display: block; margin-top: 2px; color: var(--card-muted); }
+.ink-card-text .ink-card-code {
+  width: fit-content; margin-top: 8px; padding: 2px 8px; border-radius: 8px;
+  background: var(--card-soft); font-size: .78rem; font-weight: 650;
+}
 
 .banner .banner-action,
 .banner .banner-close {
   pointer-events: auto;
 }
-
 .banner .banner-action {
-  min-height: 36px;
-  padding: 7px 12px;
-  border-radius: 13px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.banner .banner-close {
-  min-width: 44px;
+  grid-column: 2 / 4;
+  justify-self: start;
   min-height: 44px;
+  margin-top: 4px;
+  padding: 8px 20px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--card-text);
+  color: var(--card);
+  font-weight: 650;
+}
+.banner .banner-close {
+  width: 44px; height: 44px;
+  margin: -4px 0;
+  display: grid; place-items: center;
   border: 0;
   background: transparent;
-  color: var(--muted);
-  font-size: 20px;
-  line-height: 1;
+  color: var(--card-muted);
   padding: 0;
+}
+.banner .banner-close svg { width: 20px; height: 20px; }
+.banner :focus-visible, .ink-card :focus-visible { outline: 3px solid var(--card-link); outline-offset: 2px; }
+
+/* Fortschrittsfenster */
+.dialog.ink-card--window { background: var(--card); color: var(--card-text); border: 0; border-radius: 28px; padding: 24px 20px 22px; outline: none; }
+.dialog.ink-card--window h2 { margin: 0 0 18px; font-size: 1.35rem; color: var(--card-text); }
+.ink-card-stat { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-top: 14px; font-variant-numeric: tabular-nums; }
+.ink-card-stat b { font: 700 2rem/1 var(--font-display); }
+.ink-card-stat span { color: var(--card-muted); font-size: .93rem; text-align: right; }
+.dialog .ink-card-note { margin: 16px 0 0; color: var(--card-muted); font-size: .93rem; }
+.ink-card-result { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 12px; align-items: start; }
+.dialog .ink-card-result { margin-top: 18px; max-height: 40vh; overflow-y: auto; }
+.ink-card .btn--primary { background: var(--card-accent); border-color: var(--card-accent); color: var(--card-on-accent); border-radius: 999px; }
+.ink-card--window .btn { margin-top: 18px; }
+.ink-card-quiet { min-height: 44px; border: 0; background: none; padding: 0 10px; flex: 1 1 auto; font-weight: 650; color: var(--card-link); }
+.ink-card--window .ink-card-quiet { width: 100%; margin-top: 4px; }
+
+/* Tonspur */
+.wave {
+  display: flex; align-items: center; justify-content: space-between; gap: 3px;
+  height: 72px;
+}
+.wave i {
+  flex: 1 1 0; min-width: 2px; max-width: 7px; height: 5px; border-radius: 9px;
+  background: var(--card-dot, color-mix(in srgb, var(--text) 50%, var(--surface)));
+  transition: height .45s cubic-bezier(.2,1.5,.4,1), background-color .3s;
+}
+.wave i.is-on { height: var(--h); background: var(--c); }
+.wave.is-live i.is-on { animation: wave-sway 1.9s ease-in-out infinite; animation-delay: calc(var(--n) * -90ms); }
+.wave.is-done i.is-on { animation: wave-hop .7s cubic-bezier(.3,0,.3,1) both; animation-delay: calc(var(--n) * 14ms); }
+@keyframes wave-sway { 50% { transform: scaleY(.72); } }
+@keyframes wave-hop { 40% { transform: scaleY(1.35); } }
+#sheet-progress { --w1: #e83e94; --w2: #14909f; --w3: #2c9a45; --w4: #c27c00; --w5: #8464ee; margin-bottom: 10px; }
+#sheet-progress .wave { height: 44px; }
+:root[data-design="serious"] #sheet-progress { --w1: var(--accent); --w2: var(--accent); --w3: var(--accent); --w4: var(--accent); --w5: var(--accent); }
+
+/* Hinweis auf der Songs-Seite */
+.ink-card--hint { border-radius: 24px; padding: 14px; margin: 0 0 20px; font-size: .93rem; line-height: 1.4; }
+.ink-card-actions { display: flex; flex-wrap: wrap; gap: 0 6px; margin-top: 12px; }
+.ink-card-actions .btn--primary { flex: 1 1 100%; }
+
+#normalization-progress-bar { height: 10px; accent-color: var(--accent); }
+
+@media (prefers-reduced-motion: reduce) {
+  .banner, .banner--out, .ink-card-eq i, .wave i, .wave.is-live i.is-on, .wave.is-done i.is-on { animation: none; transition: none; }
 }
 
 /* ---------- Ersteinrichtung (Slides beim ersten Start) ------------------ */
@@ -4853,7 +4923,14 @@ input[type="checkbox"] {
 :root[data-theme="dark"] .accent-swatch[aria-pressed="true"] { box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--text); }
 :root[data-theme="dark"] .rc-pill { background: rgba(255,77,109,.2); }
 :root[data-theme="dark"] .rc-action--discard { border-color: rgba(255,154,171,.5); }
-:root[data-theme="dark"] .banner,
+:root[data-theme="dark"] .banner {
+  --card: #f6f0fb; --card-text: #241b3d; --card-muted: #5c5175; --card-soft: rgba(36,27,61,.09);
+  --card-ok: #157a55; --card-err: #c8102e; --card-on: #fff; --card-link: #241b3d;
+  box-shadow: 0 16px 30px -10px #000;
+}
+:root[data-theme="dark"] .ink-card { --card: #33274f; box-shadow: 0 0 0 1px rgba(255,255,255,.2); }
+:root[data-theme="dark"][data-design="serious"] .ink-card { --card: #2b2738; }
+:root[data-theme="dark"]:not([data-design="serious"]) #sheet-progress { --w1: #f868b0; --w2: #4ecdc4; --w3: #6bcb77; --w4: #ffd93d; --w5: #a78bfa; }
 :root[data-theme="dark"] .fab-menu { box-shadow: 0 8px 26px rgba(0,0,0,.5); }
 :root[data-theme="dark"] .tools-settings:active { filter: brightness(1.12); }
 
@@ -4903,7 +4980,6 @@ input[type="checkbox"] {
 
 <!-- Meldungen und Sicherheitsabfragen -->
 <div class="banners" id="banners" role="status" aria-live="polite"></div>
-<div class="banners banners--brief" id="toasts" role="status" aria-live="polite"></div>
 
 <div class="overlay" id="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="dlg-title">
   <div class="dialog">
@@ -5853,7 +5929,7 @@ input[type="checkbox"] {
   <div class="sheet-body" id="sheet-body"></div>
 
   <div class="sheet-foot">
-    <div class="progress" id="sheet-progress" hidden><i></i></div>
+    <div id="sheet-progress" hidden></div>
     <p class="small" id="sheet-summary" style="margin:0 0 4px"></p>
     <p class="small muted" id="sheet-plan" style="margin:0 0 10px"></p>
     <button class="btn btn--primary btn--block" id="sheet-import" type="button" data-i18n="import.importBtn">Importieren</button>
@@ -5893,7 +5969,7 @@ input[type="checkbox"] {
 
   <!-- ===== Bibliothek =================================================== -->
   <section class="view is-active" id="view-songs">
-    <div class="hint-box" id="backup-reminder" hidden></div>
+    <div class="ink-card ink-card--hint" id="backup-reminder" hidden></div>
     <div class="searchbar" id="searchbar" hidden>
       <p class="sc-title" aria-hidden="true" data-i18n="nav.songs">Songs</p>
       <input class="search-input" id="search" type="search" inputmode="search"
