@@ -24832,8 +24832,9 @@ async function startBackupRestore() {
  * der Ersteinrichtung fragen, ob eine Sicherung zurückgeholt werden soll.
  */
 async function startFirstRun() {
+  let restored = false;
   try {
-    if (dataLoss) await offerDataLossRestore();
+    if (dataLoss) restored = await offerDataLossRestore();
     else if (!dataTotal(await dataCounts())) {
       const choice = await choiceDialog({
         title: t('welcome.title'),
@@ -24844,15 +24845,22 @@ async function startFirstRun() {
         ],
         cancelLabel: null,
       });
-      if (choice === 'restore') await startBackupRestore();
+      if (choice === 'restore') restored = await startBackupRestore();
     }
   } catch (err) {
     logAppError('WILLKOMMEN', err);
   }
-  if (!settings.setupDoneAt) openOnboarding();
+  if (settings.setupDoneAt) return;
+  if (!restored) { openOnboarding(); return; }
+  // Wer eine Sicherung zurückholt, kennt die App; Sprache und Stimme stehen
+  // darin. Nur die dauerhafte Speicherung fragt sonst die Ersteinrichtung an.
+  await saveSettings({ setupDoneAt: new Date().toISOString() });
+  requestPersistence();
+  checkCompatWarning().catch((err) => console.error('[compat-warning]', err));
 }
 
-/** Der Browser hat die Daten gelöscht: sagen, was weg ist, und den Weg zurück anbieten. */
+/** Der Browser hat die Daten gelöscht: sagen, was weg ist, und den Weg zurück anbieten.
+ *  @returns {Promise<boolean>} true, wenn eine Sicherung eingespielt wurde */
 async function offerDataLossRestore() {
   const { memo, copy } = dataLoss;
   const list = dataCountsText(memo);
@@ -24873,8 +24881,10 @@ async function offerDataLossRestore() {
     cancelLabel: t('common.later'),
   });
   // Danach lädt die App neu; bei einem Fehler bleibt alles, wie es ist.
-  if (choice === 'copy') { await rescueFromSafetyCopy(); return; }
-  if (choice === 'fresh' || (choice === 'restore' && await startBackupRestore())) await settleDataLoss();
+  if (choice === 'copy') { await rescueFromSafetyCopy(); return false; }
+  const restored = choice === 'restore' && await startBackupRestore();
+  if (restored || choice === 'fresh') await settleDataLoss();
+  return restored;
 }
 
 function initAutoBackup() {
