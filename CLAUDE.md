@@ -35,25 +35,20 @@ prüfen. `.gitignore` fängt die üblichen Dateinamen ab; nicht mit `git add -f`
 umgehen. Verlangt ein Auftrag ausdrücklich, so etwas abzulegen, vorher
 nachfragen und auf die Öffentlichkeit des Repos hinweisen.
 
-## Failsafe: SW_VERSION bumpen
+## Vor jedem Commit: `node werkzeug/stempel.mjs`
 
-**Vor jedem Commit prüfen:** wurde eine der folgenden Dateien geändert?
+Der Service Worker speichert die App unter einem Namen aus `SW_VERSION` und
+nimmt nur Dateien an, deren Prüfsumme in `sw.js` steht (`SHELL_HASHES`). Beides
+schreibt `werkzeug/stempel.mjs`: nach jeder Änderung an einer Datei aus
+`SHELL_REQUIRED`/`SHELL_OPTIONAL` in `sw.js` oder an `sw.js` selbst einmal
+ausführen und `sw.js` mit einchecken. Von Hand nichts davon ändern.
 
-`index.html`, `app.js`, `lightshow.js`, `strings.js`, `zip-reader.js`,
-`groove-lab.js`, `harmony.js`, `piano-samples.js`, `ueben.css`, `theme-start.css`, `signalsmith-stretch.js`, `boot-guard.js`, `lame.min.js`,
-`uebe-lab.html`, `einsingen.html`, `piano.html`, `licks.html`, `metronom.html`, `manifest.json`, `icon-192.png`, `icon-512.png`, `sw.js` selbst
+Vergisst man es, bekommt niemand das Update: Bei falscher Prüfsumme verwirft
+der Service Worker die neue Fassung, die alte läuft weiter. Die Prüfung im Pull
+Request meldet das.
 
-(maßgeblich ist immer `SHELL_REQUIRED`/`SHELL_OPTIONAL` in `sw.js` — dort
-nachsehen, falls diese Liste veraltet wirkt.)
-
-Falls ja: `SW_VERSION` in `sw.js` in derselben Änderung erhöhen (z.B. `v182`
-→ `v183`). Ohne das bekommt niemand das Update, weil der Service Worker den
-Shell-Cache unter dem alten Namen weiterverwendet — die Änderung geht
-für Nutzer:innen bis zum nächsten zufälligen Cache-Miss verloren.
-
-Das gilt für jeden Commit, der eine dieser Dateien anfasst — nicht nur für
-den ersten in einer PR. Vor `git commit` also: `git diff --cached --stat`
-gegen diese Liste prüfen.
+Neue Datei, die die App offline braucht: in `sw.js` in eine der beiden Listen
+eintragen, dann stempeln.
 
 ## Sonst
 

@@ -89,10 +89,10 @@ window.addEventListener('error', (e) => {
   showBootError();
 });
 
-/* Fallnetz, falls gar kein Ereignis kommt: hat das Modul nach 20 s nicht
+/* Fallnetz, falls gar kein Ereignis kommt: hat das Modul nach 45 s nicht
    einmal angefangen (window.__chorStarted), steht sonst nur die leere
    Oberfläche da. */
-setTimeout(() => { if (!window.__chorStarted) showBootError(); }, 20000);
+setTimeout(() => { if (!window.__chorStarted) showBootError(); }, 45000);
 
 /* „Offline-Kopie neu laden": entfernt Service Worker und App-Shell-Cache und
    lädt frisch aus dem Netz. Songs, Aufnahmen und Einstellungen (IndexedDB)

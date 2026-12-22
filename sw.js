@@ -8,11 +8,11 @@
    Loops und Playlisten des Nutzers bleiben bei jedem Update erhalten.
    ========================================================================== */
 
-// Bei jeder Änderung an einer Datei aus SHELL_REQUIRED oder SHELL_OPTIONAL
-// weiter unten erhöhen — nicht nur bei index.html/sw.js/manifest.json (siehe
-// die ausführlichere Failsafe-Regel in CLAUDE.md). Daraus leitet sich der
-// Cache-Name ab; ein neuer Name = frischer Shell-Cache.
-const SW_VERSION = 'v606';
+// Nicht von Hand ändern: `node werkzeug/stempel.mjs` erhöht die Nummer und
+// schreibt SHELL_HASHES (unten) neu, sobald sich eine Shell-Datei geändert hat.
+// Aus der Nummer leitet sich der Cache-Name ab; ein neuer Name = frischer
+// Shell-Cache.
+const SW_VERSION = 'v607';
 const CACHE_NAME = `chor-app-shell-${SW_VERSION}`;
 // Samples (echte Instrumente in „Einsatz finden“, Klavier für Übungen und
 // piano.html, ./samples/*.mp3): eigener
@@ -85,36 +85,95 @@ const SHELL_OPTIONAL = [
   './fonts/bricolage-grotesque-latin.woff2',
 ];
 const SHELL = [...SHELL_REQUIRED, ...SHELL_OPTIONAL];
+// Prüfsumme je Shell-Datei (SHA-256, Anfang), geschrieben von
+// werkzeug/stempel.mjs. Zwei Aufgaben beim Installieren: Unveränderte Dateien
+// kommen aus dem alten Cache statt aus dem Netz, und eine Datei, die nicht zu
+// dieser Fassung gehört (halb ausgeliefertes Update), wird nie gespeichert.
+const SHELL_HASHES = {
+  './index.html': '72d0be9bbdc6ced7',
+  './app.js': '402da4154456406d',
+  './lightshow.js': '784eed251e939a14',
+  './strings.js': 'c7b502e23157d056',
+  './zip-reader.js': 'c7208dcad0821402',
+  './signalsmith-stretch.js': '252cd583024331f7',
+  './boot-guard.js': '878c921b0431f2dd',
+  './theme-start.css': 'e8e7cbaba0e0803d',
+  './lame.min.js': '121adb027f464dea',
+  './harmony.js': '6f0a1fc4cdffaa16',
+  './piano-samples.js': 'b00529594e50062c',
+  './ueben.css': '7b96cb4a755f8ea5',
+  './groove-lab.js': 'b596b3d59f5538a7',
+  './uebe-lab.html': '2a87d13d247d2b7a',
+  './metronom.html': '0342edff98d3f117',
+  './einsingen.html': 'b3445e1c0aa45515',
+  './piano.html': '82f75832da3e5a0f',
+  './licks.html': 'f786d2037fcc723c',
+  './manifest.json': '35ea709e06094538',
+  './icon-192.png': 'ccda2e2f1fb93219',
+  './icon-512.png': '634e9186b804bd63',
+  './fonts/bricolage-grotesque-latin.woff2': '854bb88e2fbf6024',
+};
 // Eigene Seiten, die die App als iframe öffnet — siehe fetch-Handler.
 const TOOL_PAGES = ['./uebe-lab.html', './metronom.html', './einsingen.html', './piano.html', './licks.html'];
+
+/** Gehört der Inhalt von `res` zu dieser Fassung? Liest nur eine Kopie. */
+async function isStamped(path, res) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await res.clone().arrayBuffer()));
+  return [...digest].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16) === SHELL_HASHES[path];
+}
+
+/** Unveränderte Datei aus einem früheren Shell-Cache, sonst null. */
+async function fromOlderShell(path, olderNames) {
+  for (const name of olderNames) {
+    const res = await (await caches.open(name)).match(path);
+    if (res && await isStamped(path, res)) return res;
+  }
+  return null;
+}
+
+/** Holt eine Shell-Datei frisch aus dem Netz; wirft, wenn sie nicht zu dieser
+ *  Fassung passt. */
+async function fetchStamped(path) {
+  const res = await fetch(new Request(path, { cache: 'reload' }));
+  if (!res.ok) throw new Error(`${path}: ${res.status}`);
+  if (!await isStamped(path, res)) {
+    const err = new Error(`${path} gehört nicht zu ${SW_VERSION}`);
+    err.wrongVersion = true;
+    throw err;
+  }
+  return res;
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
+      const older = (await caches.keys()).filter((n) => n.startsWith('chor-app-shell-') && n !== CACHE_NAME);
       const cache = await caches.open(CACHE_NAME);
       // Einzeln statt addAll: schlägt eine Kür-Datei fehl, soll das die
       // Installation nicht scheitern lassen.
       const results = await Promise.all(
         SHELL.map(async (path) => {
           try {
-            await cache.add(new Request(path, { cache: 'reload' }));
+            await cache.put(path, await fromOlderShell(path, older) || await fetchStamped(path));
             return { path, ok: true };
           } catch (err) {
             console.warn('[sw] konnte nicht cachen:', path, err);
-            return { path, ok: false };
+            return { path, ok: false, wrongVersion: !!err?.wrongVersion };
           }
         })
       );
-      const missing = results.filter((r) => !r.ok && SHELL_REQUIRED.includes(r.path));
+      // Eine Datei der falschen Fassung verwirft das Update auch dann, wenn sie
+      // nur zur Kür gehört: Der Server liefert gerade halb alt, halb neu aus.
+      // Die bisherige App läuft weiter, der nächste Start versucht es erneut.
+      const missing = results.filter((r) => !r.ok && (r.wrongVersion || SHELL_REQUIRED.includes(r.path)));
       if (missing.length) {
         // Diesen unvollständigen Cache verwerfen: eine fehlgeschlagene
         // install() lässt den Browser die neue Service-Worker-Version ganz
         // verwerfen, der bisherige aktive Worker (und sein vollständiger
         // Cache) bleibt unangetastet in Kontrolle.
         await caches.delete(CACHE_NAME);
-        throw new Error(`Pflichtdateien fehlen im Shell-Cache: ${missing.map((r) => r.path).join(', ')}`);
+        throw new Error(`Shell unvollständig oder gemischt: ${missing.map((r) => r.path).join(', ')}`);
       }
-      const older = (await caches.keys()).filter((n) => n.startsWith('chor-app-shell-') && n !== CACHE_NAME);
       if (older.some((n) => RECALL.includes(n.slice('chor-app-shell-'.length)))) {
         recalled = true;
         await self.skipWaiting();
@@ -237,9 +296,7 @@ async function refillShellCache() {
     const cache = await caches.open(CACHE_NAME);
     for (const path of SHELL_REQUIRED) {
       if (await cache.match(path)) continue;
-      const res = await fetch(new Request(path, { cache: 'reload' }));
-      if (!res.ok) throw new Error(`${path}: ${res.status}`);
-      await cache.put(path, res);
+      await cache.put(path, await fetchStamped(path));
     }
     if (await isCacheComplete(CACHE_NAME)) activeShellCachePromise = null;
   } catch (err) {
@@ -249,8 +306,7 @@ async function refillShellCache() {
 }
 
 /** Nur diese Pfade gehören in den Shell-Cache. */
-const SHELL_URLS = new Set([...SHELL_REQUIRED, ...SHELL_OPTIONAL]
-  .map((path) => new URL(path, self.location.href).href));
+const SHELL_URLS = new Map(SHELL.map((path) => [new URL(path, self.location.href).href, path]));
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
@@ -336,7 +392,9 @@ self.addEventListener('fetch', (event) => {
           // Reparatur nie eine andere Version als die gewählte anfasst. Der
           // Schreibfehler (z.B. Kontingent voll) darf die Antwort selbst
           // nicht verhindern.
-          if (res && res.ok) {
+          // Eine inzwischen neuere index.html wird ausgeliefert, aber nicht
+          // zu dieser Fassung gespeichert.
+          if (res && res.ok && await isStamped('./index.html', res)) {
             try {
               await (await caches.open(activeCacheName)).put('./index.html', res.clone());
             } catch (err) { console.warn('[sw] konnte index.html nicht nachtragen:', err); }
@@ -371,7 +429,8 @@ self.addEventListener('fetch', (event) => {
         const res = await fetch(req);
         // Nur echte Shell-Dateien nachtragen — beliebige andere Antworten
         // des Origins würden sonst für immer cache-first ausgeliefert.
-        if (res && res.ok && res.type === 'basic' && SHELL_URLS.has(url.origin + url.pathname)) {
+        const path = SHELL_URLS.get(url.origin + url.pathname);
+        if (res && res.ok && res.type === 'basic' && path && await isStamped(path, res)) {
           // Nachtragen erst abwarten (F-07): ohne await darf der Worker schon
           // vor dem Commit des Caches idle werden, der Nachtrag bliebe dann
           // unzuverlässig zwischen zwei Fetches hängen. Auch hier in die

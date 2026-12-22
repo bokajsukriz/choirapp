@@ -753,8 +753,9 @@ nach einer neuen Aufnahme „Danach verwenden als“ Pad · im Groove · nur spe
 
 ## Wenn ein Update kaputt ist
 
-1. Korrigieren (oder den letzten guten Stand zurückholen), `SW_VERSION`
-   **erhöhen** — nie auf eine alte Nummer zurück — und veröffentlichen.
+1. Korrigieren (oder den letzten guten Stand zurückholen), `node
+   werkzeug/stempel.mjs` ausführen und veröffentlichen. Die Nummer darf nie auf
+   einen alten Wert zurück.
 2. Startet die App bei jemandem nicht, übernimmt `boot-guard.js` die neue
    Fassung beim nächsten Öffnen mit Internet von selbst. Die Daten in IndexedDB
    bleiben dabei unberührt.
@@ -768,6 +769,7 @@ Jeder Pull Request läuft durch `.github/workflows/pruefung.yml` (nichts davon
 gehört zur ausgelieferten App). Dieselben Schritte lokal, mit Node und
 Playwright:
 
+- `node werkzeug/stempel.mjs --pruefen` — passen die Prüfsummen in `sw.js`?
 - `node werkzeug/version.mjs origin/main` — wurde eine Datei der App-Shell
   geändert, ohne `SW_VERSION` zu erhöhen?
 - `node werkzeug/pruefen.mjs` — startet die App, wertet alle Selbsttests aus,
@@ -1109,14 +1111,19 @@ Dunkel schaltet.
 
 ## Wichtige Regel für Änderungen
 
-Bei jeder Änderung an einer der in `SHELL_REQUIRED`/`SHELL_OPTIONAL` in
-`sw.js` gelisteten Dateien — aktuell `index.html`, `app.js`, `lightshow.js`,
-`strings.js`, `zip-reader.js`, `groove-lab.js`, `signalsmith-stretch.js`,
-`boot-guard.js`, `theme-start.css`, `lame.min.js`, `manifest.json`, den Icons, den Tool-Seiten (`uebe-lab.html`, `einsingen.html`,
-`piano.html`, `licks.html`, `metronom.html`) und `sw.js`
-selbst — muss `SW_VERSION` in `sw.js` erhöht werden. Ohne das bekommt
-niemand das Update, weil der Shell-Cache unter dem alten Namen bestehen
-bleibt.
+Nach jeder Änderung an einer der in `SHELL_REQUIRED`/`SHELL_OPTIONAL` in `sw.js`
+gelisteten Dateien (oder an `sw.js`) `node werkzeug/stempel.mjs` ausführen und
+`sw.js` mit einchecken. Das Skript erhöht `SW_VERSION` und schreibt je Datei
+eine Prüfsumme in `SHELL_HASHES`. Beim Update
+
+- kommen unveränderte Dateien aus dem alten Cache, nur der Rest aus dem Netz;
+- wird eine Datei mit falscher Prüfsumme nie gespeichert: Ist ein Update erst
+  halb ausgeliefert, bleibt die bisherige App in Betrieb, und der nächste Start
+  versucht es erneut.
+
+Ohne den Stempel bekommt also niemand das Update. Liegt die App länger offen,
+sucht sie bei der Rückkehr in den Vordergrund höchstens alle drei Stunden nach
+einer neuen Fassung.
 
 ## Content-Security-Policy
 
@@ -1141,8 +1148,8 @@ manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';
 - `media-src`/`frame-src`: `blob:` für `<audio>`-Wiedergabe aus Blob-URLs
   bzw. die PDF-Vorschau im iframe; `frame-src 'self'` zusätzlich für die
   Tool-Seiten (`uebe-lab.html`, `einsingen.html`, `piano.html`, `licks.html`, `metronom.html`, Tools-Reiter). Die
-  haben als eigene Seiten keine eigene CSP-Meta-Angabe; sie laden nichts von
-  außen.
+  haben jeweils eine eigene, engere CSP im `<head>`; ein iframe erbt die von
+  `index.html` nicht.
 - `connect-src` erlaubt neben der eigenen Herkunft ausschließlich
   `wss://uhr.ptb.de` (Internetzeit per WebSocket, siehe
   [Lichtshow](#lichtshow)) und `https://lrclib.net` (Liedtext-Abruf, siehe

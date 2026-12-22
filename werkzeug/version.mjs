@@ -8,5 +8,5 @@ const neu = sw(stand), listen = neu.slice(neu.indexOf('SHELL_REQUIRED = ['), neu
 const shell = new Set([...listen.matchAll(/^\s*'\.\/([^']+)'/gm)].map((m) => m[1]).concat('sw.js'));
 const betroffen = git('diff', '--name-only', basis, stand).split('\n').filter((f) => shell.has(f));
 const a = nr(sw(basis)), b = nr(neu);
-if (betroffen.length && b <= a) { console.error(`SW_VERSION steht auf v${b} (Basis v${a}), geändert: ${betroffen.join(', ')}. Bitte auf v${a + 1} setzen.`); process.exit(1); }
+if (betroffen.length && b <= a) { console.error(`SW_VERSION steht auf v${b} (Basis v${a}), geändert: ${betroffen.join(', ')}. Bitte „node werkzeug/stempel.mjs“ ausführen.`); process.exit(1); }
 console.log(betroffen.length ? `v${a} -> v${b}, in Ordnung` : 'keine Shell-Datei geändert');

@@ -5078,7 +5078,10 @@ $$('#default-tab-picker .player-tab').forEach((btn) => {
   });
 });
 
-$('#btn-help-import').addEventListener('click', () => showView('import'));
+$('#btn-help-import').addEventListener('click', async () => {
+  await showView('import');
+  $('#import-howto').scrollIntoView({ block: 'start' });
+});
 
 /* ---- Dropbox öffnen ------------------------------------------------------
    Der Link wird nur lokal in settings.dropboxUrl gehalten (siehe dort). */
@@ -5201,6 +5204,10 @@ async function askSyncWorkerUrl({ allowClear = false } = {}) {
   if (!raw.trim()) return allowClear ? '' : null;
   const url = normalizeSyncWorkerUrl(raw);
   if (!url) { banner(t('sync.workerInvalid'), { kind: 'error' }); return null; }
+  if (url !== dropboxSyncWorker() && !await confirmDialog({
+    title: t('sync.workerConfirmTitle'), text: t('sync.workerConfirmText').replace('{server}', new URL(url).host),
+    okLabel: t('sync.workerConfirmOk'),
+  })) return null;
   return url;
 }
 
@@ -5619,6 +5626,7 @@ try {
 // unterscheidet sie vom echten Mac.
 const isIOSDevice = /iPad|iPhone|iPod/.test(navigator.userAgent)
   || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+$('#import-howto-ios').hidden = !isIOSDevice;
 
 // Die Hilfe „Hören im Hintergrund“ beschreibt nur Android-Einstellungen.
 $('#btn-bg-help-toggle').hidden = isIOSDevice;
@@ -9063,7 +9071,11 @@ async function readTextBlob(blob) {
 async function entryBlob(entry) {
   if (entry.blob) return entry.blob;           // Ordner-Import
   if (pick.source.kind === 'dropbox') {        // Dropbox-Abgleich: erst jetzt laden
-    return (await dropboxSyncFetch('file', entry.remotePath)).blob();
+    const blob = await (await dropboxSyncFetch('file', entry.remotePath)).blob();
+    // Andere Größe als in der Liste: unvollständig geladen oder inzwischen
+    // geändert. So oder so nicht unter falscher Angabe speichern.
+    if (blob.size !== entry.size) throw new DropboxSyncError('sizeChanged', t('sync.errSizeChanged'));
+    return blob;
   }
   return zipExtract(pick.source.file, entry, pick.source.inflateBudget);  // ZIP-Import
 }
@@ -11426,6 +11438,7 @@ let updateBannerClose = null;
 // Gemerkt für den manuellen "prüfen"-Knopf unter „Über die App" — sonst
 // bräuchte der eine zweite Registrierung oder ein erneutes .ready.
 let swRegistration = null;
+const UPDATE_CHECK_MS = 3 * 3600 * 1000;
 
 /** Läuft etwas, das ein Neuladen abbräche oder verlöre? */
 let restoreRunning = 0;
@@ -11513,6 +11526,15 @@ async function registerServiceWorker() {
         try { sessionStorage.setItem(COMPAT_UPDATE_FLAG, '1'); } catch { /* z.B. privater Modus */ }
         location.reload();
       });
+    });
+
+    // Auf dem Handy bleibt die App oft tagelang offen, der Browser sucht aber
+    // nur beim Laden nach Updates. Deshalb bei der Rückkehr nachsehen.
+    let lastCheck = Date.now();
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' || Date.now() - lastCheck < UPDATE_CHECK_MS) return;
+      lastCheck = Date.now();
+      reg.update().catch(() => { /* offline: beim nächsten Mal */ });
     });
 
     navigator.serviceWorker.addEventListener('message', (e) => {
@@ -16234,11 +16256,7 @@ async function exportRecording(recording, anchorBtn) {
       const fileName = `${recFileBaseName({
         songTitle: playerSong?.title || recording.songTitle || '', voice: recording.voice, name: recording.name,
       })}.${ext}`;
-      if (action === 'share') {
-        try { await navigator.share({ files: [new File([sourceBlob], fileName, { type: mime })], title: 'REC', text: fileName }); return; }
-        catch (err) { if (err?.name === 'AbortError') return; }
-      }
-      downloadBlob(sourceBlob, fileName);
+      await deliverFile(new File([sourceBlob], fileName, { type: mime }), { share: action === 'share', title: 'REC' });
       return;
     }
 
@@ -16264,14 +16282,7 @@ async function exportRecording(recording, anchorBtn) {
 
     progress.close();
 
-    // Die Ziel-App zeigt `text` als vorbereitete Nachricht neben dem Anhang
-    // (z.B. Signal) — welche App im Teilen-Dialog erscheint, entscheidet
-    // aber das Betriebssystem, nicht die Auswahl oben.
-    if (action === 'share') {
-      try { await navigator.share({ files: [file], title: 'REC', text: fileName }); return; }
-      catch (err) { if (err?.name === 'AbortError') return; }
-    }
-    downloadBlob(new Blob([tagged], { type: 'audio/mpeg' }), fileName);
+    await deliverFile(file, { share: action === 'share', title: 'REC' });
   } catch (err) {
     progress.close();
     bannerError(t('msg.recExportFailed'), 'REC-EXPORT', err);
@@ -16331,11 +16342,7 @@ async function exportRecChain(chain, anchorBtn) {
   try {
     const parts = await buildRecChainPackageParts(chain, members, (fraction) => progress.update(fraction));
     progress.close();
-    if (action === 'share') {
-      try { await navigator.share({ files: [new File(parts, fileName, { type: 'application/json' })], title: chain.name, text: fileName }); return; }
-      catch (err) { if (err?.name === 'AbortError') return; }
-    }
-    downloadBlob(new Blob(parts, { type: 'application/json' }), fileName);
+    await deliverFile(new File(parts, fileName, { type: 'application/json' }), { share: action === 'share', title: chain.name });
   } catch (err) {
     progress.close();
     bannerError(t('rec.chain.exportFailed'), 'REC-PAKET-EXPORT', err);
@@ -19041,11 +19048,7 @@ async function exportPrintableFile(kind, heading, items) {
   const type = 'text/markdown;charset=utf-8';
   const file = new File([text], fileName, { type });
 
-  if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: heading }); return; }
-    catch (err) { if (err?.name === 'AbortError') return; }
-  }
-  downloadBlob(new Blob([text], { type }), fileName);
+  await deliverFile(file, { share: !!navigator.canShare?.({ files: [file] }), title: heading });
 }
 
 async function printFlow(kind, label, heading, readErrorCode) {
@@ -20820,15 +20823,34 @@ async function sharePlaylistFile(pl) {
   const fileName = `${String(pl.name ?? '').replace(/[\\/:*?"<>|]/g, '_')}.txt`;
   const file = new File([text], fileName, { type: 'text/plain' });
 
-  if (navigator.canShare?.({ files: [file] })) {
-    try {
-      await navigator.share({ files: [file], title: pl.name });
-      return;
-    } catch (err) {
-      if (err?.name === 'AbortError') return;
+  await deliverFile(file, { share: !!navigator.canShare?.({ files: [file] }), title: pl.name });
+}
+
+/**
+ * Gibt eine Datei weiter: `share` = Teilen-Menü des Handys, sonst Download.
+ * Bewusst ohne `text`: Manche Ziele nehmen dann nur den Text und lassen die
+ * Datei fallen; der Name steckt ohnehin in der Datei.
+ *
+ * Teilen erlaubt der Browser nur kurz nach einem Tipp. Hat das Umwandeln
+ * länger gedauert, fragt ein Dialog nach — der Tipp darauf erlaubt es wieder.
+ *
+ * @returns {Promise<'shared'|'saved'|'canceled'>}
+ */
+async function deliverFile(file, { share, title }) {
+  for (let ask = false; share; ask = true) {
+    if (ask && !await confirmDialog({
+      title: t('share.readyTitle'), text: t('share.readyText').replace('{file}', file.name),
+      okLabel: t('share.now'), cancelLabel: t('common.download'),
+    })) break;
+    try { await navigator.share({ files: [file], title }); return 'shared'; }
+    catch (err) {
+      if (err?.name === 'AbortError') return 'canceled';
+      if (ask || err?.name !== 'NotAllowedError') break;
     }
   }
-  downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), fileName);
+  downloadBlob(file, file.name);
+  banner(t('share.saved').replace('{file}', file.name), { kind: 'ok', timeout: 6000 });
+  return 'saved';
 }
 
 function downloadBlob(blob, fileName) {
@@ -22832,12 +22854,7 @@ async function exportSong(song, anchorBtn) {
     const { parts } = await buildSongPackageParts(song, opts, (fraction) => progress.update(fraction));
     progress.close();
     const file = new File(parts, fileName, { type: 'application/json' });
-    if (action === 'share') {
-      try { await navigator.share({ files: [file], title: song.title, text: fileName }); return; }
-      catch (err) { if (err?.name === 'AbortError') return; }
-    }
-    downloadBlob(new Blob(parts, { type: 'application/json' }), fileName);
-    banner(t('song.export.done').replace('{song}', song.title).replace('{size}', fmtBytes(file.size)), { kind: 'ok' });
+    await deliverFile(file, { share: action === 'share', title: song.title });
   } catch (err) {
     progress.close();
     bannerError(t('song.export.failed'), 'SONG-EXPORT', err);
@@ -30371,6 +30388,10 @@ window.addEventListener('appinstalled', () => {
   if (onbOpen) renderOnbInstall();
 });
 
+function isInAppBrowser(ua = navigator.userAgent) {
+  return /FBAN|FBAV|Instagram|; wv\)|GSA\/|Line\//.test(ua);
+}
+
 /** Schritt 1: Anleitung passend zum Gerät. */
 function renderOnbInstall() {
   const host = $('#onb-install');
@@ -30397,6 +30418,19 @@ function renderOnbInstall() {
         renderOnbInstall();
       },
     }));
+    return;
+  }
+
+  // Browser innerhalb anderer Apps können nicht installieren.
+  if (isInAppBrowser()) {
+    host.append(el('div', { class: 'onb-note', text: t(isIOSDevice ? 'onb.installInAppIos' : 'onb.installInAppOther') }),
+      el('button', {
+        class: 'btn btn--block', type: 'button', style: 'margin-top:10px', text: t('onb.copyLink'),
+        onclick: async () => {
+          try { await navigator.clipboard.writeText(location.href.split('#')[0]); banner(t('onb.linkCopied'), { kind: 'ok' }); }
+          catch { await promptDialog({ title: t('onb.copyLink'), text: '', value: location.href.split('#')[0] }); }
+        },
+      }));
     return;
   }
 
@@ -31735,6 +31769,7 @@ async function boot() {
   syncThemeStart();
   registerServiceWorker();
   window.__chorBooted = true;
+  $('#boot-error').hidden = true; // bei sehr langsamem Netz schon eingeblendet
 }
 
 boot().catch((err) => {
