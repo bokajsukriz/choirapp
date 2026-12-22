@@ -30979,7 +30979,6 @@ function pulseMetronomeFab(level) {
   if (!fab || fab.hidden || !level) return;
   const ring = $('#metronome-fab-open');
   ring.classList.remove('is-beat', 'is-accent');
-  void ring.offsetWidth; // Animation neu starten
   ring.classList.add(level >= 3 ? 'is-accent' : 'is-beat');
 }
 
@@ -31167,6 +31166,7 @@ function sanitizeProgress(raw) {
     };
   }
   return out;
+let metronomePulseTimer = null;
 }
 
 /** Tage älter als PROGRESS_DAYS (relativ zu `today`) entfernen. */
@@ -31174,6 +31174,8 @@ function pruneProgress(data, today = progressDate()) {
   const [y, m, d] = today.split('-').map(Number);
   const cutoff = progressDate(new Date(y, m - 1, d - (PROGRESS_DAYS - 1)));
   for (const date of Object.keys(data.days)) if (date < cutoff) delete data.days[date];
+  clearTimeout(metronomePulseTimer);
+  metronomePulseTimer = setTimeout(() => ring.classList.remove('is-beat', 'is-accent'), 120);
   for (const area of Object.keys(data.recent)) {
     data.recent[area] = data.recent[area].filter((r) => r.d >= cutoff);
     if (!data.recent[area].length) delete data.recent[area];

@@ -360,6 +360,7 @@
     'Takt {bar} · Schlag {beat}': ['Bar {bar} · Beat {beat}', 'Takt {bar} · Uderzenie {beat}'],
     'Läuft …': ['Running …', 'Działa …'],
     'noch {time} min': ['{time} min left', 'jeszcze {time} min'],
+    'Der Ton ist gerade blockiert, zum Beispiel durch einen Anruf. Tippe danach noch einmal auf Start.': ['Sound is blocked right now, for example by a call. Tap Start again afterwards.', 'Dźwięk jest teraz zablokowany, na przykład przez rozmowę. Potem dotknij ponownie Start.'],
     'Sleeptimer abgelaufen — gute Nacht!': ['Sleep timer finished — good night!', 'Czas minął — dobranoc!'],
     'Stumm — innerlich weiterzählen!': ['Silent — keep counting in your head!', 'Cisza — licz dalej w myślach!'],
     'Dieser Browser kann das Metronom nicht abspielen. Öffne die App in einem aktuellen Chrome oder Safari.': ['This browser cannot play the metronome. Open the app in a current version of Chrome or Safari.', 'Ta przeglądarka nie odtworzy metronomu. Otwórz aplikację w aktualnym Chrome lub Safari.'],
@@ -701,8 +702,9 @@
   const DRUM_FILES = { kick: 'kick', snare: 'snare', snareSoft: 'snare-soft', rim: 'rim', hat: 'hat', hatSoft: 'hat-soft', open: 'open', tomHi: 'tom-hi', tomLo: 'tom-lo', crash: 'crash', clap: 'clap' };
   const DRUM_GAIN = { kick: 1, snare: .75, snareSoft: .7, rim: .7, hat: .45, hatSoft: .45, open: .4, tomHi: .7, tomLo: .75, crash: .45, clap: .7 };
 
+  const RESUME_TIMEOUT_MS = 1500;
   const engine = {
-    ctx: null, out: null, noise: null, samples: {}, samplesLoading: null,
+    ctx: null, out: null, bus: null, noise: null, samples: {}, samplesLoading: null,
 
     /** Samples einmal laden; das Versprechen erfüllt sich auch bei Fehlern. */
     loadSamples() {
@@ -721,7 +723,7 @@
       const g = this.ctx.createGain();
       src.buffer = buf;
       g.gain.value = DRUM_GAIN[kind] * vel;
-      src.connect(g).connect(this.out);
+      src.connect(g).connect(this.bus);
       src.start(time);
       return true;
     },
@@ -736,22 +738,45 @@
       return true;
     },
 
+    /** Töne laufen über einen eigenen Weg je Lauf bzw. Vorhören: so lässt sich
+     *  schon Geplantes wieder wegnehmen. `at`: ab wann es verstummt. */
+    newBus(at = this.ctx.currentTime) {
+      const old = this.bus;
+      if (old) {
+        old.gain.setTargetAtTime(0, at, .015);
+        setTimeout(() => old.disconnect(), (at - this.ctx.currentTime) * 1000 + 200);
+      }
+      this.bus = this.ctx.createGain();
+      this.bus.connect(this.out);
+    },
+
+    /** resume() bleibt offen, solange das Gerät nicht darf (etwa im Anruf). */
+    async resume() {
+      const ctx = this.ctx;
+      if (ctx.state === 'running') return;
+      let timer;
+      await Promise.race([ctx.resume(), new Promise((r) => { timer = setTimeout(r, RESUME_TIMEOUT_MS); })]).finally(() => clearTimeout(timer));
+      if (ctx.state !== 'running') throw Object.assign(new Error('blockiert'), { name: 'SoundBlocked' });
+    },
+
     async start() {
       cancelIdle();
-      if (this.ctx) { if (this.ctx.state !== 'running') await this.ctx.resume(); return; }
+      if (this.ctx) { await this.resume(); return; }
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) throw new Error('Web Audio API nicht verfügbar');
       const ctx = new Ctx({ latencyHint: 'interactive' });
       this.ctx = ctx;
+      ctx.addEventListener('statechange', onContextState);
       this.out = ctx.createGain();
       this.out.gain.value = .8;
       const limiter = ctx.createDynamicsCompressor();
       limiter.threshold.value = -10; limiter.ratio.value = 8;
+      this.newBus();
       this.out.connect(limiter).connect(ctx.destination);
       this.noise = ctx.createBuffer(1, ctx.sampleRate * .5, ctx.sampleRate);
       const d = this.noise.getChannelData(0);
       for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-      await ctx.resume();
+      await this.resume();
     },
 
     tone(time, { freq, type = 'sine', gain, decay, attack = .001, filter }) {
@@ -769,7 +794,7 @@
         f.type = filter.type; f.frequency.value = filter.freq; f.Q.value = filter.q ?? .7;
         node = node.connect(f);
       }
-      node.connect(this.out);
+      node.connect(this.bus);
       osc.start(time); osc.stop(time + attack + decay + .02);
     },
 
@@ -782,7 +807,7 @@
       f.type = type; f.frequency.value = freq; f.Q.value = q;
       g.gain.setValueAtTime(gain, time);
       g.gain.exponentialRampToValueAtTime(.0001, time + decay);
-      src.connect(f).connect(g).connect(this.out);
+      src.connect(f).connect(g).connect(this.bus);
       src.start(time); src.stop(time + decay + .02);
     },
 
@@ -823,7 +848,7 @@
           osc.frequency.exponentialRampToValueAtTime(45, time + .11);
           g.gain.setValueAtTime(.8 * vel, time);
           g.gain.exponentialRampToValueAtTime(.0001, time + .22);
-          osc.connect(g).connect(this.out);
+          osc.connect(g).connect(this.bus);
           osc.start(time); osc.stop(time + .24);
           break;
         }
@@ -855,7 +880,7 @@
           osc.frequency.exponentialRampToValueAtTime(f * .6, time + .2);
           g.gain.setValueAtTime(.5 * vel, time);
           g.gain.exponentialRampToValueAtTime(.0001, time + .3);
-          osc.connect(g).connect(this.out);
+          osc.connect(g).connect(this.bus);
           osc.start(time); osc.stop(time + .32);
           break;
         }
@@ -910,7 +935,8 @@
     return bar % (state.gapPlay + state.gapMute) >= state.gapPlay;
   }
 
-  function scheduleTick(tick, time) {
+  /** `late`: verpasst. Takt und Trainer zählen weiter, aber ohne Ton. */
+  function scheduleTick(tick, time, late = false) {
     const m = meter();
     const bt = barTicks();
     const pos = tick % bt;
@@ -930,7 +956,7 @@
 
     const silent = isSilentBar(bar);
     if (pos % m.unit === 0) run.queue.push({ time, beat: pos / m.unit, bar, silent });
-    if (silent) return;
+    if (silent || late) return;
 
     const drums = state.sound === 'drums';
     if (drums) {
@@ -950,8 +976,12 @@
 
   function scheduleAhead() {
     if (!run.playing) return;
-    while (run.nextTime < engine.ctx.currentTime + .1) {
-      scheduleTick(run.tick, run.nextTime);
+    const now = engine.ctx.currentTime;
+    // Ausgeblendet weckt der Browser Timer teils nur einmal je Sekunde.
+    const ahead = document.visibilityState === 'hidden' ? 1.3 : .1;
+    while (run.nextTime < now + ahead) {
+      // Hing die Seite, kämen sonst alle verpassten Schläge auf einmal.
+      scheduleTick(run.tick, run.nextTime, run.nextTime < now - .03);
       run.nextTime += tickSeconds();
       run.tick++;
     }
@@ -1014,12 +1044,24 @@
     idleTimer = setTimeout(() => { idleTimer = null; engine.idle(() => run.playing); }, ENGINE_IDLE_SUSPEND_MS);
   }
 
+  const BLOCKED_TEXT = 'Der Ton ist gerade blockiert, zum Beispiel durch einen Anruf. Tippe danach noch einmal auf Start.';
+
+  /** Anruf, andere App: das System hält den Ton an. Einmal fortsetzen, sonst
+   *  sichtbar stoppen, statt „läuft“ zu zeigen und zu schweigen. */
+  async function onContextState() {
+    if (!run.playing || engine.ctx.state === 'running' || run.resuming) return;
+    run.resuming = true;
+    try { await engine.resume(); } catch { if (run.playing) stop(tr(BLOCKED_TEXT)); } finally { run.resuming = false; }
+  }
+
   async function start() {
-    try { await engine.start(); } catch { renderStatus(null, tr('Dieser Browser kann das Metronom nicht abspielen. Öffne die App in einem aktuellen Chrome oder Safari.')); return; }
+    try { await engine.start(); } catch (err) { renderStatus(null, err?.name === 'SoundBlocked' ? tr(BLOCKED_TEXT) : tr('Dieser Browser kann das Metronom nicht abspielen. Öffne die App in einem aktuellen Chrome oder Safari.')); return; }
     // Beim Drumloop kurz auf die Samples warten (sonst klingt der erste Takt synthetisch).
     const loading = engine.loadSamples();
     if (state.sound === 'drums') await Promise.race([loading, new Promise((r) => setTimeout(r, 1500))]);
     if (run.playing) return;
+    previewId++;
+    engine.newBus(); // ein Vorhören verstummt
     run.fading = false;
     run.playing = true;
     run.tick = 0;
@@ -1038,6 +1080,8 @@
 
   function stop(message) {
     run.playing = false;
+    // Weit vorausgeplantes (siehe scheduleAhead) nicht mehr erklingen lassen.
+    if (engine.ctx && run.nextTime > engine.ctx.currentTime + .4) engine.newBus(engine.ctx.currentTime + .1);
     if (run.fading && engine.ctx) {
       // Ausblenden des Sleeptimers zurücknehmen — nach dem letzten Ton.
       const g = engine.out.gain, t = engine.ctx.currentTime + .15;
@@ -1328,10 +1372,13 @@
   });
 
   /** Ein Takt zum Vorhören des gewählten Klangs bzw. Loops. */
+  let previewId = 0;
   async function preview() {
+    const id = ++previewId;
     try { await engine.start(); } catch { return; }
     if (state.sound === 'drums') await Promise.race([engine.loadSamples(), new Promise((r) => setTimeout(r, 1500))]);
-    if (run.playing) return;
+    if (run.playing || id !== previewId) return;
+    engine.newBus(); // das vorige Vorhören verstummt
     const t0 = engine.ctx.currentTime + .05;
     const bt = barTicks();
     const saved = run.queue;
