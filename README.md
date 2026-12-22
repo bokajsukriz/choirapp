@@ -3,7 +3,7 @@
 Installierbare, rein lokale Progressive-Web-App zum Üben mit den
 Übe-Aufnahmen des Chores BVG. Kein Backend, kein Konto, keine Telemetrie —
 Inhalte (Songs, Aufnahmen, Notizen, Einstellungen) verlassen nie das Gerät.
-Nutzt man die optionale Liedsuche (Lupe im Player), gehen Songtitel und ggf.
+Nutzt man die optionale Liedsuche („Online suchen“ im Menü des Songs), gehen Songtitel und ggf.
 Interpret an den gewählten externen Dienst — siehe
 [Externe Liedsuche](#externe-liedsuche); dasselbe gilt für den optionalen
 Liedtext-Abruf bei LRCLIB im Lyrics-Reiter. Der Internetzeit-Abgleich der
@@ -125,11 +125,11 @@ befüllt).
 
 ## Externe Liedsuche
 
-Die Lupe im Player öffnet eine Suche nach dem aktuellen Song bei einem
-selbst gewählten externen Dienst (Tidal, Spotify, Deezer, YouTube oder
+„Online suchen“ im Menü des Songs (Knopf oben rechts im Player) öffnet eine
+Suche nach dem aktuellen Song bei einem selbst gewählten externen Dienst (Tidal, Spotify, Deezer, YouTube oder
 Google, einstellbar in den Einstellungen). Dabei gehen Songtitel und, falls
 hinterlegt, der Interpret als Suchanfrage an den gewählten Dienst — sonst
-nichts. Das passiert ausschließlich bei aktivem Antippen der Lupe, nie
+nichts. Das passiert ausschließlich bei aktivem Antippen, nie
 automatisch im Hintergrund. Vor der allerersten Nutzung weist die App
 einmalig aktiv darauf hin (kein sich selbst wegklickender Hinweis, sondern
 ein Dialog mit echter Wahl).
@@ -138,7 +138,7 @@ Im Lyrics-Reiter öffnet die Lupe in der Leiste (`#btn-lyrics-search`) ein
 Menü mit zwei Wegen:
 
 - **„Bei Google suchen“** öffnet Google mit „<Interpret> <Titel> lyrics“ —
-  immer Google, unabhängig vom Standarddienst der Lupe im Player-Kopf. Vor dem
+  immer Google, unabhängig vom Standarddienst der Liedsuche im Player. Vor dem
   ersten Mal einmaliger Hinweis (`settings.lyricsSearchNoticeShown`).
 - **„Liedtext von LRCLIB laden“** fragt die freie Liedtext-Datenbank
   [LRCLIB](https://lrclib.net) direkt aus dem Browser ab
@@ -807,6 +807,9 @@ lassen sich nur manuell im Browser prüfen.
 
 ## Mitsingen und aufnehmen zugleich
 
+Der Knopf „Mitsingen“ im REC-Reiter startet Song und Aufnahme zusammen
+(`startSingAlong()`); beide enden mit dem Song oder mit „Stopp“.
+
 REC (im Player unter „Loops") und die Wiedergabe laufen unabhängig
 nebeneinander: Der Song kann weiterlaufen, während man sich dazu aufnimmt.
 Wie gut das klingt, entscheidet allerdings das Betriebssystem, nicht die App.
@@ -1053,10 +1056,30 @@ Akzent-Variablen (`--accent`, `--accent-foreground`, `--accent-ink`,
 Serious-Regeln stehen gesammelt am Ende des `<style>`-Blocks in `index.html`
 und beginnen mit `:root[data-design="serious"]`; Konfetti ändert sich dadurch
 nicht. Nur für Serious gedachtes Markup (Titel über der Suche, Beschriftung am
-Import-Knopf, Mini-Player, Chevron im Lyrics-Fuß) ist in Konfetti per CSS
+Import-Knopf, Mini-Player) ist in Konfetti per CSS
 ausgeblendet. Die Setlisten-Zeile hängt `applyDesign()` bei Serious in den
 farbigen Player-Kopf um; `--sc-voice` (Farbe der gewählten Stimme) setzt
 `updateSeriousVoiceColor()`.
+
+## Bedienung: Meldungen, Zurück, Leisten
+
+- **Meldungen** (`banner()`): Fehler bleiben oben stehen, bis man sie schließt.
+  Kurze Bestätigungen erscheinen unten in `#toasts` und verschwinden nach 3 s,
+  mit Knopf („Rückgängig“) nach 8 s. `placeToasts()` hält sie über Leisten und
+  Plus-Knopf.
+- **Zurück-Taste:** Ein offenes Fenster oder Menü schließt zuerst
+  (`watchBackKey()`, `CloseWatcher`; ohne diese Schnittstelle fängt der
+  `popstate`-Handler den Schritt ab). Was „zurück“ in einem Fenster heißt, sagt
+  `openModal(…, { onBack })`.
+- **Setliste:** Änderungen werden beim Verlassen gespeichert
+  (`saveDraftOnLeave()`), die Meldung bietet „Rückgängig“ an.
+- **Laufende Aufnahme:** Außerhalb der Aufnahme-Ansicht zeigt `#rec-bar` die
+  Dauer und führt zurück (`updateRecBar()`).
+- **Bedienleiste im Player:** Ein Pfeil klappt sie auf eine Zeile ein und auf.
+  Auf niedrigen Bildschirmen ist sie im Lyrics-Reiter von selbst eingeklappt,
+  bei „Serious“ immer (`updateFooterCompact()`).
+- **Menü des Songs:** online suchen, umbenennen, exportieren, löschen
+  (`openSongMenu()`).
 
 ## Wichtige Regel für Änderungen
 

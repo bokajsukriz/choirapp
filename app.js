@@ -190,17 +190,42 @@ const MY_VOICE_CHOICES = ['SOP', 'ALT', 'TEN', 'BASS', 'LEAD'];
    BANNER — Meldungen und Sicherheitsabfragen (es gibt bewusst kein alert())
    ========================================================================== */
 
-const bannersHost = $('#banners');
+const bannersHost = $('#banners');   // oben: Fehler und alles, was stehen bleibt
+const toastsHost  = $('#toasts');    // unten: kurze Meldungen, die von selbst gehen
+
+/** Setzt die Meldungen unten knapp über das, was dort gerade steht (Navigation,
+ *  Bedienleiste, +-Knopf, Bildschirmtastatur), damit nichts verdeckt wird. */
+function placeToasts() {
+  if (!toastsHost.childElementCount) return;
+  const covered = modalStack.length > 0;
+  const shown = (sel) => {
+    const node = covered ? null : $(sel);
+    const r = node?.getBoundingClientRect();
+    return r && r.height && r.top < window.innerHeight ? r : null;
+  };
+  const vv = window.visualViewport;
+  let top = vv ? vv.offsetTop + vv.height : window.innerHeight;
+  for (const sel of ['#nav', '#mini-player', '#rec-bar', '#player-foot']) top = Math.min(top, shown(sel)?.top ?? top);
+  const fab = [...$$('.fab-add')].map((b) => (covered ? null : b.getBoundingClientRect())).find((r) => r?.height);
+  const beside = fab ? window.innerWidth - fab.left + 8 : 0;
+  if (fab && window.innerWidth - beside < 290) top = Math.min(top, fab.top);
+  toastsHost.style.bottom = `${Math.max(8, Math.round(window.innerHeight - top + 12))}px`;
+  toastsHost.style.right = fab && window.innerWidth - beside >= 290 ? `${Math.round(beside)}px` : '';
+}
+window.addEventListener('resize', () => placeToasts());
 
 /**
  * Zeigt einen Meldungsbanner.
  * @param {string} text     Text auf Deutsch, verständlich formuliert
  * @param {object} [opts]   { kind:'info'|'error'|'ok', action:{label,onClick},
  *                            timeout:ms|0 (0 = bleibt stehen) }
+ *                          Fehler und bleibende Meldungen stehen oben, alle
+ *                          anderen kurz unten.
  * @returns {() => void}    Funktion zum Schließen
  */
 function banner(text, opts = {}) {
-  const { kind = 'info', action = null, timeout = kind === 'error' ? 0 : 5000 } = opts;
+  const { kind = 'info', action = null } = opts;
+  const { timeout = kind === 'error' ? 0 : action ? 8000 : kind === 'ok' ? 3000 : 5000 } = opts;
 
   // Eine Meldung ohne Text ist nur eine leere Box mit Schließen-Kreuz — nie
   // gewollt und schon einmal ein echter Fehler gewesen (versehentlich
@@ -240,7 +265,9 @@ function banner(text, opts = {}) {
     node.remove();
   }
 
-  bannersHost.append(node);
+  const brief = kind !== 'error' && timeout > 0;
+  (brief ? toastsHost : bannersHost).append(node);
+  if (brief) placeToasts();
   if (timeout > 0) timer = setTimeout(close, timeout);
   return close;
 }
@@ -476,7 +503,7 @@ document.addEventListener('keydown', onModalKeydown);
  * an die Stelle zurück, von der man kam. Stapelfähig, weil confirmDialog()
  * auch aus einem offenen #sheet heraus aufgerufen wird.
  */
-function openModal(layer, { initialFocus, onEscape } = {}) {
+function openModal(layer, { initialFocus, onEscape, onBack = onEscape } = {}) {
   // Schon offen (z.B. doppelter Aufruf) — nicht erneut auf den Stapel legen.
   if (modalStack.some((m) => m.layer === layer)) { (initialFocus || focusableIn(layer)[0])?.focus(); return; }
   const restore = document.activeElement;
@@ -484,13 +511,37 @@ function openModal(layer, { initialFocus, onEscape } = {}) {
   if (supportsInert) {
     for (const child of document.body.children) {
       if (child === layer || child.hidden || child.inert) continue;
+      // Meldungen liegen über Auswahlblättern und Vollbild-Ebenen: ihr × muss
+      // treffen, nicht das, was gerade darunter liegt.
+      if (child === bannersHost || child === toastsHost) continue;
       child.inert = true;
       inertedSiblings.push(child);
     }
   }
-  modalStack.push({ layer, restore, inertedSiblings, onEscape: onEscape || (() => {}) });
+  modalStack.push({ layer, restore, inertedSiblings, onEscape: onEscape || (() => {}), onBack: onBack || (() => {}) });
   if (modalStack.length === 1) document.body.style.overflow = 'hidden';
+  watchBackKey();
   (initialFocus || focusableIn(layer)[0])?.focus();
+}
+
+/**
+ * Zurück-Taste und -Geste schließen zuerst die oberste Ebene (Dialog, Menü),
+ * statt dahinter die Seite zu wechseln. Chrome und seine Verwandten melden die
+ * Taste über CloseWatcher, ganz ohne Eintrag im Verlauf; für alle anderen
+ * fängt der popstate-Zweig weiter unten das Zurück ab. Ein Wächter genügt:
+ * Er meldet sich einmal und wird neu gestellt, solange noch etwas offen ist.
+ */
+let backWatcher = null;
+function watchBackKey() {
+  if (!('CloseWatcher' in window)) return;
+  if (!modalStack.length) { backWatcher?.destroy(); backWatcher = null; return; }
+  if (backWatcher) return;
+  backWatcher = new CloseWatcher();
+  backWatcher.onclose = () => {
+    backWatcher = null;
+    modalStack.at(-1)?.onBack();
+    watchBackKey();
+  };
 }
 
 function closeModal(layer) {
@@ -499,6 +550,7 @@ function closeModal(layer) {
   const [entry] = modalStack.splice(idx, 1);
   for (const el of entry.inertedSiblings) el.inert = false;
   if (!modalStack.length) document.body.style.overflow = '';
+  watchBackKey();
   if (entry.restore && document.body.contains(entry.restore)) entry.restore.focus?.();
 }
 
@@ -830,6 +882,8 @@ function placeFabMenu(btn, backdrop) {
 
   const below = menu.offsetHeight > r.top - gap - edge;
   menu.classList.toggle('fab-menu--below', below);
+  // Nur die +-Menüs drehen die Reihenfolge; sonst bleibt „Löschen" unten.
+  menu.classList.toggle('fab-menu--reverse', below && openFabMenu?.backdrop === backdrop);
   menu.style.top    = below ? `${Math.round(r.bottom + gap)}px` : 'auto';
   menu.style.bottom = below ? 'auto' : `${Math.round(window.innerHeight - r.top + gap)}px`;
   menu.style.transformOrigin = `${Math.round(centerX - left)}px ${below ? '0%' : '100%'}`;
@@ -1329,7 +1383,7 @@ const DEFAULT_SETTINGS = {
   compatWarningsShown: [],    // welche Tages-Schwellen (0/3/7/30) den Hinweis schon gezeigt bekamen
   placeholderHintDismissed: false, // Erklärung zu Platzhalter-Songs im Player weggeklickt — nicht erneut zeigen
   presentTheme: 'dark',       // 'dark' (weiß auf schwarz) | 'light' (schwarz auf weiß) — Textanzeige für andere
-  songSearchService: 'youtube', // Standarddienst fürs Lupen-Symbol im Player (siehe SONG_SEARCH_SERVICES)
+  songSearchService: 'youtube', // Standarddienst für „Online suchen“ im Menü des Songs (siehe SONG_SEARCH_SERVICES)
   songSearchNoticeShown: false, // einmaliger Hinweis vor der allerersten externen Liedsuche schon gezeigt? (AP-04)
   lyricsSearchNoticeShown: false, // dasselbe für die Liedtext-Suche im Lyrics-Reiter (immer Google)
   lrclibNoticeShown: false, // einmaliger Hinweis vor dem ersten Liedtext-Abruf bei LRCLIB
@@ -2404,6 +2458,8 @@ function showTab(name) {
 
   VIEWS[name].render?.();
   updateMiniPlayer();
+  updateRecBar();
+  placeToasts();
 }
 
 /**
@@ -2516,6 +2572,7 @@ function applyRoute({ fromPop = false } = {}) {
   if (openPlaylist) closePlaylistView();
   showTab(VIEWS[name] ? name : 'songs');
 }
+window.addEventListener('popstate', () => requestAnimationFrame(placeToasts));
 
 $('#nav').addEventListener('click', (e) => {
   const btn = e.target.closest('.nav-btn');
@@ -2540,6 +2597,11 @@ window.addEventListener('popstate', () => {
   // Eigener Rücksprung beim Schließen eines Tools bzw. beim Abgleich der
   // Tool-Ebenen (siehe popToolHistory/syncToolHistory).
   if (skipPops) { skipPops--; if (!skipPops) clearTimeout(skipPopsTimer); syncToolHistory(); return; }
+  // Zurück bei offenem Dialog oder Menü: nur diese Ebene schließen und wieder
+  // auf den Eintrag vor, der eben verlassen wurde (Browser ohne CloseWatcher).
+  // Der Text-Editor hat einen eigenen Eintrag und folgt gleich danach.
+  const topModal = modalStack.at(-1);
+  if (topModal && topModal.layer !== mdEditorLayer) { goToolHistory(1); topModal.onBack(); return; }
   // Zurück-Geste bei offenem Text-Editor: wie ✕ (Rückfrage bei Änderungen).
   if (closeMarkdownEditorFromHistory()) return;
   // Zurück-Geste/-Taste bei offenem Tool: nur das Tool schließen.
@@ -2623,21 +2685,21 @@ async function recSongIdSet() {
  * die übrigen picken nur mit einem Farbrand dahinter hervor.
  */
 function renderVoicePills(tracks) {
-  const host = el('div', { class: 'voice-pills' });
   const sorted = (tracks || []).slice()
     .sort((a, b) => VOICE_ORDER.indexOf(a.voice) - VOICE_ORDER.indexOf(b.voice));
+  const fullName = (t) => (t.voice === 'OTHER' ? t.label : voiceName(t.voice));
+  // Ein Bild für den ganzen Stapel: Screenreader lesen „Sopran, Alt, Tenor“
+  // statt aneinandergehängter Kürzel.
+  const host = el('div', { class: 'voice-pills', ...(sorted.length ? { role: 'img', 'aria-label': sorted.map(fullName).join(', ') } : {}) });
 
   // Von hinten nach vorne gestapelt: die rechteste Pille liegt obenauf und
   // bleibt lesbar, die davor liegenden picken nur mit einem Farbrand hervor.
   sorted.forEach((t, i) => {
-    const full = t.voice === 'OTHER' ? t.label : voiceName(t.voice);
+    const full = fullName(t);
     const chip = el('span', {
       class: 'voice-chip',
       title: full,
-      // role=img, damit Screenreader den vollen Namen statt des Kürzels lesen
-      // (aria-label an einem generischen <span> wird oft ignoriert).
-      role: 'img',
-      'aria-label': full,
+      'aria-hidden': 'true',
       style: `background:${VOICE_COLOR[t.voice] || VOICE_COLOR.OTHER}; z-index:${i + 1}`,
       text: t.voice === 'OTHER' ? (full || '?').slice(0, 4).toUpperCase() : (VOICE_ICON[t.voice] || full.slice(0, 4).toUpperCase()),
     });
@@ -3129,7 +3191,14 @@ async function renameSong(song) {
     if (key !== song.key) store.delete(song.key);
   });
   dropSongCache();
-  if (playerSong?.id === song.id) playerSong = renamed;
+  if (playerSong?.id === song.id) {
+    playerSong = renamed;
+    $('#player-title').textContent = displayTitle(renamed);
+    // Adresse und die offenen Listen tragen noch die alte Kennung.
+    if (location.hash === `#song/${song.id}`) history.replaceState(history.state, '', `#song/${id}`);
+    for (const record of [...songLoops, ...songRecordings]) { record.songId = id; record.songTitle = title; }
+    updateMiniPlayer();
+  }
   playQueue = null;
   await renderStorageManager();
   await renderSongs();
@@ -3696,7 +3765,7 @@ function renderPresentThemePicker() {
   }
 }
 
-/** Dienste fürs Lupen-Symbol im Player (siehe openSongSearch).
+/** Dienste für „Online suchen“ im Menü des Songs (siehe openSongSearch).
  *
  *  Warum je System eine eigene Adresse? Aus einer installierten PWA heraus
  *  prüft weder iOS noch Android bei einem gewöhnlichen https-Link, ob eine
@@ -3885,9 +3954,9 @@ function openAppOrWeb({ web, iosApp, androidApp, androidPackage }) {
   openExternalLink(web);
 }
 
-/** Sucht den geöffneten Song bei einem Dienst — kurzer Tipp auf die Lupe
- *  nutzt den Standarddienst (Einstellungen), langes Halten fragt einmalig
- *  nach einem anderen (siehe Pointer-Handler bei btn-song-search). Titel
+/** Sucht den geöffneten Song bei einem Dienst — „Online suchen“ im Menü des
+ *  Songs nutzt den Standarddienst (Einstellungen), langes Halten auf den
+ *  Menü-Knopf fragt einmalig nach einem anderen (siehe Pointer-Handler bei btn-song-search). Titel
  *  und, falls bekannt, Interpret (siehe song.artist) bilden die Suchanfrage.
  *
  *  Vor der allerersten externen Suche überhaupt ein einmaliger, aktiver
@@ -3942,8 +4011,8 @@ async function openSongSearch(serviceId) {
 
 /**
  * Liedtext-Suche im Lyrics-Reiter: öffnet Google mit „<Interpret> <Titel> lyrics“,
- * unabhängig vom Standarddienst der Lupe oben (der sucht nach dem Song, nicht
- * nach dem Text). Wie die Lupe nur auf aktives Antippen, und vor dem allerersten
+ * unabhängig vom Standarddienst der Liedsuche oben (der sucht nach dem Song, nicht
+ * nach dem Text). Wie die Liedsuche nur auf aktives Antippen, und vor dem allerersten
  * Mal mit demselben einmaligen Hinweis, dass der Titel an Google geht.
  */
 async function openLyricsSearch() {
@@ -11711,23 +11780,39 @@ $('#mini-player-open').addEventListener('click', () => showView('player'));
 $('#mini-player-play').addEventListener('click', () => $('#btn-play').click());
 
 /**
- * Lyrics-Reiter in Serious: der Fuß schrumpft auf eine Zeile (Play, Zeitleiste,
- * Chevron). Der Chevron klappt die volle Steuerung auf und wieder zu; beim
- * Reiterwechsel gilt wieder der volle Fuß. Der Zustand wird nicht gespeichert.
+ * Bedienleiste auf eine Zeile einklappen (Play, Zeitleiste, Pfeil) und wieder
+ * aufklappen. Von selbst eingeklappt ist sie, wo sonst kaum Inhalt zu sehen
+ * wäre: im Lyrics-Reiter bei Serious immer, bei Konfetti nur auf niedrigen
+ * Bildschirmen (kleines Handy, Querformat); bei Serious dort in jedem Reiter.
+ * Konfetti zeigt den Pfeil überall, Serious nur, wo von selbst eingeklappt
+ * wird. Was man antippt, gilt für Lyrics und die übrigen Reiter getrennt, bis
+ * die App neu startet; in Serious bis zum Reiterwechsel.
  */
-let footExpanded = false;
+const footChoice = { lyrics: null, other: null };   // true = offen, false = zu, null = von selbst
+let footTab = '';
+const lowScreen = window.matchMedia('(max-height: 640px)');
 function updateFooterCompact() {
   const foot = document.getElementById('player-foot');
   const btn = document.getElementById('btn-foot-expand');
   if (!foot || !btn) return;
-  const onLyrics = isSeriousDesign() && $('#tab-btn-lyrics').getAttribute('aria-selected') === 'true';
-  if (!onLyrics) footExpanded = false;
-  btn.hidden = !onLyrics;
-  foot.classList.toggle('player-foot--compact', onLyrics && !footExpanded);
-  btn.setAttribute('aria-expanded', String(onLyrics && footExpanded));
-  btn.setAttribute('aria-label', t(footExpanded ? 'player.footCollapseAria' : 'player.footExpandAria'));
+  const serious = isSeriousDesign();
+  const tab = $('#player-tabs [aria-selected="true"]')?.id || '';
+  if (serious && tab !== footTab) footChoice.lyrics = footChoice.other = null;
+  footTab = tab;
+  const where = tab === 'tab-btn-lyrics' ? 'lyrics' : 'other';
+  const auto = serious ? where === 'lyrics' || lowScreen.matches : where === 'lyrics' && lowScreen.matches;
+  btn.hidden = serious && !auto;
+  const compact = !btn.hidden && !(footChoice[where] ?? !auto);
+  foot.classList.toggle('player-foot--compact', compact);
+  btn.setAttribute('aria-expanded', String(!compact));
+  btn.setAttribute('aria-label', t(compact ? 'player.footExpandAria' : 'player.footCollapseAria'));
+  placeToasts();
 }
-$('#btn-foot-expand').addEventListener('click', () => { footExpanded = !footExpanded; updateFooterCompact(); });
+lowScreen.addEventListener('change', updateFooterCompact);
+$('#btn-foot-expand').addEventListener('click', () => {
+  footChoice[footTab === 'tab-btn-lyrics' ? 'lyrics' : 'other'] = $('#player-foot').classList.contains('player-foot--compact');
+  updateFooterCompact();
+});
 
 /**
  * Platzhalter-Song ohne Aufnahme: die Transportleiste bleibt sichtbar statt
@@ -11821,7 +11906,7 @@ async function openPlayer(songId) {
   if (recHost === 'player') recStartGeneration++;
   const token = ++openPlayerToken;
   // Während der neue Datensatz noch aus IndexedDB kommt, gehört playerSong
-  // weiterhin zum vorigen Titel. Die Lupe kurz sperren, statt eine Suche mit
+  // weiterhin zum vorigen Titel. Das Menü kurz sperren, statt eine Suche mit
   // diesem veralteten Zustand zuzulassen.
   $('#btn-song-search').disabled = true;
   let song;
@@ -12522,12 +12607,11 @@ $('#voice-select').addEventListener('change', (e) => {
   if (track) selectTrack(track, true);
 });
 
-/** Lupe oben rechts im Player: kurzer Tipp sucht beim Standarddienst
- *  (Einstellungen → Make it yours!), langes Halten (500ms) fragt einmalig
- *  nach einem anderen Dienst, ohne den Standard zu ändern. Pointer- statt
- *  Klick-Events, damit sich Maus und Touch gleich verhalten; der Klick nach
- *  einem ausgelösten langen Halten wird unterdrückt, sonst öffnete sich
- *  hinterher zusätzlich noch der Standarddienst. */
+/** Menü oben rechts im Player (online suchen, umbenennen, exportieren,
+ *  löschen). Langes Halten (500 ms) sucht einmalig bei einem anderen Dienst,
+ *  ohne den Standard zu ändern. Pointer- statt Klick-Events, damit sich Maus
+ *  und Touch gleich verhalten; der Klick nach einem ausgelösten langen Halten
+ *  wird unterdrückt, sonst öffnete sich hinterher zusätzlich noch das Menü. */
 let songSearchLongPressTimer = null;
 let songSearchLongPressFired = false;
 
@@ -12571,8 +12655,28 @@ $('#btn-song-search').addEventListener('contextmenu', (e) => {
 });
 $('#btn-song-search').addEventListener('click', () => {
   if (songSearchLongPressFired) { songSearchLongPressFired = false; return; }
-  openSongSearch(settings.songSearchService);
+  openSongMenu();
 });
+
+async function openSongMenu() {
+  const song = playerSong;
+  if (!song) return;
+  const btn = $('#btn-song-search');
+  const action = await floatingMenu(btn, [
+    { value: 'search', label: t('player.songMenuSearch'), icon: ICON_SEARCH },
+    { value: 'rename', label: t('settings.data.renameSongAction'), icon: ICON_EDIT },
+    { value: 'export', label: t('common.export'), icon: ICON_EXPORT },
+    { value: 'delete', label: t('common.delete'), icon: ICON_DELETE, danger: true },
+  ]);
+  if (!action || playerSong !== song) return;
+  if (action === 'search') openSongSearch(settings.songSearchService);
+  else if (action === 'rename') await renameSong(song);
+  else if (action === 'export') await exportSong(song, btn);
+  else if (action === 'delete') {
+    await deleteSong(song);
+    if (!playerSong && currentView === 'player') navigate('#songs', { replace: true });
+  }
+}
 
 $('#rate-select').addEventListener('change', (e) => {
   const rate = Number(e.target.value);
@@ -12721,9 +12825,7 @@ function updateLoopUI() {
   const on = fly && loopOn;
   $('#btn-loop-toggle').disabled = !r;
   $('#btn-loop-save').disabled = !r;
-  $('#btn-loop-toggle').setAttribute('aria-pressed', on ? 'true' : 'false');
   $('#btn-loop-toggle').setAttribute('aria-checked', on ? 'true' : 'false');
-  $('#btn-loop-toggle').setAttribute('aria-label', t(on ? 'player.loopOffAria' : 'player.loopOnAria'));
   $('#btn-loop-a').setAttribute('aria-pressed', fly && loopA !== null ? 'true' : 'false');
   $('#btn-loop-b').setAttribute('aria-pressed', fly && loopB !== null ? 'true' : 'false');
   // Zeiten in den Start/Ende-Knöpfen (nur Serious zeigt sie, siehe .loop-time).
@@ -12731,13 +12833,8 @@ function updateLoopUI() {
   $('#loop-time-b').textContent = fly && loopB !== null ? fmtTime(loopB) : '–';
 
   const info = $('#loop-info');
-  if (!fly) {
-    info.textContent = t('player.loopHintBoth');
-  } else if (!r) {
-    info.textContent = t(loopA === null && loopB === null
-      ? 'player.loopHintBoth'
-      : 'player.loopHintSecond');
-  } else {
+  info.hidden = !r;
+  if (r) {
     info.textContent = t('player.loopRange')
       .replace('{start}', fmtTime(r.start))
       .replace('{end}', fmtTime(r.end))
@@ -12871,6 +12968,7 @@ function hamburgerIcon() {
   return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>';
 }
 
+const ICON_SEARCH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>';
 const ICON_STOP = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
 const ICON_EDIT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16z"/><path d="M14 6l4 4"/></svg>';
 const ICON_DELETE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>';
@@ -12880,6 +12978,51 @@ const ICON_DELETE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" 
 // Herunterladen" stecken; dieses Icon steht nur für den Menüeintrag selbst.
 const ICON_EXPORT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3h7v7"/><path d="M21 3l-9 9"/><path d="M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg>';
 
+const LOOP_STEP_S = 0.5;
+
+/** Neue Grenze eines Loops nach einem Schritt: bleibt im Song und lässt
+ *  zwischen Start und Ende mindestens einen Schritt stehen. */
+function steppedLoop({ start, end }, edge, delta, duration = Infinity) {
+  if (edge === 'start') return { start: Math.max(0, Math.min(start + delta, end - LOOP_STEP_S)), end };
+  return { start, end: Math.max(start + LOOP_STEP_S, Math.min(end + delta, Math.max(duration, end))) };
+}
+
+/** Name, Start und Ende eines gespeicherten Loops ändern; null = abgebrochen. */
+function loopEditDialog(loop) {
+  return new Promise((resolve) => {
+    let range = { start: loop.start, end: loop.end };
+    const duration = Audio.duration || Infinity;
+    const done = (value) => { closeModal(layer); layer.remove(); resolve(value); };
+    const input = el('input', { type: 'text', value: loop.name, 'aria-label': t('loops.nameLabel') });
+    const save = () => done({ name: input.value.trim() || loop.name, ...range });
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); save(); } });
+    const fmt = (s) => `${Math.floor(s / 60)}:${fmtDecimal(Math.floor((s % 60) * 10) / 10, 1).padStart(4, '0')}`;
+    const outputs = {};
+    const row = (edge, label) => {
+      outputs[edge] = el('output', { class: 'loop-step-value', text: fmt(range[edge]) });
+      const step = (dir) => el('button', {
+        class: 'btn', type: 'button', text: dir < 0 ? '−½ s' : '+½ s',
+        'aria-label': t(dir < 0 ? 'loops.stepBackAria' : 'loops.stepForwardAria').replace('{edge}', label),
+        onclick: () => {
+          range = steppedLoop(range, edge, dir * LOOP_STEP_S, duration);
+          for (const key of ['start', 'end']) outputs[key].textContent = fmt(range[key]);
+        },
+      });
+      return el('div', { class: 'loop-step', role: 'group', 'aria-label': label },
+        el('strong', { text: label }), step(-1), outputs[edge], step(1));
+    };
+    const box = el('div', { class: 'dialog' },
+      el('h2', { text: t('loops.editTitle') }), input,
+      row('start', t('player.loopStart')), row('end', t('player.loopEnd')),
+      el('div', { class: 'dialog-actions' },
+        el('button', { class: 'btn', type: 'button', text: t('common.cancel'), onclick: () => done(null) }),
+        el('button', { class: 'btn btn--primary', type: 'button', text: t('common.save'), onclick: save })));
+    const layer = el('div', { class: 'overlay' }, box);
+    layer.addEventListener('click', (e) => { if (e.target === layer) done(null); });
+    mountModal(layer, { onEscape: () => done(null), initialFocus: input });
+  });
+}
+
 function renderLoopList() {
   const host = $('#loop-list');
   host.textContent = '';
@@ -12888,7 +13031,7 @@ function renderLoopList() {
   if (!songLoops.length) return;
 
   for (const loop of songLoops) {
-    const go = el('div', { class: 'go' },
+    const go = el('button', { class: 'go', type: 'button', 'aria-pressed': activeLoopId === loop.id ? 'true' : 'false' },
       el('strong', { text: loop.name }),
       el('span', { text: `${fmtTime(loop.start)} – ${fmtTime(loop.end)}` }));
 
@@ -12904,6 +13047,7 @@ function renderLoopList() {
       updateSeekUI(audioSeek(loop.start));
       updateLoopUI();
       renderLoopList();
+      restoreLostFocus($('#loop-list [data-active="true"] .go'));
     });
 
     const active = activeLoopId === loop.id;
@@ -12932,11 +13076,14 @@ function renderLoopList() {
         { value: 'delete', label: t('common.delete'), icon: ICON_DELETE, danger: true },
       ]);
       if (action === 'rename') {
-        const name = await promptDialog({ title: t('loops.renameTitle'), value: loop.name });
-        if (name === null) return;
-        loop.name = name.trim() || loop.name;
+        const edited = await loopEditDialog(loop);
+        if (!edited) return;
+        Object.assign(loop, edited);
         await DB.metaPut(loop);
-        renderLoopList();
+        // Läuft er gerade, gelten die neuen Grenzen sofort.
+        if (activeLoopId === loop.id) { loopA = loop.start; loopB = loop.end; applyLoop(); updateLoopUI(); }
+        await loadSongLoops();
+        restoreLostFocus($('#loop-list .loop-item button') || $('#tab-btn-loops'));
       } else if (action === 'delete') {
         const ok = await confirmDialog({
           title: t('loops.deleteTitle'), text: t('common.willBeRemoved').replace('{name}', loop.name),
@@ -13351,6 +13498,7 @@ function recElapsedSec() {
 
 function updateRecTimer() {
   rn('timer').textContent = fmtTime(recElapsedSec());
+  updateRecBar();
 }
 
 // Laufender Vorlauf (3-2-1 vor dem Start) — { cancel } oder null.
@@ -13393,7 +13541,22 @@ const recPauseSupported = () => !!(window.MediaRecorder && typeof MediaRecorder.
  * recording | paused) samt der Beschriftungen im Dock. Läuft die Aufnahme
  * gerade im Player (recHost 'player'), zeigt der Recorder „Bereit".
  */
+/** Roter Balken über der Navigation, solange im Player aufgenommen wird, man
+ *  aber woanders ist: sonst liefe das Mikrofon unbemerkt weiter. */
+function updateRecBar() {
+  const on = recHost === 'player' && !!recMediaRecorder && recMediaRecorder.state !== 'inactive'
+    && (currentView !== 'player' || importOpen || recorderOpen || lightshowOpen);
+  const bar = $('#rec-bar');
+  if (on) $('#rec-bar-text').textContent = t('rec.barRunning').replace('{time}', fmtTime(recElapsedSec()));
+  if (bar.hidden === !on) return;
+  bar.hidden = !on;
+  document.body.classList.toggle('has-rec-bar', on);
+  placeToasts();
+}
+$('#rec-bar').addEventListener('click', () => { showView('player'); setPlayerTab('rec'); });
+
 function setRecorderState() {
+  updateRecBar();
   for (const host of ['player', 'recorder']) {
     const view = rnOf(host, 'host');
     if (!view) continue;
@@ -13742,7 +13905,20 @@ function watchMicTrack(stream, recorder, session) {
   track.addEventListener('ended', () => interruptRecording(recorder, session));
 }
 
-async function startRecording() {
+/**
+ * „Mitsingen": Lied und Aufnahme starten zusammen. Erst wird das Mikrofon
+ * geöffnet (die Frage danach käme sonst mitten ins Lied), dann spielt der Song
+ * los und unmittelbar danach beginnt die Aufnahme.
+ */
+async function startSingAlong() {
+  if (recorderBusy()) { banner(t('msg.recAlreadyRunning'), { kind: 'error' }); return; }
+  recHost = 'player';
+  await endRecordingPreview();
+  await startRecording({ withSong: true });
+}
+$('#btn-rec-sing').addEventListener('click', startSingAlong);
+
+async function startRecording({ withSong = false } = {}) {
   // Im Player braucht es einen offenen Song; im allgemeinen Recorder ist noch
   // keiner ausgewählt — der Song wird erst beim Speichern zugeordnet.
   if ((recHost === 'player' && !playerSong) || pendingTake || recStarting) return;
@@ -13849,6 +14025,20 @@ async function startRecording() {
       if (recMediaRecorder === recorder) { recChunks = []; teardownRecording(); }
       return;
     }
+  }
+
+  if (withSong) {
+    const recorder = recMediaRecorder;
+    recStarting = true;
+    const playing = Audio.playing || await audioPlay();
+    recStarting = false;
+    setPlayIcon(Audio.playing);
+    if (!playing || !stillCurrent() || recMediaRecorder !== recorder) {
+      recSession.failed = true;
+      if (recMediaRecorder === recorder) { recChunks = []; teardownRecording(); }
+      return;
+    }
+    recSession.stopSong = true;
   }
 
   recStartedAt = Date.now();
@@ -14202,6 +14392,8 @@ async function onRecordingStopped() {
   const session = this?.__recSession;
   if (session?.failed || session?.done) return;
   if (session) { session.done = true; session.clearMicHint?.(); }
+  // Zusammen gestartet, zusammen angehalten.
+  if (session?.stopSong && Audio.playing && !audioPreview) { audioPause(); setPlayIcon(false); }
   const interrupted = !!session?.interrupted, draft = session?.draft || null;
   const duration = session?.elapsed ?? recElapsedSec();
   const mimeType = recMimeType || recChunks[0]?.type || 'audio/webm';
@@ -20154,6 +20346,7 @@ function openDraft(playlist, isNew) {
   plDirty = isNew;
   openPlaylist = plDraft;
   $('#playlist-view').hidden = false;
+  placeToasts();
   $('#pl-search').value = '';
   if (location.hash !== `#playlist/${plDraft.id}`) {
     history.pushState({}, '', `#playlist/${plDraft.id}`);
@@ -20167,11 +20360,11 @@ function markDirty() {
 }
 
 function updateDraftButtons() {
-  $('#pl-dirty').hidden = !plDirty;
   $('#btn-pl-save').disabled = !plDirty;
 }
 
 async function openPlaylistView(id) {
+  closeDraftToast?.();   // sonst nähme „Rückgängig" weg, woran gleich weitergearbeitet wird
   // Ein Entwurf, der noch nicht gespeichert ist, bleibt beim Zurückkehren offen.
   if (plDraft && plDraft.id === id) {
     openPlaylist = plDraft;
@@ -20191,6 +20384,35 @@ async function openPlaylistView(id) {
 function closePlaylistView() {
   $('#playlist-view').hidden = true;
   openPlaylist = null;
+  if (plDirty && plDraft) saveDraftOnLeave();
+}
+
+/** Beim Verlassen wird gespeichert statt gefragt; die Meldung nimmt es zurück. */
+let closeDraftToast = null;
+function saveDraftOnLeave() {
+  const draft = plDraft, before = plSaved;
+  plDirty = false;
+  savePlaylist(draft).then(async () => {
+    if (plDraft === draft && openPlaylist !== draft) plDraft = null;
+    await renderPlaylists();
+    closeDraftToast?.();
+    closeDraftToast = banner(t('playlists.saved'), {
+      kind: 'ok', action: { label: t('common.undo'), onClick: () => undoDraftSave(draft, before) },
+    });
+  }).catch((err) => {
+    if (plDraft === draft) plDirty = true;
+    bannerError(t('playlists.saveFailed'), 'PLAYLIST-SAVE', err);
+  });
+}
+
+async function undoDraftSave(draft, before) {
+  if (!before) await DB.metaDelete(draft.key);
+  else {
+    // Der Stern kann sich inzwischen geändert haben — nur den Inhalt zurücknehmen.
+    const now = await DB.metaGet(draft.key).catch(() => null);
+    await savePlaylist({ ...before, favorite: now?.favorite ?? before.favorite });
+  }
+  await renderPlaylists();
 }
 
 $('#btn-pl-save').addEventListener('click', async () => {
@@ -20202,28 +20424,6 @@ $('#btn-pl-save').addEventListener('click', async () => {
   await renderPlaylists();
   banner(t('playlists.saved'), { kind: 'ok' });
 });
-
-/** Vor dem Verlassen nachfragen, wenn etwas offen ist. */
-async function confirmLeaveDraft() {
-  if (!plDirty || !plDraft) return true;
-  const choice = await choiceDialog({
-    title: t('playlists.unsavedTitle'),
-    text: t('playlists.unsavedText').replace('{name}', plDraft.name),
-    options: [
-      { value: 'save', label: t('common.save'), primary: true },
-      { value: 'drop', label: t('common.discard'), danger: true },
-    ],
-  });
-  if (!choice) return false;
-  if (choice === 'save') {
-    await savePlaylist(plDraft);
-    await renderPlaylists();
-    banner(t('playlists.saved'), { kind: 'ok' });
-  }
-  plDirty = false;
-  plDraft = null;
-  return true;
-}
 
 async function renderPlaylistDetail() {
   const pl = plDraft;
@@ -20426,7 +20626,7 @@ function renderPlaylistCandidates(songs) {
   for (const song of list) {
     const already = inList.has(song.normTitle);
     host.append(el('button', {
-      class: 'list-item', type: 'button', style: already ? 'opacity:.55' : '',
+      class: `list-item${already ? ' is-in' : ''}`, type: 'button', 'aria-pressed': already ? 'true' : 'false',
       onclick: async () => {
         if (already) {
           plDraft.songTitles = plDraft.songTitles
@@ -20438,7 +20638,7 @@ function renderPlaylistCandidates(songs) {
         await renderPlaylistDetail();
       },
     },
-      el('div', { style: 'flex:1; min-width:0' }, el('strong', { text: songLabel(song) })),
+      el('div', { style: 'flex:1; min-width:0' }, el('strong', { text: `${already ? '✓ ' : ''}${songLabel(song)}` })),
       el('span', { class: 'small muted', text: t(already ? 'common.remove' : 'common.add') })));
   }
   if (placeholder) host.append(placeholder);
@@ -20448,9 +20648,7 @@ $('#pl-search').addEventListener('input', async () => {
   renderPlaylistCandidates(await DB.metaByType('song').catch(() => []));
 });
 
-$('#pl-back').addEventListener('click', async () => {
-  if (await confirmLeaveDraft()) history.back();
-});
+$('#pl-back').addEventListener('click', () => history.back());
 
 $('#pl-rename').addEventListener('click', async () => {
   const name = await promptDialog({ title: t('playlists.renameAria'), value: plDraft.name });
@@ -23516,12 +23714,12 @@ function renderBackupAge() {
   const node = $('#backup-age');
   if (days === null) {
     node.textContent = t('settings.data.backupNone');
-    node.style.color = 'var(--warn)';
+    node.style.color = 'var(--warn-fg)';
   } else {
     node.textContent = days === 0
       ? t('settings.data.backupToday')
       : t('settings.data.backupDays').replace('{days}', tPlural(days, 'settings.data.backupDayOne', 'settings.data.backupDayMany'));
-    node.style.color = days > 30 ? 'var(--warn)' : 'var(--muted)';
+    node.style.color = days > 30 ? 'var(--warn-fg)' : 'var(--muted)';
   }
 }
 
@@ -23796,6 +23994,21 @@ function runSelfTests() {
   // Zähler statt Handzählung — wächst automatisch mit jeder neuen Prüfung
   // unten mit, statt eine Summe von Hand nachpflegen zu müssen.
   let checks = 0;
+  // Loop-Grenzen in halben Sekunden: Mindestlänge, Songanfang und -ende halten.
+  for (const [range, edge, delta, duration, want] of [
+    [{ start: 4, end: 9 }, 'start', 0.5, 20, [4.5, 9]],
+    [{ start: 4, end: 9 }, 'end', -0.5, 20, [4, 8.5]],
+    [{ start: 0.2, end: 9 }, 'start', -0.5, 20, [0, 9]],
+    [{ start: 4, end: 19.8 }, 'end', 0.5, 20, [4, 20]],
+    [{ start: 1, end: 1.6 }, 'start', 0.5, 20, [1.1, 1.6]],
+    [{ start: 1, end: 1.6 }, 'end', -0.5, 20, [1, 1.5]],
+  ]) {
+    const got = steppedLoop(range, edge, delta, duration);
+    checks++;
+    if (Math.abs(got.start - want[0]) > 1e-9 || Math.abs(got.end - want[1]) > 1e-9) {
+      failed.push(`steppedLoop ${edge} ${delta}: ${JSON.stringify(got)}`);
+    }
+  }
   const printableFixture = printableToMarkdown('note', 'Notizen', [
     { songTitle: 'Erster Song', text: 'Zeile eins\nZeile zwei' },
     { songTitle: 'Zweiter Song', text: t('notes.another') },
@@ -30167,7 +30380,10 @@ function openOnboarding() {
   applyOnbSlideState(false);
   // Ohne Verzögerung steht die Breite des Streifens noch nicht fest.
   requestAnimationFrame(() => { onbTrack.scrollLeft = 0; });
-  openModal(onbEl, { initialFocus: onbNext, onEscape: () => closeOnboarding() });
+  openModal(onbEl, {
+    initialFocus: onbNext, onEscape: () => closeOnboarding(),
+    onBack: () => (onbIndex > 0 ? onbGoTo(onbIndex - 1) : closeOnboarding()),
+  });
 }
 
 async function closeOnboarding() {
