@@ -78,7 +78,9 @@ befüllt).
 - **Dateien im Ordner:** jede Sicherung ist eine neue Datei
   `chor-app-sicherung-JJJJ-MM-TT-hhmmss.json`; erst wenn sie vollständig
   geschrieben und ihre Größe geprüft ist, räumt `autoBackupRotation()` ältere
-  ab. Es bleiben der neueste Stand und der neueste von einem früheren Tag.
+  ab. Es bleiben der neueste Stand, der neueste von einem früheren Tag und je
+  einer aus einer früheren Woche und einem früheren Monat (über 300 MB nur die
+  ersten beiden), dazu 60 Tage lang der neueste mit mehr RECs als jetzt.
   Gelöscht werden nur Dateien, die diese Installation selbst geschrieben hat
   (`settings.autoBackupFiles`) — so überschreibt nach einem Datenverlust
   keine fast leere neue Sicherung die alte. Leere eigene Dateien (abgebrochener
@@ -100,6 +102,18 @@ befüllt).
   abgeschlossen — neu installiert oder alle Daten weg), fragt
   `startFirstRun()` vor der Ersteinrichtung „Sicherung wiederherstellen“ oder
   „Neu starten“. Eingespielt wird immer zusammenführend (`restoreBackup()`).
+- **Zusammenführen** heißt: Fehlendes kommt dazu, nichts wird ersetzt. Erst
+  Texte, Loops, Setlisten und Einstellungen, dann eigene PDFs und RECs, zuletzt
+  die Songdateien — wird der Speicher voll, fehlt nur neu Importierbares.
+  Doppelt ist ein REC mit gleichem Aufnahmezeitpunkt und gleicher Größe, ein
+  Loop an gleicher Stelle, eine Setliste mit gleichem Namen und gleichen
+  Liedern (sonst „Name (2)“). Einem Song mit Audio werden fehlende Stimmen und
+  Noten ergänzt. Einstellungen gelten auf einem benutzten Gerät nur, wo noch
+  die Voreinstellung steht.
+- **Beschädigtes** kostet nur den einen Eintrag und wird in der Meldung
+  gezählt. Lässt sich beim Sichern eine Datei nicht lesen, entsteht die
+  Sicherung ohne sie und nennt ihren Namen. Eine abgeschnittene Datei wird
+  eingespielt, soweit sie lesbar ist (`repairTruncatedJson()`).
 - **Von Hand sichern** (Einstellungen → Sicherung erstellen, dort wo die
   automatische nicht geht: iOS, Firefox): fester Dateiname
   `chor-app-sicherung.json`, damit wiederholtes Sichern in denselben Ordner
@@ -753,6 +767,8 @@ Playwright:
   geändert, ohne `SW_VERSION` zu erhöhen?
 - `node werkzeug/pruefen.mjs` — startet die App, wertet alle Selbsttests aus,
   startet sie offline neu und öffnet die Tool-Seiten.
+- `node werkzeug/sicherung-test.mjs` — Sicherung hin und zurück mit erfundenen
+  Daten, auch beschädigt und abgeschnitten.
 
 ## Selbsttests
 

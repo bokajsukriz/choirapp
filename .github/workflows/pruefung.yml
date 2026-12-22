@@ -17,3 +17,5 @@ jobs:
         run: npm install -g playwright@1.63.0 && playwright install --with-deps chromium
       - name: App starten und Selbsttests
         run: node werkzeug/pruefen.mjs
+      - name: Sicherung hin und zurück
+        run: node werkzeug/sicherung-test.mjs
