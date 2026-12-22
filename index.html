@@ -6407,6 +6407,15 @@ input[type="checkbox"] {
           <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
         </button>
 
+        <!-- Umzug aller Daten in den dauerhaften Speicher des Browsers (askDataMove), nur Chromium. -->
+        <button class="setting-item setting-item--toggle" id="btn-data-move" type="button" hidden>
+          <span class="setting-main">
+            <span class="setting-label" data-i18n="move.title">Geschützter Speicher</span>
+            <span class="setting-sub" id="data-move-status"></span>
+          </span>
+          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+
         <button class="setting-item setting-item--toggle" id="btn-backup-import" type="button">
           <span class="setting-main">
             <span class="setting-label" data-i18n="settings.data.restoreBtn">Wiederherstellen</span>

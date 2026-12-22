@@ -37,6 +37,9 @@ Alles bleibt auf dem Gerät:
 - **`localStorage`** — Fehlerprotokoll (`bvg-error-log`) und Diagnose-Log
   (`bvg-debug-log`), je bis zu einer festen Anzahl Einträge, dazu Merkhilfe und
   Startprotokoll (siehe „Datenverlust erkennen“).
+- **Geschützter Speicher** (nur Chromium, auf Knopfdruck) — eigener Storage Bucket
+  `chor-daten`; nach dem Umzug liegt `chor-app` dort statt in der
+  Hauptdatenbank, siehe „Datenumzug“.
 - **Schutzkopie** (nur Chromium) — eigener Storage Bucket `chor-kopie` mit der
   Datenbank `chor-app-kopie`, siehe „Schutzkopie“.
 - **Cache Storage** — die App-Shell (`index.html`, alle Skripte, `manifest.json`,
@@ -63,6 +66,18 @@ nicht, sagt `offerDataLossRestore()` beim Start, was fehlt, und bietet das
 Wiederherstellen an. Ein Startprotokoll (`bvg-start-log`, 30 Starts: Zahlen,
 Zusagen des Browsers, Fehlernamen) hängt am kopierten Fehler- und
 Diagnoseprotokoll. „Alle Daten löschen“ entfernt auch beides.
+
+**Datenumzug** (`askDataMove()`, `runRequestedDataMove()`): Auf Knopfdruck in
+den Einstellungen zieht der ganze Bestand in den dauerhaften Bucket
+`chor-daten` um, den Chromium beim Aufräumen auslässt. Er läuft nach einem
+Neustart, bevor etwas anderes schreibt: alles kopieren, jede Datei per
+Prüfsumme vergleichen, dann den Vermerk `dataMove` im Bucket setzen. Erst
+dieser Vermerk entscheidet in `openDataHome()`, dass der Bucket gilt; bis dahin
+ist die Hauptdatenbank gültig und unverändert. Sie wird samt Schutzkopie erst
+gelöscht, wenn die App aus dem Bucket gestartet ist. Während des Umzugs liegen
+die Daten also doppelt. Lässt sich der Bucket später einmal nicht öffnen,
+meldet die App das, statt mit einer leeren Hauptdatenbank weiterzumachen.
+„Alle Daten löschen“ leert den Bucket, behält aber den Vermerk.
 
 **Schutzkopie** (`syncSafetyCopy()`): Chromium räumt bei Platzmangel auf Android
 auch eine als dauerhaft zugesagte Datenbank, einen dauerhaften Storage Bucket

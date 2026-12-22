@@ -1021,28 +1021,30 @@ function isStorageUnavailableError(err) {
   return err?.name === 'StorageUnavailableError';
 }
 
-function openDB() {
-  if (dbPromise) return dbPromise;
+/* Wo die Datenbank liegt: normal in der Hauptdatenbank des Browsers, nach dem
+   Umzug (siehe DATENUMZUG) in einem dauerhaften Storage Bucket. Es gilt der
+   Bucket, sobald darin der Vermerk DATA_MOVE_KEY steht, vorher nie. */
+const DATA_BUCKET   = 'chor-daten';
+const DATA_MOVE_KEY = 'dataMove';           // Datensatz { key, doneAt, files, records }
+const DATA_HOME_KEY = 'bvg-data-home';      // localStorage: 'bucket' nach dem Umzug
+let dataHome = 'main';                      // 'main' | 'bucket'
+let dataBucket = null;                      // festhalten, sonst hängen Transaktionen (siehe safetyCopy)
 
-  // Eigene Referenz statt der Closure-Variable dbPromise: onversionchange
-  // feuert womöglich erst, nachdem ein zwischenzeitlicher Fehlerfall
-  // dbPromise schon durch eine neuere Verbindung ersetzt hat — sonst würde
-  // die alte, längst abgelöste Verbindung die neue fälschlich mit ungültig
-  // machen.
-  const thisOpen = new Promise((resolve, reject) => {
-    // `!window.indexedDB` statt `'indexedDB' in window`: manche Browser
-    // lassen die Eigenschaft stehen, setzen sie aber auf null.
+/** Öffnet die Datenbank bei `idb` und legt sie bei Bedarf an. */
+function openDbAt(idb) {
+  return new Promise((resolve, reject) => {
+    // `!idb` statt `'indexedDB' in window`: manche Browser lassen die
+    // Eigenschaft stehen, setzen sie aber auf null.
     let req;
     try {
-      if (!window.indexedDB) throw storageUnavailableError();
-      req = indexedDB.open(DB_NAME, DB_VERSION);
+      if (!idb) throw storageUnavailableError();
+      req = idb.open(DB_NAME, DB_VERSION);
     } catch (err) {
       // Ein synchroner SecurityError beim Öffnen heißt ebenfalls: Speichern
       // ist hier grundsätzlich gesperrt, nicht nur gerade gestört.
       reject(isStorageUnavailableError(err) ? err : storageUnavailableError(err));
       return;
     }
-
     req.onupgradeneeded = (e) => {
       const db = req.result;
       // Chromium legt eine beschädigte Datenbank stillschweigend leer neu an
@@ -1056,33 +1058,84 @@ function openDB() {
         meta.createIndex('type', 'type', { unique: false });
       }
     };
-
-    req.onsuccess = () => {
-      const db = req.result;
-      // Läuft in einem anderen Tab ein Update, muss diese Verbindung weichen.
-      // dbPromise bleibt sonst auf eine geschlossene Verbindung aufgelöst
-      // stehen — jeder weitere DB.*-Aufruf würde bis zum nächsten Reload mit
-      // InvalidStateError scheitern, obwohl ein erneutes openDB() sofort eine
-      // neue Verbindung aufbauen könnte.
-      db.onversionchange = () => {
-        db.close();
-        if (dbPromise === thisOpen) dbPromise = null;
-      };
-      // WebKit schließt Verbindungen gelegentlich von sich aus (Hintergrund,
-      // Speicherdruck: „Connection to Indexed Database server lost"). Dann
-      // feuert `close`, nicht `versionchange` — ohne das blieb dbPromise auf
-      // der toten Verbindung stehen und jeder Zugriff scheiterte bis zum
-      // Neuladen (LOG-5).
-      db.onclose = () => {
-        dlog('db:closed', {});
-        noteStartLog({ dbClosed: true });
-        if (dbPromise === thisOpen) dbPromise = null;
-      };
-      resolve(db);
-    };
-
+    req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('IndexedDB nicht verfügbar'));
     req.onblocked = () => reject(new Error('Die Datenbank wird von einem anderen Tab blockiert.'));
+  });
+}
+
+/**
+ * Welche Datenbank gilt? Rein (Selbsttest). `opened`: ließ sich die im Bucket
+ * öffnen; `done`: steht der Vermerk darin. 'error' heißt: Die Daten liegen
+ * dort, sind aber gerade nicht erreichbar — dann nie mit einer leeren
+ * Hauptdatenbank weitermachen.
+ */
+function chooseDataHome({ exists, opened, done, hinted, mainExists }) {
+  if (!exists) return 'main';
+  if (!opened) return hinted || !mainExists ? 'error' : 'main';
+  return done ? 'bucket' : 'main';
+}
+
+async function openDataHome() {
+  const setHint = (on) => {
+    try { if (on) localStorage.setItem(DATA_HOME_KEY, 'bucket'); else localStorage.removeItem(DATA_HOME_KEY); } catch { /* privater Modus */ }
+  };
+  const api = navigator.storageBuckets;
+  const names = api ? await api.keys().catch(() => null) : [];
+  let hinted = false;
+  try { hinted = localStorage.getItem(DATA_HOME_KEY) === 'bucket'; } catch { /* privater Modus */ }
+  if (names === null && hinted) throw new Error('Der geschützte Speicher antwortet nicht.');
+  const state = { exists: !!names?.includes(DATA_BUCKET), opened: false, done: false, hinted, mainExists: true };
+  let db = null, cause = null;
+  if (state.exists) {
+    try {
+      dataBucket ||= await api.open(DATA_BUCKET, { persisted: true });
+      db = await openDbAt(dataBucket.indexedDB);
+      state.done = !!await reqPromise(db.transaction('meta', 'readonly').objectStore('meta').get(DATA_MOVE_KEY));
+      state.opened = true;
+    } catch (err) {
+      cause = err;
+      state.mainExists = await window.indexedDB?.databases?.().then((list) => list.some((d) => d.name === DB_NAME), () => true) ?? true;
+    }
+  }
+  const home = chooseDataHome(state);
+  if (home === 'error') { db?.close(); dataBucket = null; throw new Error('Der geschützte Speicher lässt sich nicht öffnen.', { cause }); }
+  dataHome = home;
+  if (home === 'bucket') { setHint(true); return db; }
+  db?.close();
+  if (hinted) setHint(false);
+  return openDbAt(window.indexedDB);
+}
+
+function openDB() {
+  if (dbPromise) return dbPromise;
+
+  // Eigene Referenz statt der Closure-Variable dbPromise: onversionchange
+  // feuert womöglich erst, nachdem ein zwischenzeitlicher Fehlerfall
+  // dbPromise schon durch eine neuere Verbindung ersetzt hat — sonst würde
+  // die alte, längst abgelöste Verbindung die neue fälschlich mit ungültig
+  // machen.
+  const thisOpen = openDataHome().then((db) => {
+    // Läuft in einem anderen Tab ein Update, muss diese Verbindung weichen.
+    // dbPromise bleibt sonst auf eine geschlossene Verbindung aufgelöst
+    // stehen — jeder weitere DB.*-Aufruf würde bis zum nächsten Reload mit
+    // InvalidStateError scheitern, obwohl ein erneutes openDB() sofort eine
+    // neue Verbindung aufbauen könnte.
+    db.onversionchange = () => {
+      db.close();
+      if (dbPromise === thisOpen) dbPromise = null;
+    };
+    // WebKit schließt Verbindungen gelegentlich von sich aus (Hintergrund,
+    // Speicherdruck: „Connection to Indexed Database server lost"). Dann
+    // feuert `close`, nicht `versionchange` — ohne das blieb dbPromise auf
+    // der toten Verbindung stehen und jeder Zugriff scheiterte bis zum
+    // Neuladen (LOG-5).
+    db.onclose = () => {
+      dlog('db:closed', {});
+      noteStartLog({ dbClosed: true });
+      if (dbPromise === thisOpen) dbPromise = null;
+    };
+    return db;
   }).catch((err) => {
     // Ohne das bliebe ein einmal fehlgeschlagener Verbindungsversuch (z.B.
     // kurzzeitig durch einen anderen Tab blockiert) für den Rest der Sitzung
@@ -1094,6 +1147,13 @@ function openDB() {
 
   dbPromise = thisOpen;
   return dbPromise;
+}
+
+/** Verbindung schließen; der nächste Zugriff sieht neu nach, wo die Daten liegen. */
+async function closeDataHome() {
+  const open = dbPromise;
+  dbPromise = null;
+  (await open?.catch(() => null))?.close();
 }
 
 /**
@@ -1386,7 +1446,9 @@ const DB = {
   async wipe() {
     await tx(['files', 'meta'], 'readwrite', (files, meta) => {
       files.clear();
-      meta.clear();
+      // Nach einem Umzug bleibt der Vermerk stehen: Hier liegen weiter die Daten.
+      if (dataHome === 'bucket') meta.get(DATA_MOVE_KEY).onsuccess = (e) => { meta.clear(); if (e.target.result) meta.put(e.target.result); };
+      else meta.clear();
     });
     dropSongCache();
     dropNoteCache();
@@ -2352,7 +2414,7 @@ async function checkDataLine() {
     const kept = dataTotal(counts) ? null : await peekSafetyCopy();
     const copy = kept && kept.line !== line?.id ? copyCounts(kept.records) : null;
     const lost = isDataLoss({ memo, counts, hasLine: !!line, dbLoss: dbDataLoss }) || dataTotal(copy) > 0;
-    beginStartLog({ ...counts, dataLoss: dbDataLoss, lost, copyKept: dataTotal(copy) || null });
+    beginStartLog({ home: dataHome, ...counts, dataLoss: dbDataLoss, lost, copyKept: dataTotal(copy) || null });
     if (lost) {
       dataLoss = { memo: memo || {}, copy: dataTotal(copy) ? copy : null };
       logAppError('DATA-LOSS', new Error(`Datenbank leer, vorher ${dataTotal(memo)} Einträge`));
@@ -2612,8 +2674,13 @@ function safetyCopyMustWait() {
   return Audio.playing || !!audioPreview || recorderBusy() || normalizationImportActive || restoreRunning > 0 || autoBackup.running;
 }
 
+/** Nach dem Umzug liegt alles selbst im dauerhaften Speicher. */
+function safetyCopyUseful() {
+  return !!navigator.storageBuckets && dataHome !== 'bucket';
+}
+
 function scheduleSafetyCopy(delay = COPY_DELAY_MS) {
-  if (!navigator.storageBuckets || safetyCopy.stopped) return;
+  if (!safetyCopyUseful() || safetyCopy.stopped) return;
   clearTimeout(safetyCopy.timer);
   safetyCopy.timer = setTimeout(syncSafetyCopy, delay);
 }
@@ -2629,7 +2696,7 @@ function noteCopyChanges(changes) {
 }
 
 async function syncSafetyCopy() {
-  if (!navigator.storageBuckets || safetyCopy.running || safetyCopy.stopped || dataLoss || wipedElsewhere || settingsLoadFailed) return;
+  if (!safetyCopyUseful() || safetyCopy.running || safetyCopy.stopped || dataLoss || wipedElsewhere || settingsLoadFailed) return;
   if (safetyCopyMustWait()) { scheduleSafetyCopy(COPY_BUSY_DELAY_MS); return; }
   safetyCopy.running = true;
   const { dirty, deleted } = safetyCopy;
@@ -2867,7 +2934,7 @@ function safetyCopyText() {
 function renderSafetyCopy() {
   const row = $('#btn-safety-copy');
   if (!row) return;
-  row.hidden = !navigator.storageBuckets;
+  row.hidden = !safetyCopyUseful();
   $('#safety-copy-status').textContent = safetyCopyText();
 }
 
@@ -2876,12 +2943,222 @@ $('#btn-safety-copy').addEventListener('click', () => {
 });
 
 function initSafetyCopy() {
-  if (!navigator.storageBuckets || storageUnavailable) return;
+  if (!safetyCopyUseful() || storageUnavailable) return;
   scheduleSafetyCopy(COPY_START_DELAY_MS);
   // Beim Verlassen gleich nachziehen, vor allem Löschungen.
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden' && (safetyCopy.dirty.size || safetyCopy.deleted.size)) syncSafetyCopy();
   });
+}
+
+/* ==========================================================================
+   DATENUMZUG in den dauerhaften Speicher
+
+   Den eigenen Storage Bucket nimmt Chromium vom Aufräumen aus, die
+   Hauptdatenbank trotz Zusage nicht. Der Umzug startet nur auf Knopfdruck
+   (Einstellungen) und läuft beim folgenden Neustart, bevor irgendetwas anderes
+   schreibt. Reihenfolge: alles kopieren und jede Datei per Prüfsumme
+   vergleichen → Vermerk im Bucket setzen, erst damit gilt er → neu starten →
+   läuft die App aus dem Bucket, alte Datenbank und Schutzkopie löschen. Bei
+   jedem Fehler davor bleibt die Hauptdatenbank gültig und unverändert.
+   ========================================================================== */
+
+const MOVE_REQUEST_FLAG = 'bvg-data-move';   // sessionStorage: beim nächsten Start umziehen
+const MOVED_FLAG = 'bvg-data-moved';
+const MOVE_SPARE_BYTES = 2.2e9;              // so viel lässt Chromium frei, bevor es aufräumt
+const MOVE_CLEANUP_DELAY_MS = 8000;
+const WINDOW_LOCK = 'chorapp-fenster';
+
+class DataMoveError extends Error {
+  constructor(reason, message, options) { super(message || reason, options); this.reason = reason; }
+}
+
+// Jedes Fenster hält diese Sperre, solange es offen ist.
+navigator.locks?.request(WINDOW_LOCK, { mode: 'shared' }, () => new Promise(() => {})).catch(() => {});
+
+async function otherWindowsOpen() {
+  const held = await navigator.locks?.query?.().then((q) => q.held, () => []) || [];
+  return held.filter((l) => l.name === WINDOW_LOCK).length > 1;
+}
+
+/** Vergleichstext eines Datensatzes; Binärdaten zählen mit ihrer Größe. */
+function recordText(rec) {
+  return JSON.stringify(rec, (k, v) => (v instanceof ArrayBuffer ? `bin:${v.byteLength}` : v instanceof Blob ? `blob:${v.size}` : v));
+}
+
+async function sha256(buffer) {
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', buffer))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Schreiben mit `strict`: fertig heißt dann wirklich auf dem Datenträger. */
+function strictPut(db, store, records) {
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(store, 'readwrite', { durability: 'strict' });
+    t.oncomplete = () => resolve();
+    rejectWithCause(t, reject);
+    for (const rec of records) t.objectStore(store).put(rec);
+  });
+}
+
+const readAt = (db, store, key) => reqPromise(db.transaction(store, 'readonly').objectStore(store).get(key));
+const keysAt = (db, store) => reqPromise(db.transaction(store, 'readonly').objectStore(store).getAllKeys());
+
+/** Fingerabdruck aller Datensätze und Dateischlüssel (ohne Dateiinhalte). */
+async function dataFingerprint(db) {
+  const lines = [];
+  for (const key of await keysAt(db, 'meta')) if (key !== DATA_MOVE_KEY) lines.push(recordText(await readAt(db, 'meta', key)));
+  lines.push(...await keysAt(db, 'files'));
+  return sha256(new TextEncoder().encode(lines.join('\n')));
+}
+
+/**
+ * Kopiert den ganzen Bestand von `from` nach `to` und prüft ihn. Wirft bei der
+ * kleinsten Abweichung; `from` wird nur gelesen.
+ */
+async function copyAllData(from, to, onProgress = () => {}) {
+  const before = await dataFingerprint(from);
+  const metaKeys = await keysAt(from, 'meta');
+  const first = new Set();
+  for (let i = 0; i < metaKeys.length; i += 20) {
+    const records = [];
+    for (const key of metaKeys.slice(i, i + 20)) {
+      const rec = await readAt(from, 'meta', key);
+      if (!rec) throw new DataMoveError('changed');
+      records.push(rec);
+      // Das Unersetzliche zuerst.
+      for (const k of copyFileKeys(rec.type === 'song' ? { ...rec, scores: (rec.scores || []).filter((s) => s.own) } : rec)) first.add(k);
+    }
+    await strictPut(to, 'meta', records);
+  }
+  const fileKeys = await keysAt(from, 'files');
+  const order = [...fileKeys.filter((k) => first.has(k)), ...fileKeys.filter((k) => !first.has(k))];
+  let done = 0;
+  for (const key of order) {
+    let rec = await readAt(from, 'files', key);
+    if (!rec) throw new DataMoveError('changed');
+    if (!rec.data && !rec.blob) { await strictPut(to, 'files', [rec]); continue; } // schon vorher leer
+    if (!rec.data) {
+      const { blob, ...rest } = rec;
+      try { rec = { ...rest, ...await fileRecord(key, blob, rec.name) }; } catch (err) { throw new DataMoveError('unreadable', rec.name || key, { cause: err }); }
+    }
+    const sum = await sha256(rec.data);
+    await strictPut(to, 'files', [rec]);
+    const back = await readAt(to, 'files', key);
+    if (!back?.data || await sha256(back.data) !== sum) throw new DataMoveError('mismatch', rec.name || key);
+    onProgress(done += rec.data.byteLength);
+  }
+  if (await dataFingerprint(from) !== before) throw new DataMoveError('changed');
+  if (await dataFingerprint(to) !== before) throw new DataMoveError('mismatch');
+  return { files: fileKeys.length, records: metaKeys.length };
+}
+
+async function deleteDataBucket() {
+  dataBucket = null;
+  const api = navigator.storageBuckets;
+  if ((await api.keys()).includes(DATA_BUCKET)) await api.delete(DATA_BUCKET);
+}
+
+/** Größe aller Dateien laut Datensätzen, für Anzeige und Platzbedarf. */
+async function storedBytes() {
+  const lists = await Promise.all(['song', 'recording', 'labSample'].map((type) => DB.metaByType(type)));
+  return lists.flat().reduce((n, r) => n + (r.type === 'song'
+    ? [...(r.tracks || []), ...(r.scores || [])].reduce((m, x) => m + (x.size || 0), 0) : r.size || 0), 0);
+}
+
+/** Beim Start, wenn angefordert. Lädt nach Erfolg neu; sonst geht der Start normal weiter. */
+async function runRequestedDataMove() {
+  try {
+    if (sessionStorage.getItem(MOVE_REQUEST_FLAG) !== '1') return;
+    sessionStorage.removeItem(MOVE_REQUEST_FLAG); // nie in einer Schleife
+  } catch { return; }
+  if (dataHome === 'bucket' || !navigator.storageBuckets || dataLoss || settingsLoadFailed || storageUnavailable) return;
+  let progress = null, to = null;
+  try {
+    progress = showBackupProgressDialog(await storedBytes(), { title: t('move.runningTitle'), text: t('move.runningText') });
+    await withScreenAwake(async () => {
+      const from = await openDB();
+      await deleteDataBucket(); // Rest eines abgebrochenen Versuchs
+      const bucket = await navigator.storageBuckets.open(DATA_BUCKET, { persisted: true });
+      dataBucket = bucket;
+      if (!await bucket.persisted() && !await bucket.persist().catch(() => false)) throw new DataMoveError('notKept');
+      to = await openDbAt(bucket.indexedDB);
+      const stats = await copyAllData(from, to, (n) => progress.update(n));
+      await strictPut(to, 'meta', [{ key: DATA_MOVE_KEY, doneAt: new Date().toISOString(), ...stats }]);
+    });
+  } catch (err) {
+    to?.close();
+    progress?.close();
+    await deleteDataBucket().catch((e) => console.warn('[umzug] aufräumen', e));
+    const reason = isDiskFullError(err) ? 'full' : err?.reason;
+    noteStartLog({ moveError: reason || err?.name || 'Error' });
+    // Bei vollem Gerät ergänzt bannerError() den Hinweis dazu selbst.
+    bannerError(t({ changed: 'move.failedChanged', notKept: 'move.failedNotKept', unreadable: 'move.failedUnreadable' }[reason] || 'move.failed')
+      .replace('{file}', reason === 'unreadable' ? err.message : ''), 'DATA-MOVE', err);
+    return;
+  }
+  try { localStorage.setItem(DATA_HOME_KEY, 'bucket'); sessionStorage.setItem(MOVED_FLAG, '1'); } catch { /* der Vermerk im Bucket genügt */ }
+  tellOtherWindows({ type: 'moved' });
+  to.close();
+  await closeDataHome();
+  location.reload();
+  await new Promise(() => {}); // bis zum Neuladen nichts mehr starten
+}
+
+/** Nach dem Start: alte Daten nach einem Umzug löschen oder einen abgebrochenen Versuch wegräumen. */
+async function cleanUpAfterMove() {
+  if (!navigator.storageBuckets || wipedElsewhere || dataLoss) return;
+  await openDB();
+  if (dataHome !== 'bucket') {
+    if ((await navigator.storageBuckets.keys()).includes(DATA_BUCKET) && !await otherWindowsOpen()) await deleteDataBucket();
+    return;
+  }
+  const line = (await DB.metaGet(DATA_LINE_KEY))?.id;
+  if (!line) return;
+  const databases = await indexedDB.databases?.() || [];
+  if (databases.some((d) => d.name === DB_NAME)) {
+    // Probe, bevor das Alte geht: Eine Datei muss sich hier lesen lassen.
+    const key = await withDb((db) => reqPromise(db.transaction('files', 'readonly').objectStore('files').getAllKeys(null, 1))).then((k) => k[0]);
+    if (key && !await DB.fileGet(key)) throw new Error('Datei im geschützten Speicher nicht lesbar');
+    await reqPromise(indexedDB.deleteDatabase(DB_NAME));
+    noteStartLog({ oldDataRemoved: true });
+  }
+  // Die Schutzkopie dieses Bestands ist jetzt doppelt; eine fremde bleibt.
+  const copy = await readSafetyCopy();
+  if (copy && copy.line === line) await deleteSafetyCopy();
+  renderStorage();
+}
+
+function renderDataHome() {
+  const row = $('#btn-data-move');
+  row.hidden = !navigator.storageBuckets || storageUnavailable;
+  $('#data-move-status').textContent = t(dataHome === 'bucket' ? 'move.statusOn' : 'move.statusOff');
+}
+
+$('#btn-data-move').addEventListener('click', () => {
+  askDataMove().catch((err) => bannerError(t('move.failed'), 'DATA-MOVE', err));
+});
+
+async function askDataMove() {
+  const say = (text) => choiceDialog({ title: t('move.title'), text, options: [{ value: null, label: t('common.understood'), primary: true }], cancelLabel: null });
+  if (dataHome === 'bucket') { await say(t('move.explainOn')); return; }
+  if (recorderBusy() || recUnsavedTake || normalizationImportActive || restoreRunning || autoBackup.running) { await say(t('move.busy')); return; }
+  if (await otherWindowsOpen()) { await say(t('move.otherWindows')); return; }
+  const choice = await choiceDialog({
+    title: t('move.askTitle'),
+    text: t('move.askText').replace('{size}', fmtBytes(await storedBytes() + MOVE_SPARE_BYTES)),
+    options: [
+      { value: 'move', label: t('move.start'), primary: true },
+      { value: 'backup', label: t('move.backupFirst') },
+    ],
+  });
+  if (choice === 'backup') { await quickBackup(); return; }
+  if (choice !== 'move') return;
+  if (Audio.playing) audioPause();
+  // Erst die Schutzkopie auf Stand: Sie fängt auf, falls das Gerät dabei voll läuft.
+  await syncSafetyCopy();
+  if (safetyCopy.status !== 'ok') { await say(`${t('move.copyFirst')} ${safetyCopyText()}`); return; }
+  sessionStorage.setItem(MOVE_REQUEST_FLAG, '1');
+  location.reload();
 }
 
 /* ==========================================================================
@@ -4042,7 +4319,11 @@ async function renderStorage() {
   const persistText = $('#persist-text');
   const persistBtn  = $('#btn-persist');
 
-  if (persisted) {
+  renderDataHome();
+  if (dataHome === 'bucket') {
+    persistText.textContent = t('move.statusOn');
+    persistBtn.hidden = true;
+  } else if (persisted) {
     persistText.textContent = t('settings.storage.persistOn');
     persistBtn.hidden = true;
   } else {
@@ -6573,6 +6854,7 @@ try {
     dataChannel.onmessage = (e) => {
       if (e.data?.type === 'settings') { onSettingsFromOtherWindow(e.data.patch); return; }
       if (e.data?.type === 'copy-stop') { safetyCopy.stopped = true; return; }
+      if (e.data?.type === 'moved') { closeDataHome(); return; }
       if (e.data?.type === 'data') { onDataFromOtherWindow(e.data.types); return; }
       if (e.data?.type !== 'wiped') return;
       wipedElsewhere = true; // ohne Rückfrage neu laden, auch mitten in einer Aufnahme
@@ -27325,6 +27607,15 @@ function runSelfTests() {
   // Titel eines anderen Songs geht aber vor.
   checks++;
   {
+    for (const [state, want] of [
+      [{ exists: false, mainExists: true }, 'main'],
+      [{ exists: false, hinted: true, mainExists: false }, 'main'],
+      [{ exists: true, opened: true, done: false, mainExists: true }, 'main'],
+      [{ exists: true, opened: true, done: true, mainExists: true }, 'bucket'],
+      [{ exists: true, opened: false, hinted: true, mainExists: true }, 'error'],
+      [{ exists: true, opened: false, hinted: false, mainExists: false }, 'error'],
+      [{ exists: true, opened: false, hinted: false, mainExists: true }, 'main'],
+    ]) if (chooseDataHome(state) !== want) failed.push(`chooseDataHome(${JSON.stringify(state)}) ist nicht „${want}“`);
     const renamed = { title: 'Neu', normTitle: 'neu', aliases: songAliases({ normTitle: 'alt', aliases: ['aelter'] }, 'neu') };
     if (renamed.aliases.join() !== 'aelter,alt') failed.push(`songAliases: frühere Titel fehlen (${renamed.aliases})`);
     if (songAliases(renamed, 'alt').join() !== 'aelter,neu') failed.push('songAliases: der heutige Titel ist kein früherer');
@@ -33838,6 +34129,7 @@ async function boot() {
     console.error('[data-migration]', err);
     return false;
   });
+  await runRequestedDataMove();
   // Must resolve — and flip normalizationCrashCheckPending, which gates
   // normalizationCanWork() — before any automatic analysis is scheduled.
   // Not awaited here: it runs its own (bounded, ~400 ms worst case)
@@ -33888,6 +34180,10 @@ async function boot() {
       sessionStorage.removeItem(WIPED_FLAG);
       banner(t('msg.allDataDeleted'), { kind: 'ok' });
     }
+    if (sessionStorage.getItem(MOVED_FLAG) === '1') {
+      sessionStorage.removeItem(MOVED_FLAG);
+      if (dataHome === 'bucket') banner(t('move.done'), { kind: 'ok', timeout: 0 });
+    }
     if (sessionStorage.getItem(RESCUED_FLAG) === '1') {
       sessionStorage.removeItem(RESCUED_FLAG);
       banner(`${t('copy.done')} ${t('backup.restoreImportSongs')}`, { kind: 'ok', timeout: 0, action: { label: t('player.repair'), onClick: () => showView('import') } });
@@ -33924,6 +34220,8 @@ async function boot() {
   }
   initAutoBackup();
   initSafetyCopy();
+  renderDataHome();
+  setTimeout(() => cleanUpAfterMove().catch((err) => logAppError('DATA-MOVE-CLEANUP', err)), MOVE_CLEANUP_DELAY_MS);
   maybeAskDarkMode();
   syncThemeStart();
   registerServiceWorker();
