@@ -37,6 +37,8 @@ Alles bleibt auf dem Gerät:
 - **`localStorage`** — Fehlerprotokoll (`bvg-error-log`) und Diagnose-Log
   (`bvg-debug-log`), je bis zu einer festen Anzahl Einträge, dazu Merkhilfe und
   Startprotokoll (siehe „Datenverlust erkennen“).
+- **Schutzkopie** (nur Chromium) — eigener Storage Bucket `chor-kopie` mit der
+  Datenbank `chor-app-kopie`, siehe „Schutzkopie“.
 - **Cache Storage** — die App-Shell (`index.html`, alle Skripte, `manifest.json`,
   Icons; maßgeblich ist `SHELL_REQUIRED`/`SHELL_OPTIONAL` in `sw.js`), verwaltet
   vom Service Worker.
@@ -61,6 +63,22 @@ nicht, sagt `offerDataLossRestore()` beim Start, was fehlt, und bietet das
 Wiederherstellen an. Ein Startprotokoll (`bvg-start-log`, 30 Starts: Zahlen,
 Zusagen des Browsers, Fehlernamen) hängt am kopierten Fehler- und
 Diagnoseprotokoll. „Alle Daten löschen“ entfernt auch beides.
+
+**Schutzkopie** (`syncSafetyCopy()`): Chromium räumt bei Platzmangel auf Android
+auch eine als dauerhaft zugesagte Datenbank, einen dauerhaften Storage Bucket
+aber nicht. Dort liegt deshalb nachlaufend eine zweite Kopie von allem, was sich
+nicht neu importieren lässt; Ton bis 500 MB (eigene Noten, dann die neuesten
+RECs), Dateien über 200 MB gar nicht. Angelegt wird sie nur, wenn der Browser
+dauerhaften Speicher zugesagt hat. Geschrieben wird 5 s nach einer Änderung,
+nie während Aufnahme, Wiedergabe oder Import; ein Fehler hält sie bis zum
+nächsten Start an und stört sonst nichts. Sie folgt nur dem Bestand mit
+derselben Kennung (`dataLine`): Nach einem Verlust bleibt sie stehen und wird
+beim Start, auf der Songs-Seite und in den Einstellungen zum Zurückholen
+angeboten (`rescueFromSafetyCopy()`, nur ergänzend). Was ohne bewusstes Löschen
+fehlt, bleibt 30 Tage. „Alle Daten löschen“ entfernt zuerst die Kopie. Service
+Worker und App-Shell sind nicht geschützt: Nach einer Räumung muss die App
+einmal mit Internet geöffnet werden. Gegen Geräteverlust und gelöschte
+Browserdaten hilft nur eine Sicherung.
 
 **Voller Speicher:** `isDiskFullError()` erkennt ihn für alle Schreibwege am
 Fehler; der geschätzte freie Platz taugt dafür nicht.

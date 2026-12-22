@@ -2346,10 +2346,14 @@ async function checkDataLine() {
   try {
     const [line, counts] = await Promise.all([DB.metaGet(DATA_LINE_KEY), dataCounts()]);
     const memo = sanitizeDataMemo(readLocalJson(DATA_MEMO_KEY));
-    const lost = isDataLoss({ memo, counts, hasLine: !!line, dbLoss: dbDataLoss });
-    beginStartLog({ ...counts, dataLoss: dbDataLoss, lost });
+    // Nur bei leerem Bestand nachsehen: Liegt in der Schutzkopie noch etwas von
+    // einem anderen Bestand, ging auch dann etwas verloren, wenn die Merkhilfe fehlt.
+    const kept = dataTotal(counts) ? null : await peekSafetyCopy();
+    const copy = kept && kept.line !== line?.id ? copyCounts(kept.records) : null;
+    const lost = isDataLoss({ memo, counts, hasLine: !!line, dbLoss: dbDataLoss }) || dataTotal(copy) > 0;
+    beginStartLog({ ...counts, dataLoss: dbDataLoss, lost, copyKept: dataTotal(copy) || null });
     if (lost) {
-      dataLoss = { memo: memo || {} };
+      dataLoss = { memo: memo || {}, copy: dataTotal(copy) ? copy : null };
       logAppError('DATA-LOSS', new Error(`Datenbank leer, vorher ${dataTotal(memo)} Einträge`));
       return;
     }
@@ -2382,6 +2386,7 @@ function updateDataMemoSoon() {
 /** Entschieden (neu angefangen oder zurückgeholt): ab jetzt gilt dieser Bestand. */
 async function settleDataLoss() {
   dataLoss = null;
+  scheduleSafetyCopy(COPY_START_DELAY_MS);
   await ensureDataLine();
   saveDataMemo(await dataCounts());
 }
@@ -2396,7 +2401,7 @@ function beginStartLog(data) {
     const [persisted, info] = await Promise.all([
       navigator.storage?.persisted?.().catch(() => null) ?? null, storageInfo(),
     ]);
-    noteStartLog({ version: $('#app-version').textContent, persisted, usedMB: info ? Math.round(info.usage / 1e6) : null });
+    noteStartLog({ version: $('#app-version').textContent, persisted, copyPersisted: safetyCopy.isProtected, usedMB: info ? Math.round(info.usage / 1e6) : null });
   }, 6000);
 }
 
@@ -2425,6 +2430,454 @@ function clearDataTraces() {
   for (const key of [DATA_MEMO_KEY, START_LOG_KEY]) {
     try { localStorage.removeItem(key); } catch { /* z.B. privater Modus */ }
   }
+}
+
+/* ==========================================================================
+   SCHUTZKOPIE
+
+   Was sich nicht neu importieren lässt (RECs, Loops, Notizen, Liedtexte,
+   Setlisten, Übe-Programme, Einstellungen, eigene Noten, Songtitel), liegt
+   zusätzlich in einem eigenen, dauerhaften Storage Bucket. Den nimmt der
+   Browser beim Aufräumen aus, auch dort, wo er die Hauptdatenbank trotz
+   Zusage löscht. Gibt es nur in Chromium; sonst passiert hier nichts.
+
+   Regeln: Die Kopie läuft nach und hält nie etwas auf. Sie übernimmt nur vom
+   selben Bestand (gleiche Kennung, siehe ensureDataLine) — nach einem Verlust
+   bleibt sie stehen, bis jemand entscheidet. Was in der Hauptdatenbank fehlt,
+   ohne dass es hier gelöscht wurde, bleibt noch 30 Tage liegen.
+   ========================================================================== */
+
+const COPY_BUCKET = 'chor-kopie';
+const COPY_DB_NAME = 'chor-app-kopie';
+const COPY_STATE_KEY = 'copyState';
+const COPY_LOCK = 'chorapp-kopie';
+const COPY_TYPES = ['song', 'settings', 'note', 'lyricsNote', 'loop', 'playlist', 'routine', 'recChain', 'toolState', 'grooveLab', 'progress', 'recording', 'labSample'];
+const COPY_AUDIO_BUDGET = 500 * 1024 * 1024;
+const COPY_AUDIO_MAX = 200 * 1024 * 1024;     // je Datei: sie muss beim Kopieren ganz in den Arbeitsspeicher
+const COPY_KEEP_MISSING_MS = 30 * 864e5;
+const COPY_START_DELAY_MS = 20 * 1000;
+const COPY_DELAY_MS = 5 * 1000;
+const COPY_BUSY_DELAY_MS = 30 * 1000;
+
+const safetyCopy = {
+  // Bucket und Datenbankzugang müssen dauerhaft gehalten werden: Räumt der
+  // Browser das Bucket-Objekt aus dem Arbeitsspeicher, hängen Transaktionen.
+  bucket: null, idb: null, db: null,
+  isProtected: false,
+  status: 'off',        // 'off' | 'waiting' | 'ok' | 'failed' | 'frozen'
+  counts: null,         // was in einer eingefrorenen Kopie liegt
+  skipped: 0,           // RECs, die nicht hineinpassen
+  at: null,
+  dirty: new Set(), deleted: new Set(),
+  timer: null, running: false, stopped: false, dismissed: false,
+};
+
+/** Dateien, auf die ein Datensatz zeigt. */
+function copyFileKeys(rec) {
+  if (rec.type === 'recording') return [rec.fileKey].filter(Boolean);
+  if (rec.type === 'labSample') return [rec.key];
+  if (rec.type === 'song') return (rec.scores || []).map((s) => s.fileKey);
+  return [];
+}
+
+/**
+ * Was in die Kopie gehört: Songs ohne ihre Stimmen und importierten Noten, der
+ * Rest unverändert. Mit Ton nur, was ins Budget passt — eigene Noten zuerst,
+ * dann die neuesten RECs. Rein (Selbsttest).
+ */
+function copyRecords(main, budget = COPY_AUDIO_BUDGET, max = COPY_AUDIO_MAX) {
+  let left = budget;
+  let skipped = 0;
+  const fits = (size) => {
+    if (!(size <= max) || size > left) return false;
+    left -= size;
+    return true;
+  };
+  const plain = main.filter((r) => !['song', 'recording', 'labSample'].includes(r.type));
+  const songs = main.filter((r) => r.type === 'song').map((s) => {
+    const { replacedNotice, ...song } = s;
+    return { ...song, tracks: [], scores: (s.scores || []).filter((x) => x.own && fits(x.size || 0)) };
+  });
+  const audio = main.filter((r) => r.type === 'recording' || r.type === 'labSample')
+    .sort((a, b) => String(b.createdAt || b.updatedAt || '').localeCompare(String(a.createdAt || a.updatedAt || '')))
+    .filter((r) => {
+      if (fits(r.size || 0)) return true;
+      if (r.type === 'recording') skipped++;
+      return false;
+    });
+  return { records: [...plain, ...songs.filter((s) => !s.scores.length), ...songs.filter((s) => s.scores.length), ...audio], skipped };
+}
+
+/**
+ * Was zu tun ist, damit die Kopie zum Bestand passt. `deleted`: hier bewusst
+ * gelöschte Schlüssel; `missing`: seit wann etwas ohne Löschung fehlt. Rein
+ * (Selbsttest).
+ */
+function copyPlan({ main, copy, files, dirty = new Set(), deleted = new Set(), missing = {}, now }) {
+  const { records, skipped } = copyRecords(main);
+  const have = new Map(copy.map((r) => [r.key, r]));
+  const wanted = new Set(records.map((r) => r.key));
+  const inMain = new Set(main.map((r) => r.key));
+  const put = records.filter((r) => !have.has(r.key) || dirty.has(r.key)
+    || copyFileKeys(r).some((k) => !files.has(k)) || JSON.stringify(have.get(r.key)) !== JSON.stringify(r));
+  const remove = [];
+  const nextMissing = {};
+  for (const key of have.keys()) {
+    if (wanted.has(key)) continue;
+    const since = Number.isFinite(missing[key]) ? missing[key] : now;
+    if (inMain.has(key) || deleted.has(key) || now - since > COPY_KEEP_MISSING_MS) remove.push(key);
+    else nextMissing[key] = since;
+  }
+  return { put, remove, missing: nextMissing, skipped };
+}
+
+function copyCounts(records) {
+  return Object.fromEntries(Object.entries(COUNTED_TYPES).map(([k, type]) => [k, records.filter((r) => r.type === type).length]));
+}
+
+/** Öffnet die Kopie; null, wenn es keine gibt (oder der Browser sie nicht kann bzw. nicht zusagt). */
+let copyOpening = null;
+function openSafetyCopy({ create = false } = {}) {
+  if (safetyCopy.db) return Promise.resolve(safetyCopy.db);
+  copyOpening = (copyOpening || Promise.resolve()).catch(() => {}).then(async () => {
+    if (safetyCopy.db) return safetyCopy.db;
+    const api = navigator.storageBuckets;
+    if (!api) return null;
+    const exists = (await api.keys()).includes(COPY_BUCKET);
+    // Ohne Zusage des Browsers wäre es nur eine zweite Kopie, die mit
+    // aufgeräumt wird und Platz kostet.
+    if (!exists && !(create && await navigator.storage.persisted())) return null;
+    safetyCopy.bucket = await api.open(COPY_BUCKET, { persisted: true });
+    if (!await safetyCopy.bucket.persisted()) await safetyCopy.bucket.persist().catch(() => false);
+    safetyCopy.isProtected = await safetyCopy.bucket.persisted();
+    safetyCopy.idb = safetyCopy.bucket.indexedDB;
+    const db = await new Promise((resolve, reject) => {
+      const req = safetyCopy.idb.open(COPY_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore('files', { keyPath: 'key' });
+        req.result.createObjectStore('meta', { keyPath: 'key' });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error('Kopie blockiert'));
+    });
+    db.onclose = () => { if (safetyCopy.db === db) safetyCopy.db = null; };
+    db.onversionchange = () => { db.close(); if (safetyCopy.db === db) safetyCopy.db = null; };
+    safetyCopy.db = db;
+    return db;
+  });
+  return copyOpening;
+}
+
+function copyTx(db, mode, fn) {
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(['files', 'meta'], mode);
+    let cause = null;
+    t.oncomplete = () => resolve();
+    t.onerror = (e) => { cause = cause || e.target?.error; };
+    t.onabort = () => reject(t.error || cause || new Error('Transaktion abgebrochen'));
+    fn(t.objectStore('files'), t.objectStore('meta'));
+  });
+}
+
+/** Inhalt der Kopie ohne Dateien; null, wenn es keine gibt. */
+async function readSafetyCopy() {
+  const db = await openSafetyCopy();
+  if (!db) return null;
+  let all, fileKeys;
+  await copyTx(db, 'readonly', (files, meta) => {
+    meta.getAll().onsuccess = (e) => { all = e.target.result; };
+    files.getAllKeys().onsuccess = (e) => { fileKeys = e.target.result; };
+  });
+  const byKey = (key) => all.find((r) => r.key === key);
+  const records = all.filter((r) => r.key !== DATA_LINE_KEY && r.key !== COPY_STATE_KEY);
+  return { line: byKey(DATA_LINE_KEY)?.id || null, missing: byKey(COPY_STATE_KEY)?.missing || {}, records, files: new Set(fileKeys) };
+}
+
+/** Bestand und Kennung aus derselben Transaktion, damit beides zusammengehört. */
+async function readCopySource() {
+  let line = null;
+  const main = [];
+  await tx('meta', 'readonly', (meta) => {
+    meta.get(DATA_LINE_KEY).onsuccess = (e) => { line = e.target.result?.id || null; };
+    for (const type of COPY_TYPES) meta.index('type').getAll(IDBKeyRange.only(type)).onsuccess = (e) => { main.push(...e.target.result); };
+    meta.get(AUTO_BACKUP_DIR_KEY).onsuccess = (e) => { if (e.target.result) main.push(e.target.result); };
+  });
+  return { line, main };
+}
+
+/** Nichts davon soll Aufnahme, Wiedergabe oder Import stören. */
+function safetyCopyMustWait() {
+  return Audio.playing || !!audioPreview || recorderBusy() || normalizationImportActive || restoreRunning > 0 || autoBackup.running;
+}
+
+function scheduleSafetyCopy(delay = COPY_DELAY_MS) {
+  if (!navigator.storageBuckets || safetyCopy.stopped) return;
+  clearTimeout(safetyCopy.timer);
+  safetyCopy.timer = setTimeout(syncSafetyCopy, delay);
+}
+
+function noteCopyChanges(changes) {
+  let any = false;
+  for (const c of changes) {
+    if (c.store !== 'meta' || !c.key || c.key === DATA_LINE_KEY) continue;
+    if (c.op === 'delete') { safetyCopy.deleted.add(c.key); safetyCopy.dirty.delete(c.key); any = true; }
+    else if (COPY_TYPES.includes(c.type) || c.key === AUTO_BACKUP_DIR_KEY) { safetyCopy.dirty.add(c.key); safetyCopy.deleted.delete(c.key); any = true; }
+  }
+  if (any) scheduleSafetyCopy();
+}
+
+async function syncSafetyCopy() {
+  if (!navigator.storageBuckets || safetyCopy.running || safetyCopy.stopped || dataLoss || wipedElsewhere || settingsLoadFailed) return;
+  if (safetyCopyMustWait()) { scheduleSafetyCopy(COPY_BUSY_DELAY_MS); return; }
+  safetyCopy.running = true;
+  const { dirty, deleted } = safetyCopy;
+  safetyCopy.dirty = new Set();
+  safetyCopy.deleted = new Set();
+  let finished = false;
+  try {
+    finished = navigator.locks?.request
+      ? await navigator.locks.request(COPY_LOCK, { ifAvailable: true }, (lock) => (lock ? copyPass(dirty, deleted) : false))
+      : await copyPass(dirty, deleted);
+  } catch (err) {
+    // Voll oder gestört: für diese Sitzung ruhen lassen. Der Bestand selbst ist
+    // davon nicht betroffen, also keine Meldung, nur ein Vermerk.
+    safetyCopy.stopped = true;
+    safetyCopy.status = 'failed';
+    noteStartLog({ copyError: err?.name || 'Error' });
+    dlog('copy:failed', { name: err?.name });
+  } finally {
+    safetyCopy.running = false;
+    if (!finished) {
+      for (const k of dirty) if (!safetyCopy.deleted.has(k)) safetyCopy.dirty.add(k);
+      for (const k of deleted) if (!safetyCopy.dirty.has(k)) safetyCopy.deleted.add(k);
+      if (safetyCopy.status !== 'frozen' && safetyCopy.status !== 'waiting') scheduleSafetyCopy(COPY_BUSY_DELAY_MS);
+    }
+    renderSafetyCopy();
+  }
+}
+
+/** @returns {Promise<boolean>} ob die Kopie jetzt auf Stand ist */
+async function copyPass(dirty, deleted) {
+  const db = await openSafetyCopy({ create: true });
+  if (!db || !safetyCopy.isProtected) { safetyCopy.status = 'waiting'; return false; }
+  const source = await readCopySource();
+  const copy = await readSafetyCopy();
+  if (!source.line || !copy) return false;
+  if (copy.line !== source.line) {
+    if (dataTotal(copyCounts(copy.records))) {
+      safetyCopy.counts = copyCounts(copy.records);
+      if (safetyCopy.status !== 'frozen') {
+        safetyCopy.status = 'frozen';
+        updateBackupReminder().catch(() => {});
+      }
+      return false;
+    }
+    await copyTx(db, 'readwrite', (files, meta) => { files.clear(); meta.clear(); meta.put({ key: DATA_LINE_KEY, id: source.line }); });
+    copy.records = []; copy.files = new Set(); copy.missing = {};
+  }
+  const plan = copyPlan({ main: source.main, copy: copy.records, files: copy.files, dirty, deleted, missing: copy.missing, now: Date.now() });
+  if (plan.remove.length || JSON.stringify(plan.missing) !== JSON.stringify(copy.missing)) {
+    await copyTx(db, 'readwrite', (files, meta) => {
+      for (const key of plan.remove) meta.delete(key);
+      meta.put({ key: COPY_STATE_KEY, missing: plan.missing });
+    });
+  }
+  for (const rec of plan.put) {
+    if (safetyCopy.stopped || wipedElsewhere) return false;
+    const needed = copyFileKeys(rec).filter((k) => !copy.files.has(k));
+    // Eine große Datei nicht mitten in eine Aufnahme hinein lesen.
+    if (needed.length && safetyCopyMustWait()) return false;
+    const fileRecs = [];
+    for (const key of needed) {
+      const file = await DB.fileGet(key);
+      if (file) fileRecs.push(file);
+    }
+    if (fileRecs.length < needed.length && rec.type !== 'song') continue; // Datei fehlt schon im Bestand
+    const lost = new Set(needed.filter((k) => !fileRecs.some((f) => f.key === k)));
+    const out = lost.size ? { ...rec, scores: rec.scores.filter((s) => !lost.has(s.fileKey)) } : rec;
+    await copyTx(db, 'readwrite', (files, meta) => {
+      for (const f of fileRecs) files.put(f);
+      meta.put(out);
+    });
+    for (const f of fileRecs) copy.files.add(f.key);
+  }
+  // Dateien, auf die nichts mehr zeigt.
+  const after = await readSafetyCopy();
+  const used = new Set(after.records.flatMap(copyFileKeys));
+  const unused = [...after.files].filter((k) => !used.has(k));
+  if (unused.length) await copyTx(db, 'readwrite', (files) => { for (const k of unused) files.delete(k); });
+  safetyCopy.status = 'ok';
+  safetyCopy.skipped = plan.skipped;
+  safetyCopy.at = new Date();
+  noteStartLog({ copy: after.records.length });
+  return true;
+}
+
+/** Für den Start: Inhalt der Kopie, ohne ihn je aufzuhalten. */
+function peekSafetyCopy() {
+  if (!navigator.storageBuckets) return Promise.resolve(null);
+  return Promise.race([
+    readSafetyCopy().catch((err) => { console.warn('[kopie]', err); return null; }),
+    new Promise((resolve) => setTimeout(resolve, 4000, null)),
+  ]);
+}
+
+/**
+ * Holt die Kopie in den Bestand zurück. Ergänzt nur: Vorhandenes bleibt, auch
+ * wenn inzwischen eine Sicherung eingespielt oder neu begonnen wurde. Danach
+ * lädt die App neu, damit Sprache, Design und Einstellungen überall gelten.
+ */
+async function rescueFromSafetyCopy() {
+  const close = banner(t('copy.running'), { timeout: 0 });
+  try {
+    const db = await openSafetyCopy();
+    const copy = db && await readSafetyCopy();
+    if (!copy) throw new Error('Keine Kopie vorhanden');
+    const { main } = await readCopySource();
+    const plan = rescuePlan(copy.records, main, { freshSettings: !settings.setupDoneAt });
+    for (const rec of plan) {
+      const fileRecs = [];
+      for (const key of copyFileKeys(rec)) {
+        if (!copy.files.has(key)) continue;
+        await copyTx(db, 'readonly', (files) => { files.get(key).onsuccess = (e) => { if (e.target.result) fileRecs.push(e.target.result); }; });
+      }
+      await tx(['files', 'meta'], 'readwrite', (files, meta) => {
+        for (const f of fileRecs) files.put(f);
+        meta.put(rec);
+      });
+    }
+    // Stammt die Kopie aus einer älteren Fassung, stellt der nächste Start sie um.
+    const copied = copy.records.find((r) => r.key === SETTINGS_KEY)?.dataVersion;
+    if (Number.isInteger(copied) && copied < settings.dataVersion && !plan.some((r) => r.key === SETTINGS_KEY)) await saveSettings({ dataVersion: copied });
+    // Erst jetzt gehört die Kopie zu diesem Bestand und läuft wieder mit.
+    dataLoss = null;
+    const id = await ensureDataLine();
+    await copyTx(db, 'readwrite', (files, meta) => { meta.put({ key: DATA_LINE_KEY, id }); });
+    saveDataMemo(await dataCounts());
+    try { sessionStorage.setItem(RESCUED_FLAG, '1'); } catch { /* z.B. privater Modus */ }
+    location.reload();
+    return true;
+  } catch (err) {
+    close();
+    bannerError(t('copy.failed'), 'COPY-RESCUE', err);
+    return false;
+  }
+}
+const RESCUED_FLAG = 'bvg-data-rescued';
+
+/** Welche Datensätze der Kopie im Bestand fehlen. Rein (Selbsttest). */
+function rescuePlan(copy, main, { freshSettings = false } = {}) {
+  const have = new Map(main.map((r) => [r.key, r]));
+  const of = (type) => main.filter((r) => r.type === type);
+  const sameSong = (a, b) => (a.songId && a.songId === b.songId)
+    || normalizeTitle(a.songTitle || '') === normalizeTitle(b.songTitle || '');
+  const out = [];
+  for (const rec of copy) {
+    const mine = have.get(rec.key);
+    if (rec.type === 'settings') {
+      if (!mine || freshSettings) out.push(rec);
+    } else if (rec.type === 'song') {
+      if (!mine) { out.push(rec); continue; }
+      const scores = (rec.scores || []).filter((s) => !(mine.scores || []).some((x) => x.fileKey === s.fileKey || (x.fileName === s.fileName && x.size === s.size)));
+      const lyrics = mine.lyrics || rec.lyrics || null;
+      if (scores.length || lyrics !== (mine.lyrics || null)) out.push({ ...mine, lyrics, scores: [...(mine.scores || []), ...scores] });
+    } else if (mine) {
+      // schon da
+    } else if (rec.type === 'recording') {
+      if (!of('recording').some((x) => sameSong(x, rec) && x.createdAt === rec.createdAt && x.size === rec.size)) out.push(rec);
+    } else if (rec.type === 'loop') {
+      if (!of('loop').some((x) => sameSong(x, rec) && Math.abs(x.start - rec.start) < 0.01 && Math.abs(x.end - rec.end) < 0.01)) out.push(rec);
+    } else if (rec.type === 'note' || rec.type === 'lyricsNote') {
+      // Je Song gibt es nur einen Text: einen abweichenden anhängen.
+      const other = of(rec.type).find((x) => sameSong(x, rec));
+      if (!other) out.push(rec);
+      else if (!(other.text || '').includes((rec.text || '').trim())) out.push({ ...other, text: `${other.text}\n\n${rec.text}` });
+    } else if (rec.type === 'playlist') {
+      const list = (p) => (p.songTitles || []).map(normalizeTitle).join('\n');
+      if (!of('playlist').some((x) => normalizeTitle(x.name || '') === normalizeTitle(rec.name || '') && list(x) === list(rec))) out.push(rec);
+    } else {
+      out.push(rec);
+    }
+  }
+  return out;
+}
+
+/** Kopie restlos entfernen; wirft, wenn etwas übrig bleibt. */
+async function deleteSafetyCopy() {
+  const api = navigator.storageBuckets;
+  if (!api || !(await api.keys()).includes(COPY_BUCKET)) return;
+  clearTimeout(safetyCopy.timer);
+  let emptied = false;
+  try {
+    const db = await openSafetyCopy();
+    if (db) {
+      await copyTx(db, 'readwrite', (files, meta) => { files.clear(); meta.clear(); });
+      emptied = true;
+      db.close();
+    }
+  } catch (err) { console.warn('[kopie] leeren', err); }
+  safetyCopy.db = safetyCopy.idb = safetyCopy.bucket = null;
+  try {
+    await api.delete(COPY_BUCKET);
+  } catch (err) {
+    if (!emptied) throw err; // geleert genügt; der leere Bucket stört nicht
+  }
+}
+
+/** Eine frühere Kopie, die nicht zum heutigen Bestand gehört: zurückholen, löschen oder liegen lassen. */
+async function openSafetyCopySettings() {
+  if (safetyCopy.status !== 'frozen') {
+    await choiceDialog({ title: t('copy.title'), text: `${safetyCopyText()} ${t('copy.explain')}`, options: [{ value: null, label: t('common.understood'), primary: true }], cancelLabel: null });
+    return;
+  }
+  const choice = await choiceDialog({
+    title: t('copy.title'), text: safetyCopyText(),
+    options: [
+      { value: 'rescue', label: t('copy.rescue'), primary: true },
+      { value: 'delete', label: t('copy.delete'), danger: true },
+    ],
+    cancelLabel: t('common.later'),
+  });
+  if (choice === 'rescue') { await rescueFromSafetyCopy(); return; }
+  if (choice !== 'delete') return;
+  const ok = await confirmDialog({ title: t('copy.deleteTitle'), text: t('copy.deleteText'), okLabel: t('common.delete'), danger: true });
+  if (!ok) return;
+  await deleteSafetyCopy();
+  safetyCopy.status = 'off';
+  safetyCopy.counts = null;
+  renderSafetyCopy();
+  updateBackupReminder();
+  scheduleSafetyCopy(0);
+}
+
+function safetyCopyText() {
+  const { status, counts, skipped } = safetyCopy;
+  if (status === 'frozen') return t('copy.frozen').replace('{list}', dataCountsText(counts || {}));
+  if (status === 'failed') return t('copy.statusFailed');
+  if (status === 'waiting') return t('copy.statusWaiting');
+  if (status === 'ok') return t('copy.statusOk') + (skipped ? ` ${t('copy.skipped').replace('{recs}', tPlural(skipped, 'count.recOne', 'count.recMany'))}` : '');
+  return t('copy.statusSoon');
+}
+
+function renderSafetyCopy() {
+  const row = $('#btn-safety-copy');
+  if (!row) return;
+  row.hidden = !navigator.storageBuckets;
+  $('#safety-copy-status').textContent = safetyCopyText();
+}
+
+$('#btn-safety-copy').addEventListener('click', () => {
+  openSafetyCopySettings().catch((err) => bannerError(t('copy.failed'), 'COPY', err));
+});
+
+function initSafetyCopy() {
+  if (!navigator.storageBuckets || storageUnavailable) return;
+  scheduleSafetyCopy(COPY_START_DELAY_MS);
+  // Beim Verlassen gleich nachziehen, vor allem Löschungen.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && (safetyCopy.dirty.size || safetyCopy.deleted.size)) syncSafetyCopy();
+  });
 }
 
 /* ==========================================================================
@@ -3917,6 +4370,7 @@ async function renderSettings() {
   await renderStorage();
   renderBackupAge();
   renderAutoBackupUi();
+  renderSafetyCopy();
   renderDropboxSetting();
   await renderExportCount();
   await renderStorageManager();
@@ -5884,6 +6338,11 @@ $('#btn-wipe').addEventListener('click', async () => {
     playerLyricsNote = null;
     playerSong = null;
     renderPendingTake();
+    // Die Schutzkopie zuerst: Bliebe sie übrig, böte die App das Gelöschte
+    // gleich wieder zum Zurückholen an.
+    safetyCopy.stopped = true;
+    tellOtherWindows({ type: 'copy-stop' });
+    await deleteSafetyCopy();
     await DB.wipe();
     clearDebugLog();
     clearErrorLog();
@@ -5914,6 +6373,7 @@ try {
     dataChannel = new BroadcastChannel('chorapp-data');
     dataChannel.onmessage = (e) => {
       if (e.data?.type === 'settings') { onSettingsFromOtherWindow(e.data.patch); return; }
+      if (e.data?.type === 'copy-stop') { safetyCopy.stopped = true; return; }
       if (e.data?.type === 'data') { onDataFromOtherWindow(e.data.types); return; }
       if (e.data?.type !== 'wiped') return;
       wipedElsewhere = true; // ohne Rückfrage neu laden, auch mitten in einer Aufnahme
@@ -5957,6 +6417,7 @@ function onDataChanged(changes) {
     if (type && SHARED_TYPES.has(type)) otherWindowTypes.add(type);
   }
   if (changes.some((c) => c.store === 'meta' && c.key !== DATA_LINE_KEY)) updateDataMemoSoon();
+  noteCopyChanges(changes);
   // Gebündelt: ein Import schreibt in vielen kleinen Schritten.
   if (otherWindowTypes.size && !otherWindowTimer) {
     otherWindowTimer = setTimeout(() => {
@@ -23219,22 +23680,26 @@ async function startFirstRun() {
 
 /** Der Browser hat die Daten gelöscht: sagen, was weg ist, und den Weg zurück anbieten. */
 async function offerDataLossRestore() {
-  const { memo } = dataLoss;
+  const { memo, copy } = dataLoss;
   const list = dataCountsText(memo);
   const text = [
     t('loss.text'),
     list ? t('loss.before').replace('{list}', list) : '',
     memo.backupAt ? t('loss.backup').replace('{date}', new Date(memo.backupAt).toLocaleDateString(currentLocale(), { dateStyle: 'medium' })) : '',
+    copy ? t('loss.copy').replace('{list}', dataCountsText(copy)) : '',
     t('loss.songs'),
   ].filter(Boolean).join(' ');
   const choice = await choiceDialog({
     title: t('loss.title'), text,
     options: [
-      { value: 'restore', label: t('welcome.restore'), primary: true },
+      copy && { value: 'copy', label: t('copy.rescue'), primary: true },
+      { value: 'restore', label: t('welcome.restore'), primary: !copy },
       { value: 'fresh', label: t('loss.fresh') },
-    ],
+    ].filter(Boolean),
     cancelLabel: t('common.later'),
   });
+  // Danach lädt die App neu; bei einem Fehler bleibt alles, wie es ist.
+  if (choice === 'copy') { await rescueFromSafetyCopy(); return; }
   if (choice === 'fresh' || (choice === 'restore' && await startBackupRestore())) await settleDataLoss();
 }
 
@@ -24491,6 +24956,18 @@ function backupReminderDue({ days, workCount, recCount }) {
 
 async function updateBackupReminder() {
   const box = $('#backup-reminder');
+
+  if (safetyCopy.status === 'frozen' && !safetyCopy.dismissed) {
+    box.textContent = '';
+    box.append(
+      el('p', { style: 'margin:0 0 10px', text: safetyCopyText() }),
+      el('div', { style: 'display:flex; flex-wrap:wrap; gap:8px' },
+        el('button', { class: 'btn', type: 'button', text: t('copy.rescue'), onclick: () => rescueFromSafetyCopy() }),
+        el('button', { class: 'btn', type: 'button', text: t('common.later'),
+          onclick: () => { safetyCopy.dismissed = true; updateBackupReminder(); } })));
+    box.hidden = false;
+    return;
+  }
 
   // Hängt die automatische Sicherung (Erlaubnis fehlt, Ordner weg, Speicher
   // voll), sagt die Songs-Seite das — sonst wiegte sie sich in Sicherheit.
@@ -25886,6 +26363,24 @@ function runSelfTests() {
       [{ memo: null, counts: {}, hasLine: true, dbLoss: 'total' }, true], // beschädigt
       [{ memo, counts: { loops: 1 }, hasLine: false }, false],         // Bestand aus der Zeit vor der Kennung
     ]) if (isDataLoss(args) !== expected) failed.push(`isDataLoss(${JSON.stringify(args)}) müsste ${expected} sein`);
+  }
+
+  checks++;
+  {
+    const lied = { key: 'song:a', type: 'song', title: 'A', tracks: [{ fileKey: 't' }], scores: [{ fileKey: 'eigen', own: true, size: 5 }, { fileKey: 'chor', size: 5 }] };
+    const rec = (n, size) => ({ key: `recording:${n}`, type: 'recording', fileKey: `f${n}`, size, createdAt: `2026-01-0${n}` });
+    const klein = copyRecords([lied, rec(1, 40), rec(2, 40), rec(3, 200)], 90, 100);
+    if (klein.records.map((r) => r.key).join() !== 'song:a,recording:2,recording:1' || klein.skipped !== 1) failed.push(`copyRecords: ${klein.records.map((r) => r.key)} / ${klein.skipped}`);
+    if (klein.records[0].tracks.length || klein.records[0].scores.length !== 1) failed.push('copyRecords: nur eigene Noten, keine Stimmen');
+    const now = 1e12;
+    const plan = (x) => copyPlan({ main: [], copy: [rec(1, 1), rec(2, 1), rec(3, 1)], files: new Set(), now, deleted: new Set(['recording:1']), missing: { 'recording:2': now - 31 * 864e5 }, ...x });
+    // Leerer Bestand: nur bewusst Gelöschtes und lange Fehlendes verschwindet.
+    if (plan().remove.join() !== 'recording:1,recording:2' || plan().missing['recording:3'] !== now) failed.push(`copyPlan: ${JSON.stringify(plan())}`);
+    const gleich = copyPlan({ main: [rec(1, 1)], copy: [rec(1, 1)], files: new Set(['f1']), now });
+    if (gleich.put.length || gleich.remove.length) failed.push('copyPlan: ohne Änderung ist nichts zu tun');
+    const note = (key, text) => ({ key, type: 'note', songTitle: 'A', text });
+    const zurueck = rescuePlan([note('note:1', 'alt'), rec(1, 1), { key: 'settings', type: 'settings', x: 1 }], [note('note:2', 'neu'), { key: 'settings', type: 'settings' }]);
+    if (JSON.stringify(zurueck.map((r) => [r.key, r.text])) !== '[["note:2","neu\\n\\nalt"],["recording:1",null]]') failed.push(`rescuePlan: ${JSON.stringify(zurueck)}`);
   }
 
   // Umbenannter Song: unter dem früheren Titel weiter auffindbar, der genaue
@@ -32354,6 +32849,10 @@ async function boot() {
       sessionStorage.removeItem(WIPED_FLAG);
       banner(t('msg.allDataDeleted'), { kind: 'ok' });
     }
+    if (sessionStorage.getItem(RESCUED_FLAG) === '1') {
+      sessionStorage.removeItem(RESCUED_FLAG);
+      banner(`${t('copy.done')} ${t('backup.restoreImportSongs')}`, { kind: 'ok', timeout: 0, action: { label: t('player.repair'), onClick: () => showView('import') } });
+    }
   } catch { /* z.B. privater Modus */ }
 
   if (storageUnavailable) {
@@ -32384,6 +32883,7 @@ async function boot() {
     offerRecDrafts().catch((err) => logAppError('REC-DRAFT', err));
   }
   initAutoBackup();
+  initSafetyCopy();
   maybeAskDarkMode();
   syncThemeStart();
   registerServiceWorker();
