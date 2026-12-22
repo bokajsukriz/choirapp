@@ -90,10 +90,10 @@ const SHELL = [...SHELL_REQUIRED, ...SHELL_OPTIONAL];
 // kommen aus dem alten Cache statt aus dem Netz, und eine Datei, die nicht zu
 // dieser Fassung gehört (halb ausgeliefertes Update), wird nie gespeichert.
 const SHELL_HASHES = {
-  './index.html': '72d0be9bbdc6ced7',
-  './app.js': '402da4154456406d',
+  './index.html': '698d2d21430d3b52',
+  './app.js': 'be85dcb7a2036ca1',
   './lightshow.js': '784eed251e939a14',
-  './strings.js': 'c7b502e23157d056',
+  './strings.js': 'c19edf2db4afde1c',
   './zip-reader.js': 'c7208dcad0821402',
   './signalsmith-stretch.js': '252cd583024331f7',
   './boot-guard.js': '878c921b0431f2dd',
