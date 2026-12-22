@@ -1,0 +1,26 @@
+# Lokale Claude-Code-Einstellungen: können freigegebene Befehle samt
+# Zugangsdaten im Klartext enthalten.
+.claude/settings.local.json
+
+# Interne Arbeitsunterlagen: dieses Repo ist öffentlich (siehe CLAUDE.md).
+/docs/
+/intern/
+/shots/
+ARBEITSANWEISUNG*
+BERICHT*
+FORTSCHRITT*
+REVIEW*
+ENTWURF*
+AUDIT*
+*-PLAN.md
+*-PLAN-[0-9]*.md
+*-BERICHT.md
+*-HANDOVER.md
+
+# Sicherungen, Protokolle und Zugangsdaten
+chor-app-sicherung*
+chor-app-backup*
+*.log
+.env*
+
+.DS_Store

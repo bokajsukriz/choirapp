@@ -1,0 +1,1340 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<!-- Wie index.html: nichts außer der eigenen Herkunft (kein Datenabfluss per fetch/Bild/Schrift).
+     Anders als dort 'unsafe-inline' für Skripte — die Seite steckt in einem Inline-Skript;
+     Hashes müssten bei jeder Änderung von Hand nachgezogen werden (kein Build-Schritt). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'self'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Metronom</title>
+<!--
+  METRONOM — eigenständiges Tool (Einstellungen → Tools → Metronom). Wie
+  der Spielplatz als Vollbild-iframe eingebettet (?embedded=1, siehe
+  openToolFrame in app.js; der Schließen-Knopf gehört der App), offline über
+  SHELL_OPTIONAL in sw.js, keine STRINGS (vorerst nur Deutsch), keine
+  Abhängigkeiten. Funktioniert auch direkt im Browser geöffnet.
+
+  Zeitraster: 12 Ticks je Viertel — damit gehen Achtel (6), Triolen (4) und
+  Sechzehntel (3) ohne Rundung auf. Lookahead-Scheduler auf der Audio-Uhr
+  wie im Groove Lab; die Anzeige folgt per requestAnimationFrame den
+  tatsächlich geplanten Zeiten, nicht dem setTimeout-Takt.
+
+  Hintergrund: Läuft das Metronom, wenn die App die Ebene schließt, bleibt
+  das iframe bestehen (nur ausgeblendet) und spielt weiter. Die Seite meldet
+  der App dazu per postMessage ihren Stand ({type:'chor-metronome', running,
+  bpm, showFab, beat?, level?}; siehe notifyParent) und nimmt Befehle an
+  ({type:'chor-metronome-cmd', action:'stop'|'status'}). Ein ausgeblendetes
+  iframe bekommt kein requestAnimationFrame — deshalb übernimmt dann der
+  Scheduler-Takt (pump) Anzeige, Trainer-Stand und Sleeptimer.
+
+  Einstellungen merkt sich das Tool über window.parent.chorToolStorage
+  (von app.js bereitgestellt, IndexedDB-meta-Store) — nicht localStorage,
+  der ist in dieser App dem Fehlerprotokoll vorbehalten. Direkt geöffnet
+  gibt es diese Ablage nicht; dann gilt der Stand nur bis zum Neuladen.
+-->
+<style>
+  :root {
+    --accent: #F868B0; --accent-rgb: 248,104,176;
+    --accent-foreground: #db0a73; --accent-ink: #241b3d;
+    --bg: #fff7ec; --surface: #ffffff; --surface-2: #fff1e2; --line: #f1ddd0;
+    --text: #241b3d; --muted: #766a91; --ok: #2f9e5b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column; color: var(--text);
+    background: radial-gradient(120% 90% at 12% -10%, rgba(var(--accent-rgb), .14), transparent 55%), var(--bg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; -webkit-tap-highlight-color: transparent; background: none; border: 0; }
+  button:focus-visible, input:focus-visible { outline: 3px solid var(--accent-foreground); outline-offset: 2px; }
+  svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  [hidden] { display: none !important; }
+
+  /* Kopf (.k-head, .k-round, .k-title) kommt aus ueben.css. */
+
+  main { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 16px 18px; }
+
+  /* ---- Bühne: Schläge, Tempo ---- */
+  .hero {
+    border-radius: 24px; padding: 16px 14px 14px; margin-bottom: 14px;
+    background: linear-gradient(160deg, rgba(var(--accent-rgb), .16), rgba(var(--accent-rgb), .04)), var(--surface);
+    border: 1px solid rgba(var(--accent-rgb), .3);
+    box-shadow: 0 10px 30px -18px rgba(var(--accent-rgb), .8);
+  }
+  /* Schläge als Kreise. Stufen: betont = vollfarbig, mittel = heller,
+     normal = heller und halb gefüllt, stumm = leer (nur Rand). */
+  .beats { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
+  .beat {
+    width: 38px; height: 38px; border-radius: 50%; padding: 0; position: relative; overflow: hidden;
+    border: 2px solid var(--accent); background: var(--surface);
+    transition: transform .08s;
+  }
+  .beat::after { content: ""; position: absolute; inset: 0; }
+  .beat[data-level="3"]::after { background: var(--accent); }
+  .beat[data-level="2"]::after { background: rgba(var(--accent-rgb), .45); }
+  .beat[data-level="1"]::after { background: linear-gradient(to top, rgba(var(--accent-rgb), .45) 50%, transparent 50%); }
+  .beat[data-level="1"], .beat[data-level="2"] { border-color: rgba(var(--accent-rgb), .6); }
+  .beat[data-level="0"] { border-color: rgba(var(--accent-rgb), .3); }
+  .beat.is-now { transform: scale(1.18); box-shadow: 0 0 0 4px rgba(var(--accent-rgb), .25); }
+  .beats.is-silent .beat { opacity: .35; }
+  .beats.is-many { gap: 4px; }
+  .beats.is-many .beat { width: 22px; height: 22px; }
+
+  .tempo-row { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; margin-top: 14px; }
+  .round-btn { width: 48px; height: 48px; border-radius: 50%; border: 1px solid var(--line); background: var(--surface); font-size: 1.4rem; font-weight: 700; line-height: 1; touch-action: manipulation; }
+  .bpm-display { text-align: center; }
+  .bpm-value { font-size: 4rem; font-weight: 800; line-height: 1; letter-spacing: -.03em; font-variant-numeric: tabular-nums; display: inline-block; }
+  .bpm-value.is-pulse { animation: pulse .14s ease-out; }
+  @keyframes pulse { from { transform: scale(1.06); color: var(--accent-foreground); } to { transform: none; } }
+  .bpm-unit { font-size: .74rem; font-weight: 800; color: var(--muted); letter-spacing: .06em; }
+  .tempo-name { color: var(--accent-foreground); }
+  input[type=range] { width: 100%; accent-color: var(--accent-foreground); }
+  .tempo-slider { margin-top: 10px; }
+  .silent-msg { text-align: center; font-weight: 800; font-size: .8rem; color: var(--accent-foreground); min-height: 1.2em; margin: 8px 0 0; }
+
+  /* ---- Karten ---- */
+  .card { border: 1px solid var(--line); border-radius: 20px; padding: 14px; margin-bottom: 12px; background: rgba(255, 255, 255, .72); }
+  .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .card-icon { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; background: rgba(var(--accent-rgb), .15); color: var(--accent-foreground); flex: 0 0 auto; }
+  .card-icon svg { width: 16px; height: 16px; }
+  .card-head h2 { margin: 0; font-size: .76rem; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; }
+  .sub-label { display: block; font-size: .62rem; font-weight: 800; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin: 12px 0 6px; }
+  .sub-label:first-of-type { margin-top: 0; }
+  .foot-note { color: var(--muted); font-size: .68rem; line-height: 1.4; margin: 10px 0 0; }
+
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; background: var(--surface); padding: 7px 12px; font-size: .74rem; font-weight: 700; color: var(--muted); }
+  .chip[aria-pressed="true"] { background: rgba(var(--accent-rgb), .16); border-color: var(--accent-foreground); color: var(--accent-foreground); }
+  .chip:disabled { opacity: .35; cursor: default; }
+
+  /* Taktart · Unterteilung · Klang als Dropdowns in einer Zeile. */
+  .sel-row { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.1fr) minmax(0, 1.3fr); gap: 8px; }
+  .sel { display: block; min-width: 0; }
+  .sel .sub-label { margin: 0 0 5px 2px; }
+  .sel select {
+    width: 100%; min-width: 0; height: 44px; padding: 0 26px 0 12px; border-radius: 14px;
+    border: 1px solid var(--line); background: var(--surface); color: var(--text); font: inherit; font-size: .82rem; font-weight: 700;
+    appearance: none; -webkit-appearance: none; text-overflow: ellipsis;
+    background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position: calc(100% - 15px) 19px, calc(100% - 10px) 19px; background-size: 5px 5px; background-repeat: no-repeat;
+  }
+  .sel select:disabled { opacity: .45; }
+  .sel select:focus-visible { outline: 3px solid var(--accent-foreground); outline-offset: 2px; }
+  .grouping-box .sub-label { margin-top: 14px; }
+  .loop-extra { margin-top: 14px; }
+  .sheet { position: fixed; inset: 0; background: rgba(36,27,61,.35); display: flex; align-items: flex-end; justify-content: center; z-index: 5; }
+  .sheet-card { width: 100%; max-width: 520px; max-height: 88%; overflow-y: auto; background: var(--bg); border-radius: 22px 22px 0 0; padding: 18px 16px max(18px, env(safe-area-inset-bottom)); }
+  .sheet-title { margin: 0 0 14px; font-size: 1.05rem; font-weight: 800; }
+  .sheet-card .extra { border-top: 1px solid var(--line); padding: 12px 0; }
+  .sheet-card .sheet-close { display: flex; margin: 14px auto 0; min-width: 160px; justify-content: center; }
+  .k-head .k-round[data-open-settings] { margin-left: auto; }
+
+  .extra { border-top: 1px solid var(--line); padding: 12px 0 2px; }
+  .extra:first-of-type { border-top: 0; padding-top: 0; }
+  .card-head + .extra { border-top: 0; padding-top: 0; }
+  .extra-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .extra-title { font-size: .82rem; font-weight: 800; }
+  .extra-sub { display: block; font-size: .68rem; font-weight: 600; color: var(--muted); margin-top: 2px; }
+  .extra-body { margin-top: 10px; display: grid; gap: 8px; }
+  .extra-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: .76rem; font-weight: 700; }
+  .stepper { display: inline-flex; align-items: center; gap: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 3px; }
+  .stepper button { width: 30px; height: 30px; border-radius: 50%; font-weight: 800; font-size: 1rem; }
+  .stepper button:active { background: var(--surface-2); }
+  .stepper output { min-width: 48px; text-align: center; font-weight: 800; font-size: .82rem; font-variant-numeric: tabular-nums; }
+  .progress { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+  .progress i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+
+  .switch { position: relative; display: inline-flex; flex: 0 0 auto; cursor: pointer; }
+  .switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .switch-track { width: 42px; height: 26px; border-radius: 999px; background: var(--line); position: relative; transition: background .15s; }
+  .switch-track::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(36,27,61,.3); transition: transform .15s; }
+  .switch input:checked + .switch-track { background: var(--accent); }
+  .switch input:checked + .switch-track::after { transform: translateX(16px); }
+  .switch input:focus-visible + .switch-track { outline: 3px solid var(--accent-foreground); outline-offset: 2px; }
+
+  /* ---- Transportleiste ---- */
+  /* Fußleiste: .k-foot, Play: .k-play--lg, Tap: .k-btn--ghost aus ueben.css. */
+  .transport { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; }
+  .status { font-size: .78rem; font-weight: 700; min-width: 0; }
+  .status small { display: block; font-size: .68rem; color: var(--muted); font-weight: 600; }
+  .tap-btn { min-width: 64px; height: 48px; }
+  .tap-btn.is-tapped { background: rgba(var(--accent-rgb), .2); }
+
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+  /* Konfetti B2: Chips behalten ihre Höhe, die Trefferfläche wächst auf 44 px. */
+  .chip { position: relative; }
+  .chip::before { content: ''; position: absolute; inset: -7px -2px; }
+</style>
+<!-- Gemeinsame Designsprache „Konfetti B2“ (Kopf, Fußleiste, Tokens); nach dem eigenen <style>. -->
+<link rel="stylesheet" href="./ueben.css">
+</head>
+<body>
+<header class="k-head">
+  <!-- Zurück: eingebettet schließt es das Tool (die App blendet ihr ✕ per data-own-back aus), eigenständig versteckt. -->
+  <button class="k-round" type="button" data-own-back-btn aria-label="Zurück" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
+  <div class="k-titles"><h1 class="k-title">Metronom</h1></div>
+  <button class="k-round" type="button" data-open-settings aria-label="Einstellungen" aria-expanded="false" title="Einstellungen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg></button>
+</header>
+
+<main>
+  <section class="hero" aria-label="Tempo und Schläge">
+    <div class="beats" role="group" aria-label="Betonung je Schlag — antippen: betont, mittel, normal, stumm"></div>
+    <div class="tempo-row">
+      <button class="round-btn" type="button" data-bpm="-1" aria-label="Langsamer">−</button>
+      <div class="bpm-display">
+        <output class="bpm-value" aria-live="off">100</output>
+        <div class="bpm-unit"><span class="bpm-ref">♩ =</span> BPM · <span class="tempo-name"></span></div>
+      </div>
+      <button class="round-btn" type="button" data-bpm="1" aria-label="Schneller">+</button>
+    </div>
+    <input class="tempo-slider" type="range" min="30" max="250" value="100" aria-label="Tempo in BPM">
+    <p class="silent-msg" role="status"></p>
+  </section>
+
+  <!-- Taktart, Unterteilung und Klang (Klicks und Drumloops der Taktart) in einer Zeile. -->
+  <section class="card">
+    <div class="sel-row">
+      <label class="sel"><span class="sub-label">Taktart</span><select data-select="meter" aria-label="Taktart"></select></label>
+      <label class="sel"><span class="sub-label">Unterteilung</span><select data-select="subdivision" aria-label="Unterteilung"></select></label>
+      <label class="sel"><span class="sub-label">Klang</span><select data-select="sound" aria-label="Klang oder Drumloop"></select></label>
+    </div>
+    <div class="grouping-box" hidden>
+      <span class="sub-label">Gruppierung</span>
+      <div class="chip-row" data-chips="grouping"></div>
+    </div>
+    <div class="extra-line loop-extra" hidden>
+      <span>Klick zusätzlich zum Drumloop</span>
+      <label class="switch"><input type="checkbox" role="switch" data-switch="clickWithLoop" aria-label="Klick zusätzlich zum Drumloop"><span class="switch-track"></span></label>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <span class="card-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4Z"/></svg></span>
+      <h2>Tools</h2>
+    </div>
+
+    <div class="extra">
+      <div class="extra-head">
+        <span class="extra-title">Tempo-Trainer</span>
+        <label class="switch"><input type="checkbox" role="switch" data-switch="trainer" aria-label="Tempo-Trainer: wird Takt für Takt schneller bis zum Zieltempo"><span class="switch-track"></span></label>
+      </div>
+      <div class="extra-body" data-body="trainer">
+        <div class="extra-line"><span>Zieltempo</span><span class="stepper" data-stepper="trainerTarget"></span></div>
+        <div class="extra-line"><span>Schneller um</span><span class="stepper" data-stepper="trainerStep"></span></div>
+        <div class="extra-line"><span>alle</span><span class="stepper" data-stepper="trainerEvery"></span></div>
+        <div class="progress" aria-hidden="true"><i class="trainer-progress"></i></div>
+      </div>
+    </div>
+
+    <div class="extra">
+      <div class="extra-head">
+        <span class="extra-title">Stummtakte</span>
+        <label class="switch"><input type="checkbox" role="switch" data-switch="gap" aria-label="Stummtakte: zwischendurch still"><span class="switch-track"></span></label>
+      </div>
+      <div class="extra-body" data-body="gap">
+        <div class="extra-line"><span>Hörbar</span><span class="stepper" data-stepper="gapPlay"></span></div>
+        <div class="extra-line"><span>Stumm</span><span class="stepper" data-stepper="gapMute"></span></div>
+      </div>
+    </div>
+
+    <div class="extra">
+      <div class="extra-head">
+        <span class="extra-title">Sleeptimer</span>
+        <label class="switch"><input type="checkbox" role="switch" data-switch="timer" aria-label="Sleeptimer: stoppt nach der gewählten Zeit"><span class="switch-track"></span></label>
+      </div>
+      <div class="extra-body" data-body="timer">
+        <div class="chip-row" data-chips="timerMinutes"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Einstellungen (Zahnrad oben rechts): selten gebraucht, deshalb nicht auf der Hauptseite. -->
+<div class="sheet settings-sheet" hidden>
+  <div class="sheet-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <h2 class="sheet-title" id="settings-title">Einstellungen</h2>
+    <div class="extra">
+      <div class="extra-head">
+        <span><span class="extra-title">Bildschirm anlassen</span><span class="extra-sub">Solange das Metronom läuft, geht das Display nicht aus</span></span>
+        <label class="switch"><input type="checkbox" role="switch" data-switch="keepAwake" aria-label="Bildschirm anlassen"><span class="switch-track"></span></label>
+      </div>
+    </div>
+    <div class="extra">
+      <div class="extra-head">
+        <span><span class="extra-title">Schnellzugriff-Knopf</span><span class="extra-sub">Beim Schließen läuft das Metronom weiter — ein kleiner Knopf oben links holt es zurück oder stoppt es</span></span>
+        <label class="switch"><input type="checkbox" role="switch" data-switch="showFab" aria-label="Schnellzugriff-Knopf zeigen, solange das Metronom im Hintergrund läuft"><span class="switch-track"></span></label>
+      </div>
+    </div>
+    <div class="extra" data-extra="vibrate">
+      <div class="extra-head">
+        <span><span class="extra-title">Vibration</span><span class="extra-sub">Jeder Schlag auch spürbar (nur Android)</span></span>
+        <label class="switch"><input type="checkbox" role="switch" data-switch="vibrate" aria-label="Vibration"><span class="switch-track"></span></label>
+      </div>
+    </div>
+    <p class="foot-note">Tastatur: Leertaste startet/stoppt, Pfeil hoch/runter ändert das Tempo, T tippt das Tempo ein.</p>
+    <button class="sheet-close k-btn" type="button" data-close-settings>Fertig</button>
+  </div>
+</div>
+
+<footer class="k-foot">
+  <div class="transport">
+    <button class="play k-play k-play--lg" type="button" aria-label="Starten"></button>
+    <p class="status" role="status" aria-live="polite">Bereit<small>am besten mit Kopfhörern</small></p>
+    <button class="tap-btn k-btn k-btn--ghost" type="button" aria-label="Tempo eintippen">Tap</button>
+  </div>
+</footer>
+
+<script>
+(function () {
+  'use strict';
+
+  const EMBEDDED = new URLSearchParams(location.search).has('embedded');
+  if (EMBEDDED) {
+    document.documentElement.classList.add('is-embedded');
+    // Eigener runder Zurück-Knopf: die App blendet dann ihr ✕ aus (data-own-back).
+    document.documentElement.setAttribute('data-own-back', '');
+  }
+  // In der App eingebettet: deren Akzentfarbe übernehmen (gleiche Herkunft).
+  try {
+    if (window.parent !== window) {
+      const appStyle = getComputedStyle(window.parent.document.documentElement);
+      const accent = appStyle.getPropertyValue('--accent').trim();
+      const rgb = appStyle.getPropertyValue('--accent-rgb').trim();
+      if (/^#[0-9a-f]{6}$/i.test(accent)) document.documentElement.style.setProperty('--accent', accent);
+      if (/^\d+,\s*\d+,\s*\d+$/.test(rgb)) document.documentElement.style.setProperty('--accent-rgb', rgb);
+      // Dunkle Textvariante der Akzentfarbe (≥ 4,5:1, deriveAccentForeground in app.js).
+      const fg = appStyle.getPropertyValue('--accent-foreground').trim();
+      if (/^#[0-9a-f]{6}$/i.test(fg)) document.documentElement.style.setProperty('--accent-foreground', fg);
+    }
+  } catch { /* eigenständig geöffnet oder fremde Herkunft: Standardfarbe */ }
+
+  const backBtn = document.querySelector('[data-own-back-btn]');
+  backBtn.hidden = !EMBEDDED || window.parent === window;
+  backBtn.addEventListener('click', () => { if (window.parent !== window) window.parent.postMessage({ type: 'chor-tool-close' }, location.origin); });
+
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  /* ------------------------------------------------------------------------
+     INHALT
+     ------------------------------------------------------------------------ */
+
+  const TICKS_PER_QUARTER = 12;
+
+  // Tempo-Bezug (gleich in Metronom, Rhythmus-Training und Groove Lab):
+  // in 6/8 und 12/8 zählt die punktierte Viertel, in 7/8 die Achtel, sonst
+  // die Viertel. Beim Taktartwechsel bleibt die Achtel gleich schnell.
+  const TEMPO_EIGHTHS = { '6/8': 3, '12/8': 3, '7/8': 1 };
+  const eighthsPerBeat = (meterId) => TEMPO_EIGHTHS[meterId] ?? 2;
+  const tempoSymbol = (meterId) => ({ 1: '♪', 2: '♩', 3: '♩.' })[eighthsPerBeat(meterId)];
+  // Vorwahl der Gruppierung für ungerade Takte (setzt nur die Betonungen).
+  const GROUPINGS = {
+    '7/8': [['2+2+3', [3, 1, 2, 1, 2, 1, 1]], ['2+3+2', [3, 1, 2, 1, 1, 2, 1]], ['3+2+2', [3, 1, 1, 2, 1, 2, 1]]],
+    '5/4': [['3+2', [3, 1, 1, 2, 1]], ['2+3', [3, 1, 2, 1, 1]]],
+  };
+
+  // Betonung: 3 = betont, 2 = mittel, 1 = normal, 0 = stumm. Die Vorgaben
+  // bilden die übliche Gruppierung ab (6/8 = 3+3, 7/8 = 2+2+3 …).
+  const METERS = [
+    { id: '2/4', beats: 2, unit: 12, accents: [3, 1] },
+    { id: '3/4', beats: 3, unit: 12, accents: [3, 1, 1] },
+    { id: '4/4', beats: 4, unit: 12, accents: [3, 1, 2, 1] },
+    { id: '5/4', beats: 5, unit: 12, accents: [3, 1, 1, 2, 1] },
+    { id: '6/8', beats: 6, unit: 6, accents: [3, 1, 1, 2, 1, 1] },
+    { id: '7/8', beats: 7, unit: 6, accents: [3, 1, 2, 1, 2, 1, 1] },
+    { id: '12/8', beats: 12, unit: 6, accents: [3, 1, 1, 2, 1, 1, 2, 1, 1, 2, 1, 1] },
+  ];
+  // Unterteilung in Ticks; für Achtel-Takte gibt es nur Sechzehntel.
+  const SUBDIVISIONS = [
+    { id: 'none', label: 'keine', ticks: 0 },
+    { id: 'eighth', label: 'Achtel', ticks: 6, quarterOnly: true },
+    { id: 'triplet', label: 'Triolen', ticks: 4, quarterOnly: true },
+    { id: 'sixteenth', label: 'Sechzehntel', ticks: 3 },
+  ];
+
+  const SOUNDS = [
+    { id: 'click', label: 'Klick', icon: '<path d="M4 12h3l3-7 4 14 3-7h3"/>' },
+    { id: 'wood', label: 'Holzblock', icon: '<rect x="3" y="8" width="18" height="8" rx="2"/><path d="M7 12h10"/>' },
+    { id: 'beep', label: 'Elektro', icon: '<path d="M3 12h4V7h5v10h5v-5h4"/>' },
+    { id: 'cowbell', label: 'Kuhglocke', icon: '<path d="M8 4h8l3 14H5Z"/><path d="M10 21h4"/>' },
+    { id: 'soft', label: 'Sanft', icon: '<circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7" opacity=".5"/><circle cx="12" cy="12" r="10.5" opacity=".25"/>' },
+    { id: 'drums', label: 'Drumloop', icon: '<ellipse cx="12" cy="8" rx="8" ry="3"/><path d="M4 8v8c0 1.7 3.6 3 8 3s8-1.3 8-3V8"/><path d="M15 3l5 3M9 3 4 6"/>' },
+  ];
+
+  // Drumloops: Positionen in Ticks innerhalb EINES Takts (12 je Viertel,
+  // Achtel = 6, Sechzehntel = 3, Triolen-Achtel = 4). Ein Eintrag ist ein
+  // Tick (Stärke 1) oder [Tick, Stärke 0,2–1]. variation spielt jeden 4. Takt
+  // (kleiner Fill), variationFirst nur im allerersten Takt (Crash zum Einstieg).
+  // Grooves von einer Drummerin/Musikpädagogin für den Popchor entworfen:
+  // Puls klar, nicht überladen, Hi-Hat mit Betonung auf den Zählzeiten.
+  // Instrumente: echte Samples (samples/drums/, VCSL) — ride und shaker synthetisch.
+  const LOOPS = [
+    // Pop: gerade Achtel, Kick auf 1, 3 und 3+, Backbeat auf 2 und 4
+    { id: 'pop', label: 'Pop', meter: '4/4',
+      kick: [0, [24, .9], [30, .7]], snare: [12, 36],
+      hat: [[0, .85], [6, .5], [12, .75], [18, .5], [24, .8], [30, .5], [36, .75], [42, .5]],
+      variation: { kick: [0, [24, .9], [30, .7]], snare: [12, 36, [45, .6]], hat: [[0, .85], [6, .5], [12, .75], [18, .5], [24, .8], [30, .5], [36, .75]], open: [[42, .6]] },
+      variationFirst: { kick: [0, [24, .9], [30, .7]], snare: [12, 36], crash: [[0, .7]], hat: [[6, .5], [12, .75], [18, .5], [24, .8], [30, .5], [36, .75], [42, .5]] } },
+    // Pop-Ballade: ruhig, Sidestick auf 2 und 4, leise Achtel-Hi-Hat, weiche Kick mit Vorschlag zur 3
+    { id: 'ballade', label: 'Pop-Ballade', meter: '4/4',
+      kick: [[0, .85], [22, .45], [24, .7]], rim: [[12, .8], [36, .8]],
+      hatSoft: [[0, .7], [6, .4], [12, .6], [18, .4], [24, .65], [30, .4], [36, .6], [42, .4]],
+      variation: { kick: [[0, .85], [22, .45], [24, .7]], rim: [[12, .8], [36, .8]], hatSoft: [[0, .7], [6, .4], [12, .6], [18, .4], [24, .65], [30, .4], [36, .6]], tomHi: [[42, .4]], tomLo: [[45, .45]] } },
+    // Rock: kräftige Achtel-Hi-Hat, Kick auf 1, 1+, 3, 3+, satter Backbeat
+    { id: 'rock', label: 'Rock', meter: '4/4',
+      kick: [0, [6, .7], [24, .95], [30, .75]], snare: [12, 36],
+      hat: [[0, 1], [6, .65], [12, .9], [18, .65], [24, .95], [30, .65], [36, .9], [42, .65]],
+      variation: { kick: [0, [6, .7], [24, .95], [30, .75]], snare: [12, 36, [39, .7]], hat: [[0, 1], [6, .65], [12, .9], [18, .65], [24, .95], [30, .65], [36, .9]], tomHi: [[42, .8]], tomLo: [[45, .85]] },
+      variationFirst: { kick: [0, [6, .7], [24, .95], [30, .75]], snare: [12, 36], crash: [[0, .8]], hat: [[6, .65], [12, .9], [18, .65], [24, .95], [30, .65], [36, .9], [42, .65]] } },
+    // Four-on-the-floor / Dance: Kick auf allen Vierteln, Clap auf 2 und 4, offene Hi-Hat auf den Offbeats
+    { id: 'dance', label: 'Dance', meter: '4/4',
+      kick: [0, 12, 24, 36], clap: [[12, .85], [36, .85]], open: [[6, .55], [18, .55], [30, .55], [42, .55]],
+      shaker: [[3, .3], [9, .3], [15, .3], [21, .3], [27, .3], [33, .3], [39, .3], [45, .3]],
+      variation: { kick: [0, 12, 24, 36], clap: [[12, .85], [36, .85], [45, .6]], open: [[6, .55], [18, .55], [30, .55], [42, .55]], shaker: [[3, .3], [9, .3], [15, .3], [21, .3], [27, .3], [33, .3], [39, .3]] } },
+    // Funk/Soul: Sechzehntel-Gefühl, synkopierte Kick, leise Ghostnotes zwischen den Backbeats
+    { id: 'funk', label: 'Funk/Soul', meter: '4/4',
+      kick: [0, [9, .75], [30, .85], [39, .65]], snare: [12, 36], snareSoft: [[21, .35], [27, .3], [45, .35]],
+      hat: [[0, .85], [6, .55], [12, .8], [18, .55], [24, .8], [30, .55], [36, .8]], hatSoft: [[3, .35], [15, .35], [27, .35], [33, .35]], open: [[42, .5]],
+      variation: { kick: [0, [9, .75], [30, .85], [39, .65]], snare: [12, 36, [42, .6]], snareSoft: [[21, .35], [27, .3], [33, .3], [45, .45]], hat: [[0, .85], [6, .55], [12, .8], [18, .55], [24, .8], [30, .55], [36, .8], [42, .55]], hatSoft: [[3, .35], [15, .35], [27, .35]] } },
+    // Motown: Kick treibt auf allen Vierteln, harter Backbeat mit Tamburin-Shaker auf 2 und 4
+    { id: 'motown', label: 'Motown', meter: '4/4',
+      kick: [[0, .9], [12, .55], [24, .85], [36, .55]], snare: [12, 36], shaker: [[12, .8], [36, .8]],
+      hat: [[0, .7], [6, .45], [12, .6], [18, .45], [24, .65], [30, .45], [36, .6], [42, .45]],
+      variation: { kick: [[0, .9], [12, .55], [24, .85], [36, .55]], snare: [12, 36, [42, .55], [45, .75]], shaker: [[12, .8], [36, .8]], hat: [[0, .7], [6, .45], [12, .6], [18, .45], [24, .65], [30, .45], [36, .6]] } },
+    // Shuffle: triolische Achtel (lang-kurz), Kick mit Shuffle-Vorschlag, Backbeat auf 2 und 4
+    { id: 'shuffle', label: 'Shuffle', meter: '4/4',
+      kick: [0, [20, .55], [24, .9], [44, .5]], snare: [12, 36], snareSoft: [[32, .3]],
+      hat: [[0, .85], [8, .5], [12, .75], [20, .5], [24, .8], [32, .5], [36, .75], [44, .5]],
+      variation: { kick: [0, [20, .55], [24, .9]], snare: [12, 36, [40, .55], [44, .75]], snareSoft: [[32, .3]], hat: [[0, .85], [8, .5], [12, .75], [20, .5], [24, .8], [32, .5], [36, .75]] } },
+    // Swing: Ride „ding, ding-a-ding“, Fuß-Hi-Hat auf 2 und 4, gefederte Kick, leise Comping-Snare
+    { id: 'swing', label: 'Swing', meter: '4/4',
+      ride: [[0, .75], [12, .85], [20, .5], [24, .75], [36, .85], [44, .5]], hatSoft: [[12, .6], [36, .6]],
+      kick: [[0, .3], [12, .25], [24, .3], [36, .25]], snareSoft: [[32, .3]],
+      variation: { ride: [[0, .75], [12, .85], [20, .5], [24, .75], [36, .85], [44, .5]], hatSoft: [[12, .6], [36, .6]], kick: [[0, .3], [12, .25], [24, .3], [36, .25]], snareSoft: [[20, .3], [32, .4], [44, .5]] } },
+    // Bossa Nova: Sidestick-Clave, Kick „1 – a2“, leise gerade Achtel
+    { id: 'bossa', label: 'Bossa Nova', meter: '4/4',
+      kick: [[0, .75], [9, .45], [12, .7], [21, .45], [24, .75], [33, .45], [36, .7], [45, .45]],
+      rim: [[0, .75], [9, .7], [18, .7], [30, .75], [39, .7]],
+      hatSoft: [[0, .55], [6, .35], [12, .5], [18, .35], [24, .55], [30, .35], [36, .5], [42, .35]] },
+    // Reggae One-Drop: Kick und Sidestick nur auf der 3, Hi-Hat betont die Offbeats
+    { id: 'reggae', label: 'Reggae', meter: '4/4',
+      kick: [24], rim: [[24, .9]], hat: [[0, .45], [6, .75], [12, .45], [18, .75], [24, .45], [30, .75], [36, .45], [42, .75]],
+      variation: { kick: [24], rim: [[24, .9]], hat: [[0, .45], [6, .75], [12, .45], [18, .75], [24, .45], [30, .75]], tomHi: [[36, .6], [40, .55]], tomLo: [[44, .65]] } },
+    // Gospel: geswingte Achtel, Klatschen plus Snare auf 2 und 4 — zum Mitklatschen im Chor
+    { id: 'gospel', label: 'Gospel/Clap', meter: '4/4',
+      kick: [0, [20, .55], [24, .9]], clap: [12, 36], snare: [[12, .6], [36, .6]],
+      hat: [[0, .75], [8, .4], [12, .6], [20, .4], [24, .7], [32, .4], [36, .6], [44, .4]],
+      variation: { kick: [0, [20, .55], [24, .9]], clap: [12, 36, [44, .7]], snare: [[12, .6], [36, .6], [44, .5]], hat: [[0, .75], [8, .4], [12, .6], [20, .4], [24, .7], [32, .4], [36, .6]] } },
+    // Latin-Pop: zurückhaltender Dembow-Rhythmus mit Sidestick, Kick auf allen Vierteln, Shaker-Achtel
+    { id: 'latin', label: 'Latin-Pop', meter: '4/4',
+      kick: [[0, .9], [12, .7], [24, .9], [36, .7]], rim: [[9, .75], [18, .8], [33, .75], [42, .8]],
+      shaker: [[0, .45], [6, .3], [12, .45], [18, .3], [24, .45], [30, .3], [36, .45], [42, .3]], hatSoft: [[6, .4], [30, .4]] },
+    // Halftime: Snare nur auf der 3, viel Raum, Kick mit Synkope, leise Ghostnote vor der Eins
+    { id: 'halftime', label: 'Halftime', meter: '4/4',
+      kick: [0, [9, .6], [33, .7]], snare: [24], snareSoft: [[45, .3]],
+      hat: [[0, .8], [6, .45], [12, .65], [18, .45], [24, .75], [30, .45], [36, .65], [42, .45]],
+      variation: { kick: [0, [9, .6], [33, .7]], snare: [24, [42, .5]], snareSoft: [[39, .3], [45, .45]], hat: [[0, .8], [6, .45], [12, .65], [18, .45], [24, .75], [30, .45], [36, .65]], open: [[42, .5]] } },
+    // Walzer: schwere Eins mit Kick, leichte Zwei und Drei („Um-pa-pa“)
+    { id: 'walzer', label: 'Walzer', meter: '3/4',
+      kick: [0], snareSoft: [[12, .6], [24, .55]], hat: [[0, .7], [12, .5], [24, .45]],
+      variation: { kick: [0], snareSoft: [[12, .6], [24, .55], [30, .4]], hat: [[0, .7], [12, .5], [24, .45]] } },
+    // Jazz-Walzer / Ballade in 3: Ride mit geswingten Achteln, Fuß-Hi-Hat auf 2, weiche Kick auf der Eins
+    { id: 'jazzwalzer', label: 'Jazz-Walzer', meter: '3/4',
+      ride: [[0, .8], [12, .6], [20, .45], [24, .65], [32, .45]], hatSoft: [[12, .55]], kick: [[0, .5]], rim: [[24, .45]],
+      variation: { ride: [[0, .8], [12, .6], [20, .45], [24, .65], [32, .45]], hatSoft: [[12, .55]], kick: [[0, .5]], snareSoft: [[20, .3], [32, .4]] } },
+    // Marsch/Polka: Kick auf beiden Vierteln, Snare auf den Offbeats, kleiner Wirbel jeden 4. Takt
+    { id: 'marsch', label: 'Marsch/Polka', meter: '2/4',
+      kick: [0, [12, .8]], snare: [[6, .7], [18, .7]], hatSoft: [[0, .5], [12, .45]],
+      variation: { kick: [0, [12, .8]], snare: [[6, .7], [18, .8]], snareSoft: [[15, .4], [21, .5]], hatSoft: [[0, .5], [12, .45]] } },
+    // 5/4 (3+2): Kick auf den Gruppenanfängen 1 und 4, Snare auf 3 und 5
+    { id: 'fuenfvier', label: '5/4 (3+2)', meter: '5/4',
+      kick: [0, [18, .55], 36], snare: [24, 48],
+      hat: [[0, .9], [6, .45], [12, .6], [18, .45], [24, .7], [30, .45], [36, .85], [42, .45], [48, .7], [54, .45]],
+      variation: { kick: [0, [18, .55], 36], snare: [24, 48, [54, .55], [57, .7]], hat: [[0, .9], [6, .45], [12, .6], [18, .45], [24, .7], [30, .45], [36, .85], [42, .45]] } },
+    // 6/8-Ballade: ruhig wiegend, Kick auf der 1, Sidestick auf der 4, leise Achtel-Hi-Hat
+    { id: 'ballade68', label: '6/8-Ballade', meter: '6/8',
+      kick: [0, [30, .45]], rim: [[18, .8]], hatSoft: [[0, .7], [6, .4], [12, .45], [18, .65], [24, .4], [30, .45]],
+      variation: { kick: [0], rim: [[18, .8]], hatSoft: [[0, .7], [6, .4], [12, .45], [18, .65]], tomHi: [[24, .45]], tomLo: [[30, .55]] } },
+    // Afro-6/8: bewegt, Ride mit Lücke, Toms als Antwort, durchlaufender Shaker
+    { id: 'afro68', label: 'Afro 6/8', meter: '6/8',
+      kick: [0, [18, .75]], ride: [[0, .8], [12, .6], [18, .75], [24, .6], [30, .6]], rim: [[12, .55]], tomLo: [[30, .55]],
+      shaker: [[0, .4], [6, .3], [12, .35], [18, .4], [24, .3], [30, .35]],
+      variation: { kick: [0, [18, .75]], ride: [[0, .8], [12, .6], [18, .75], [24, .6], [30, .6]], rim: [[12, .55]], tomHi: [[24, .55], [27, .5]], tomLo: [[30, .6], [33, .55]], shaker: [[0, .4], [6, .3], [12, .35], [18, .4], [24, .3], [30, .35]] } },
+    // 7/8 (2+2+3): Kick markiert die Gruppenanfänge 1 und 3, Snare auf 2 und in der 3er-Gruppe
+    { id: 'siebenacht', label: '7/8 (2+2+3)', meter: '7/8',
+      kick: [0, 24], snare: [12, 36], hat: [[0, .9], [6, .45], [12, .75], [18, .45], [24, .85], [30, .45], [36, .6]],
+      variation: { kick: [0, 24], snare: [12, [33, .55], 36, [39, .65]], hat: [[0, .9], [6, .45], [12, .75], [18, .45], [24, .85], [30, .45]] } },
+    // 12/8 Blues/Slow-Rock: Triolen-Hi-Hat mit Betonung auf den Zählzeiten, Backbeat auf 2 und 4
+    { id: 'blues128', label: '12/8 Blues', meter: '12/8',
+      kick: [0, [30, .55], 36], snare: [18, 54],
+      hat: [[0, .85], [6, .4], [12, .45], [18, .75], [24, .4], [30, .45], [36, .8], [42, .4], [48, .45], [54, .75], [60, .4], [66, .45]],
+      variation: { kick: [0, [30, .55], 36], snare: [18, 54, [60, .6], [66, .75]], hat: [[0, .85], [6, .4], [12, .45], [18, .75], [24, .4], [30, .45], [36, .8], [42, .4], [48, .45], [54, .75]], tomLo: [[69, .6]] } },
+  ];
+  // Alte Loop-IDs gespeicherter Stände → nächster neuer Loop.
+  const LOOP_ALIASES = { ballad: 'ballade', disco: 'dance', waltz: 'walzer', jazzwaltz: 'jazzwalzer', march: 'marsch', polka: 'marsch', five: 'fuenfvier', folk68: 'afro68', odd78: 'siebenacht' };
+  const DRUM_KINDS = ['kick', 'snare', 'snareSoft', 'rim', 'hat', 'hatSoft', 'open', 'tomHi', 'tomLo', 'crash', 'clap', 'ride', 'shaker'];
+  /** Ein Muster ({kick: [...], …}) → Map Tick → [[Instrument, Stärke], …]. */
+  function compilePattern(pattern) {
+    const map = new Map();
+    for (const kind of DRUM_KINDS) {
+      for (const hit of pattern[kind] || []) {
+        const [tick, vel] = Array.isArray(hit) ? hit : [hit, 1];
+        if (!map.has(tick)) map.set(tick, []);
+        map.get(tick).push([kind, vel]);
+      }
+    }
+    return map;
+  }
+  for (const loop of LOOPS) {
+    loop.hits = compilePattern(loop);
+    if (loop.variation) loop.variationHits = compilePattern(loop.variation);
+    if (loop.variationFirst) loop.firstHits = compilePattern(loop.variationFirst);
+  }
+  /** Muster für Takt `bar`: erster Takt ggf. mit Crash, jeder 4. mit Fill. */
+  function loopHits(loop, bar) {
+    if (bar === 0 && loop.firstHits) return loop.firstHits;
+    if (bar % 4 === 3 && loop.variationHits) return loop.variationHits;
+    return loop.hits;
+  }
+
+  const TEMPO_NAMES = [[40, 'Grave'], [60, 'Largo'], [66, 'Larghetto'], [76, 'Adagio'], [108, 'Andante'], [120, 'Moderato'], [156, 'Allegro'], [176, 'Vivace'], [200, 'Presto'], [Infinity, 'Prestissimo']];
+  const tempoName = (bpm) => TEMPO_NAMES.find(([limit]) => bpm < limit)[1];
+
+  const STEPPERS = {
+    trainerTarget: { min: 40, max: 250, step: 1, fmt: (v) => `${v} BPM` },
+    trainerStep: { min: 1, max: 20, step: 1, fmt: (v) => `+${v} BPM` },
+    trainerEvery: { min: 1, max: 16, step: 1, fmt: (v) => `${v} ${v === 1 ? 'Takt' : 'Takte'}` },
+    gapPlay: { min: 1, max: 16, step: 1, fmt: (v) => `${v} ${v === 1 ? 'Takt' : 'Takte'}` },
+    gapMute: { min: 1, max: 16, step: 1, fmt: (v) => `${v} ${v === 1 ? 'Takt' : 'Takte'}` },
+  };
+  const TIMER_CHOICES = [5, 10, 15, 20, 30, 45, 60];
+
+  /* ------------------------------------------------------------------------
+     ZUSTAND (wird gespeichert)
+     ------------------------------------------------------------------------ */
+
+  const state = {
+    // bpm im Tempo-Bezug der Taktart (tempoRef 'beat', seit v305; vorher
+    // immer Viertel — alte Stände rechnet sanitize einmal um).
+    // eighths: genaues Tempo in Achteln pro Minute — bleibt beim
+    // Taktartwechsel unverändert, damit 4/4 → 6/8 → 4/4 nicht durch Runden
+    // wandert (auch über Speichern/Laden).
+    bpm: 100, tempoRef: 'beat', eighths: 200, meter: '4/4', subdivision: 'none', accents: {},
+    sound: 'click', loop: 'pop', clickWithLoop: false,
+    trainer: false, trainerTarget: 130, trainerStep: 2, trainerEvery: 4,
+    gap: false, gapPlay: 2, gapMute: 2,
+    timer: false, timerMinutes: 20, // timer = Sleeptimer
+    vibrate: false, keepAwake: true, showFab: true,
+  };
+
+  function sanitize(raw) {
+    if (!raw || typeof raw !== 'object') return;
+    const num = (v, lo, hi) => (typeof v === 'number' && Number.isFinite(v) ? clamp(Math.round(v), lo, hi) : null);
+    const set = (key, value) => { if (value !== null && value !== undefined) state[key] = value; };
+    set('meter', METERS.some((m) => m.id === raw.meter) ? raw.meter : null);
+    // Alte Stände (ohne tempoRef) zählten immer in Vierteln.
+    const fromQuarter = raw.tempoRef !== 'beat';
+    const inRef = (v) => (fromQuarter && typeof v === 'number' ? v * 2 / eighthsPerBeat(state.meter) : v);
+    set('bpm', num(inRef(raw.bpm), 30, 250));
+    set('subdivision', SUBDIVISIONS.some((x) => x.id === raw.subdivision) ? raw.subdivision : null);
+    set('sound', SOUNDS.some((x) => x.id === raw.sound) ? raw.sound : null);
+    const loopId = LOOP_ALIASES[raw.loop] || raw.loop;
+    set('loop', LOOPS.some((x) => x.id === loopId) ? loopId : null);
+    for (const key of ['clickWithLoop', 'trainer', 'gap', 'timer', 'vibrate', 'keepAwake', 'showFab']) if (typeof raw[key] === 'boolean') state[key] = raw[key];
+    for (const [key, cfg] of Object.entries(STEPPERS)) set(key, num(key === 'trainerTarget' ? inRef(raw[key]) : raw[key], cfg.min, cfg.max));
+    set('timerMinutes', TIMER_CHOICES.includes(raw.timerMinutes) ? raw.timerMinutes : null);
+    if (raw.accents && typeof raw.accents === 'object') {
+      for (const m of METERS) {
+        const list = raw.accents[m.id];
+        if (Array.isArray(list) && list.length === m.beats && list.every((v) => [0, 1, 2, 3].includes(v))) state.accents[m.id] = list;
+      }
+    }
+    ensureLoopFitsMeter();
+    // Genaues Tempo mitgespeichert — passt es zur Anzeige, gilt es weiter.
+    const exact = raw.eighths;
+    state.eighths = !fromQuarter && typeof exact === 'number' && Number.isFinite(exact) && Math.round(exact / eighthsPerBeat(state.meter)) === state.bpm
+      ? exact : state.bpm * eighthsPerBeat(state.meter);
+  }
+
+  // Ablage über die App (siehe Kopfkommentar). Gleiche Herkunft — der
+  // Zugriff auf window.parent ist erlaubt; direkt geöffnet gibt es sie nicht.
+  const storage = (() => {
+    try { if (window.parent !== window && window.parent.chorToolStorage) return window.parent.chorToolStorage; } catch { /* fremde Herkunft */ }
+    return null;
+  })();
+  let saveTimer = 0;
+  function persist() {
+    if (!storage) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(writeNow, 400);
+  }
+  function writeNow() {
+    saveTimer = 0;
+    try { return Promise.resolve(storage.save('metronome', state)).catch(() => {}); } catch { return null; /* Ablage weg */ }
+  }
+  /* Noch ausstehendes Speichern sofort erledigen: Die App ruft das vor dem
+     Schließen des Tools auf (danach liefe der Timer im entfernten iframe nie
+     mehr — „Sitzt“ tippen und gleich zurück ging sonst verloren), dazu
+     pagehide, wenn die ganze Seite geht. */
+  function flushSave() {
+    if (!saveTimer) return null;
+    clearTimeout(saveTimer);
+    return writeNow();
+  }
+  window.chorToolFlush = flushSave;
+  window.addEventListener('pagehide', flushSave);
+
+  const meter = () => METERS.find((m) => m.id === state.meter);
+  const accents = () => state.accents[state.meter] || meter().accents;
+  const loopsForMeter = () => LOOPS.filter((l) => l.meter === state.meter);
+  function ensureLoopFitsMeter() {
+    if (!loopsForMeter().some((l) => l.id === state.loop)) state.loop = loopsForMeter()[0]?.id || state.loop;
+  }
+
+  /* ------------------------------------------------------------------------
+     ENGINE
+     ------------------------------------------------------------------------ */
+
+  // Echte Schlagzeug-Samples (VCSL, CC0; Herkunft samples/LIZENZ.md) — wie
+  // „Einsatz finden“ in uebe-lab.html. Bis sie geladen sind (oder ohne
+  // Netz/Cache) springt die Synthese unten ein.
+  const DRUM_FILES = { kick: 'kick', snare: 'snare', snareSoft: 'snare-soft', rim: 'rim', hat: 'hat', hatSoft: 'hat-soft', open: 'open', tomHi: 'tom-hi', tomLo: 'tom-lo', crash: 'crash', clap: 'clap' };
+  const DRUM_GAIN = { kick: 1, snare: .75, snareSoft: .7, rim: .7, hat: .45, hatSoft: .45, open: .4, tomHi: .7, tomLo: .75, crash: .45, clap: .7 };
+
+  const engine = {
+    ctx: null, out: null, noise: null, samples: {}, samplesLoading: null,
+
+    /** Samples einmal laden; das Versprechen erfüllt sich auch bei Fehlern. */
+    loadSamples() {
+      if (this.samplesLoading || !this.ctx) return this.samplesLoading || Promise.resolve();
+      const ctx = this.ctx;
+      this.samplesLoading = Promise.all(Object.entries(DRUM_FILES).map(([kind, file]) =>
+        fetch(`./samples/drums/${file}.mp3`).then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(r.status))))
+          .then((buf) => ctx.decodeAudioData(buf)).then((b) => { this.samples[kind] = b; }).catch(() => {}))).then(() => {});
+      return this.samplesLoading;
+    },
+
+    sample(kind, time, vel) {
+      const buf = this.samples[kind];
+      if (!buf) return false;
+      const src = this.ctx.createBufferSource();
+      const g = this.ctx.createGain();
+      src.buffer = buf;
+      g.gain.value = DRUM_GAIN[kind] * vel;
+      src.connect(g).connect(this.out);
+      src.start(time);
+      return true;
+    },
+
+    /** Im Leerlauf anhalten (nie schließen): ein laufender Kontext hält die
+     *  Audio-Sitzung offen und stört andere Apps und Bluetooth-Kopfhörer.
+     *  start() weckt ihn wieder. `busy` liefert, ob gerade etwas klingt. */
+    idle(busy) {
+      const ctx = this.ctx;
+      if (!ctx || ctx.state !== 'running' || (busy && busy())) return false;
+      try { Promise.resolve(ctx.suspend()).catch(() => {}); } catch { return false; }
+      return true;
+    },
+
+    async start() {
+      cancelIdle();
+      if (this.ctx) { if (this.ctx.state !== 'running') await this.ctx.resume(); return; }
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) throw new Error('Web Audio API nicht verfügbar');
+      const ctx = new Ctx({ latencyHint: 'interactive' });
+      this.ctx = ctx;
+      this.out = ctx.createGain();
+      this.out.gain.value = .8;
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -10; limiter.ratio.value = 8;
+      this.out.connect(limiter).connect(ctx.destination);
+      this.noise = ctx.createBuffer(1, ctx.sampleRate * .5, ctx.sampleRate);
+      const d = this.noise.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      await ctx.resume();
+    },
+
+    tone(time, { freq, type = 'sine', gain, decay, attack = .001, filter }) {
+      const ctx = this.ctx;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, time);
+      g.gain.setValueAtTime(.0001, time);
+      g.gain.linearRampToValueAtTime(gain, time + attack);
+      g.gain.exponentialRampToValueAtTime(.0001, time + attack + decay);
+      let node = osc.connect(g);
+      if (filter) {
+        const f = ctx.createBiquadFilter();
+        f.type = filter.type; f.frequency.value = filter.freq; f.Q.value = filter.q ?? .7;
+        node = node.connect(f);
+      }
+      node.connect(this.out);
+      osc.start(time); osc.stop(time + attack + decay + .02);
+    },
+
+    noiseHit(time, { type = 'highpass', freq, q = .7, gain, decay }) {
+      const ctx = this.ctx;
+      const src = ctx.createBufferSource();
+      const f = ctx.createBiquadFilter();
+      const g = ctx.createGain();
+      src.buffer = this.noise;
+      f.type = type; f.frequency.value = freq; f.Q.value = q;
+      g.gain.setValueAtTime(gain, time);
+      g.gain.exponentialRampToValueAtTime(.0001, time + decay);
+      src.connect(f).connect(g).connect(this.out);
+      src.start(time); src.stop(time + decay + .02);
+    },
+
+    /** Ein Metronom-Schlag. level: 3 betont, 2 mittel, 1 normal, 'sub' Unterteilung. */
+    beat(sound, level, time) {
+      const i = level === 'sub' ? 0 : level; // 0 = Unterteilung
+      const vol = [.35, .6, .8, 1][i];
+      switch (sound) {
+        case 'wood':
+          this.tone(time, { freq: [760, 900, 1050, 1250][i], type: 'triangle', gain: .5 * vol, decay: .045 });
+          this.noiseHit(time, { type: 'bandpass', freq: [760, 900, 1050, 1250][i] * 1.5, q: 6, gain: .25 * vol, decay: .02 });
+          break;
+        case 'beep':
+          this.tone(time, { freq: [660, 880, 990, 1320][i], type: 'square', gain: .16 * vol, decay: .07, attack: .002, filter: { type: 'lowpass', freq: 3200 } });
+          break;
+        case 'cowbell': {
+          const k = i === 3 ? 1.12 : i === 2 ? 1.06 : 1;
+          [540, 800].forEach((f) => this.tone(time, { freq: f * k, type: 'square', gain: .12 * vol, decay: .28, filter: { type: 'bandpass', freq: 900 * k, q: 1.2 } }));
+          break;
+        }
+        case 'soft':
+          this.tone(time, { freq: [523, 659, 784, 880][i], gain: .38 * vol, decay: .3, attack: .004 });
+          this.tone(time, { freq: [523, 659, 784, 880][i] * 4, gain: .05 * vol, decay: .08, attack: .002 });
+          break;
+        default: // 'click' — der bisherige Metronom-Klang
+          this.tone(time, { freq: [800, 1000, 1320, 1760][i], gain: [.12, .22, .26, .34][i], decay: .05 });
+      }
+    },
+
+    drum(kind, time, vel = 1) {
+      if (this.sample(kind, time, vel)) return;
+      switch (kind) {
+        case 'kick': {
+          const ctx = this.ctx;
+          const osc = ctx.createOscillator();
+          const g = ctx.createGain();
+          osc.frequency.setValueAtTime(150, time);
+          osc.frequency.exponentialRampToValueAtTime(45, time + .11);
+          g.gain.setValueAtTime(.8 * vel, time);
+          g.gain.exponentialRampToValueAtTime(.0001, time + .22);
+          osc.connect(g).connect(this.out);
+          osc.start(time); osc.stop(time + .24);
+          break;
+        }
+        case 'snare':
+        case 'snareSoft':
+        case 'clap': {
+          const v = kind === 'snareSoft' ? .5 * vel : vel;
+          this.tone(time, { freq: 185, type: 'triangle', gain: .28 * v, decay: .09 });
+          this.noiseHit(time, { type: 'bandpass', freq: 1800, q: 1.1, gain: .3 * v, decay: .16 });
+          break;
+        }
+        case 'rim':
+          this.tone(time, { freq: 1700, type: 'square', gain: .12 * vel, decay: .025, filter: { type: 'bandpass', freq: 2000, q: 3 } });
+          break;
+        case 'hat':
+        case 'hatSoft':
+          this.noiseHit(time, { freq: 7000, gain: (kind === 'hatSoft' ? .045 : .07) * vel, decay: .045 });
+          break;
+        case 'shaker':
+          this.noiseHit(time, { freq: 9000, q: .8, gain: .05 * vel, decay: .06 });
+          break;
+        case 'tomHi':
+        case 'tomLo': {
+          const ctx = this.ctx;
+          const osc = ctx.createOscillator();
+          const g = ctx.createGain();
+          const f = kind === 'tomHi' ? 190 : 120;
+          osc.frequency.setValueAtTime(f, time);
+          osc.frequency.exponentialRampToValueAtTime(f * .6, time + .2);
+          g.gain.setValueAtTime(.5 * vel, time);
+          g.gain.exponentialRampToValueAtTime(.0001, time + .3);
+          osc.connect(g).connect(this.out);
+          osc.start(time); osc.stop(time + .32);
+          break;
+        }
+        case 'crash':
+          this.noiseHit(time, { freq: 5000, q: .6, gain: .07 * vel, decay: 1.2 });
+          break;
+        case 'open':
+          this.noiseHit(time, { freq: 7200, q: .9, gain: .06 * vel, decay: .3 });
+          break;
+        case 'ride':
+          this.noiseHit(time, { type: 'bandpass', freq: 6000, q: 1.2, gain: .08 * vel, decay: .35 });
+          this.tone(time, { freq: 5100, gain: .012 * vel, decay: .3 });
+          break;
+        default: break;
+      }
+    },
+  };
+
+  /* ------------------------------------------------------------------------
+     SCHEDULER
+     ------------------------------------------------------------------------ */
+
+  const run = {
+    playing: false, tick: 0, nextTime: 0, timer: 0, frame: 0, queue: [],
+    startedAt: 0, lastVisual: null, wakeLock: null, startBpm: 100, lastFrameAt: 0,
+  };
+
+  /* ------------------------------------------------------------------------
+     VERBINDUNG ZUR APP (nur eingebettet, nur gleiche Herkunft)
+     ------------------------------------------------------------------------ */
+
+  const embeddedParent = window.parent !== window ? window.parent : null;
+  function notifyParent(extra) {
+    if (!embeddedParent) return;
+    try {
+      embeddedParent.postMessage({ type: 'chor-metronome', running: run.playing, bpm: state.bpm, showFab: state.showFab, ...extra }, location.origin);
+    } catch { /* App weg oder fremde Herkunft — egal */ }
+  }
+  window.addEventListener('message', (e) => {
+    if (e.origin !== location.origin || e.source !== embeddedParent || e.data?.type !== 'chor-metronome-cmd') return;
+    if (e.data.action === 'stop' && run.playing) stop();
+    else notifyParent();
+  });
+  let tapTimes = [];
+
+  // 6 Ticks je Achtel; ein Bezugsschlag hat eighthsPerBeat Achtel.
+  const tickSeconds = () => 60 / state.bpm / (eighthsPerBeat(state.meter) * TICKS_PER_QUARTER / 2);
+  const barTicks = () => meter().beats * meter().unit;
+
+  function isSilentBar(bar) {
+    if (!state.gap) return false;
+    return bar % (state.gapPlay + state.gapMute) >= state.gapPlay;
+  }
+
+  function scheduleTick(tick, time) {
+    const m = meter();
+    const bt = barTicks();
+    const pos = tick % bt;
+    const bar = Math.floor(tick / bt);
+
+    // Tempo-Trainer: am Taktanfang, alle N Takte, bis zum Ziel — nur an
+    // hörbaren Takten, sonst fiele der Tempowechsel in die Stille.
+    if (pos === 0 && bar > 0 && state.trainer && bar % state.trainerEvery === 0 && !isSilentBar(bar)) {
+      const dir = Math.sign(state.trainerTarget - state.bpm);
+      if (dir) {
+        state.bpm = dir > 0 ? Math.min(state.trainerTarget, state.bpm + state.trainerStep)
+                            : Math.max(state.trainerTarget, state.bpm - state.trainerStep);
+        state.eighths = state.bpm * eighthsPerBeat(state.meter);
+        run.bpmChanged = true;
+      }
+    }
+
+    const silent = isSilentBar(bar);
+    if (pos % m.unit === 0) run.queue.push({ time, beat: pos / m.unit, bar, silent });
+    if (silent) return;
+
+    const drums = state.sound === 'drums';
+    if (drums) {
+      const loop = LOOPS.find((l) => l.id === state.loop);
+      if (loop) for (const [kind, vel] of loopHits(loop, bar).get(pos) || []) engine.drum(kind, time, vel);
+    }
+    if (drums && !state.clickWithLoop) return;
+    const sound = drums ? 'click' : state.sound;
+    if (pos % m.unit === 0) {
+      const level = accents()[pos / m.unit];
+      if (level > 0) engine.beat(sound, level, time);
+      return;
+    }
+    const sub = SUBDIVISIONS.find((x) => x.id === state.subdivision);
+    if (sub?.ticks && pos % sub.ticks === 0) engine.beat(sound, 'sub', time);
+  }
+
+  function scheduleAhead() {
+    if (!run.playing) return;
+    while (run.nextTime < engine.ctx.currentTime + .1) {
+      scheduleTick(run.tick, run.nextTime);
+      run.nextTime += tickSeconds();
+      run.tick++;
+    }
+    // Ausgeblendet (App hat die Ebene geschlossen) läuft kein
+    // requestAnimationFrame — dann hier fällige Schläge, Trainer und Timer
+    // abarbeiten, sonst wüchse run.queue endlos und der Timer stoppte nie.
+    if (performance.now() - run.lastFrameAt > 150 && !pump()) return;
+    run.timer = setTimeout(scheduleAhead, 25);
+  }
+
+  /** Fällige Anzeige-Ereignisse abarbeiten. false = Timer abgelaufen, gestoppt. */
+  function pump() {
+    const now = engine.ctx.currentTime;
+    let latest = null;
+    while (run.queue.length && run.queue[0].time <= now + .01) latest = run.queue.shift();
+    if (latest) showBeat(latest);
+    if (run.bpmChanged) { run.bpmChanged = false; renderTempo(); persist(); notifyParent(); }
+    if (state.timer) {
+      const left = state.timerMinutes * 60 - (performance.now() - run.startedAt) / 1000;
+      if (left <= 0) { stop('Sleeptimer abgelaufen — gute Nacht!'); return false; }
+      // Die letzten 10 Sekunden sanft ausblenden.
+      if (left < 10 && !run.fading) {
+        run.fading = true;
+        const g = engine.out.gain, t = engine.ctx.currentTime;
+        g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); g.linearRampToValueAtTime(.0001, t + left);
+      }
+      renderStatus(left);
+    }
+    return true;
+  }
+
+  function draw() {
+    if (!run.playing) return;
+    run.lastFrameAt = performance.now();
+    if (!pump()) return;
+    run.frame = requestAnimationFrame(draw);
+  }
+
+  function showBeat({ beat, bar, silent }) {
+    $$('.beat').forEach((el, i) => el.classList.toggle('is-now', i === beat));
+    $('.beats').classList.toggle('is-silent', silent);
+    $('.silent-msg').textContent = silent ? 'Stumm — innerlich weiterzählen!' : '';
+    run.lastVisual = { beat, bar };
+    notifyParent({ beat, level: silent ? 0 : accents()[beat] });
+    if (!silent) {
+      const v = $('.bpm-value');
+      v.classList.remove('is-pulse'); void v.offsetWidth; v.classList.add('is-pulse');
+      if (state.vibrate && navigator.vibrate && accents()[beat] > 0) navigator.vibrate(accents()[beat] === 3 ? 35 : 18);
+    }
+    if (!state.timer) renderStatus();
+  }
+
+  /* Leerlauf: 20 s nach dem Stopp den Kontext anhalten (kurze Pausen bleiben
+     ohne Anlaufverzögerung), beim Wegschalten der Seite sofort. */
+  const ENGINE_IDLE_SUSPEND_MS = 20000;
+  let idleTimer = null;
+  function cancelIdle() { clearTimeout(idleTimer); idleTimer = null; }
+  function noteIdle() {
+    cancelIdle();
+    idleTimer = setTimeout(() => { idleTimer = null; engine.idle(() => run.playing); }, ENGINE_IDLE_SUSPEND_MS);
+  }
+
+  async function start() {
+    try { await engine.start(); } catch { renderStatus(null, 'Web Audio ist auf diesem Gerät nicht verfügbar.'); return; }
+    // Beim Drumloop kurz auf die Samples warten (sonst klingt der erste Takt synthetisch).
+    const loading = engine.loadSamples();
+    if (state.sound === 'drums') await Promise.race([loading, new Promise((r) => setTimeout(r, 1500))]);
+    if (run.playing) return;
+    run.fading = false;
+    run.playing = true;
+    run.tick = 0;
+    run.queue = [];
+    run.nextTime = engine.ctx.currentTime + .06;
+    run.startedAt = performance.now();
+    run.startBpm = state.bpm;
+    run.lastFrameAt = performance.now();
+    // Bildschirm anlassen, solange es läuft (im iframe per allow="screen-wake-lock").
+    if (state.keepAwake) requestWakeLock();
+    renderTransport();
+    notifyParent();
+    scheduleAhead();
+    draw();
+  }
+
+  function stop(message) {
+    run.playing = false;
+    if (run.fading && engine.ctx) {
+      // Ausblenden des Sleeptimers zurücknehmen — nach dem letzten Ton.
+      const g = engine.out.gain, t = engine.ctx.currentTime + .15;
+      g.cancelScheduledValues(t); g.setValueAtTime(.8, t);
+    }
+    run.fading = false;
+    clearTimeout(run.timer);
+    cancelAnimationFrame(run.frame);
+    run.queue = [];
+    run.lastVisual = null;
+    run.wakeLock?.release?.().catch(() => {});
+    run.wakeLock = null;
+    $$('.beat').forEach((el) => el.classList.remove('is-now'));
+    $('.beats').classList.remove('is-silent');
+    $('.silent-msg').textContent = '';
+    renderTransport();
+    renderStatus(null, message);
+    notifyParent();
+    noteIdle();
+  }
+
+  /* ------------------------------------------------------------------------
+     ANZEIGE
+     ------------------------------------------------------------------------ */
+
+  function renderBeats() {
+    const list = accents();
+    const label = ['stumm', 'normal', 'mittel', 'betont'];
+    $('.beats').replaceChildren(...list.map((level, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'beat';
+      b.dataset.beatIndex = String(i);
+      b.dataset.level = String(level);
+      b.setAttribute('aria-label', `Schlag ${i + 1}: ${label[level]}`);
+      return b;
+    }));
+    $('.beats').classList.toggle('is-many', list.length > 7);
+  }
+
+  function renderTempo() {
+    $('.bpm-value').textContent = String(state.bpm);
+    $('.bpm-ref').textContent = `${tempoSymbol(state.meter)} =`;
+    $('.tempo-name').textContent = tempoName(state.bpm);
+    $('.tempo-slider').value = String(state.bpm);
+    const target = state.trainerTarget;
+    const from = run.playing ? run.startBpm : state.bpm;
+    const pct = target === from ? 100 : clamp((state.bpm - from) / (target - from) * 100, 0, 100);
+    $('.trainer-progress').style.width = `${state.trainer && run.playing ? pct : 0}%`;
+  }
+
+  function renderStatus(secondsLeft, message) {
+    const el = $('.status');
+    if (message) { el.innerHTML = ''; el.append(message); return; }
+    if (!run.playing) { el.innerHTML = 'Bereit<small>am besten mit Kopfhörern</small>'; return; }
+    const v = run.lastVisual;
+    const main = v ? `Takt ${v.bar + 1} · Schlag ${v.beat + 1}` : 'Läuft …';
+    let sub = `${state.meter} · ${state.sound === 'drums' ? LOOPS.find((l) => l.id === state.loop)?.label : SOUNDS.find((x) => x.id === state.sound).label}`;
+    if (secondsLeft !== undefined && secondsLeft !== null) {
+      const mm = Math.floor(secondsLeft / 60), ss = Math.floor(secondsLeft % 60);
+      sub = `noch ${mm}:${String(ss).padStart(2, '0')} min · ${sub}`;
+    }
+    el.innerHTML = '';
+    el.append(main);
+    const small = document.createElement('small');
+    small.textContent = sub;
+    el.append(small);
+  }
+
+  function renderTransport() {
+    const btn = $('.play');
+    btn.innerHTML = run.playing
+      ? '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></svg>'
+      : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7z" fill="currentColor" stroke="none"/></svg>';
+    btn.setAttribute('aria-label', run.playing ? 'Stoppen' : 'Starten');
+  }
+
+  function chips(name, entries, value) {
+    const host = $(`[data-chips="${name}"]`);
+    host.replaceChildren(...entries.map(([v, label, disabled]) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'chip';
+      b.dataset.chip = name; b.dataset.value = String(v);
+      b.textContent = label;
+      b.disabled = !!disabled;
+      b.setAttribute('aria-pressed', String(String(v) === String(value)));
+      return b;
+    }));
+  }
+
+  /** Dropdown füllen: entries = [[Wert, Text, deaktiviert?]] bzw. Gruppen [[Gruppenname, entries]]. */
+  function fillSelect(name, groups, value) {
+    const sel = $(`[data-select="${name}"]`);
+    const opt = ([v, label, disabled]) => {
+      const o = document.createElement('option');
+      o.value = String(v); o.textContent = label; o.disabled = !!disabled;
+      return o;
+    };
+    sel.replaceChildren(...groups.map((g) => {
+      if (!Array.isArray(g[1])) return opt(g);
+      const og = document.createElement('optgroup');
+      og.label = g[0];
+      og.append(...g[1].map(opt));
+      return og;
+    }));
+    sel.value = String(value);
+  }
+
+  function renderSelects() {
+    const m = meter();
+    fillSelect('meter', METERS.map((x) => [x.id, x.id]), state.meter);
+    fillSelect('subdivision', SUBDIVISIONS.map((x) => [x.id, x.label, x.quarterOnly && m.unit !== 12]), state.subdivision);
+    const drums = state.sound === 'drums';
+    fillSelect('sound', [
+      ['Klick', SOUNDS.filter((x) => x.id !== 'drums').map((x) => [x.id, x.label])],
+      [`Drumloops ${state.meter}`, loopsForMeter().map((l) => [`loop:${l.id}`, l.label])],
+    ], drums ? `loop:${state.loop}` : state.sound);
+    // Unterteilung klingt beim Drumloop nur mit „Klick zusätzlich“.
+    $('[data-select="subdivision"]').disabled = drums && !state.clickWithLoop;
+    $('.loop-extra').hidden = !drums;
+  }
+
+  function renderSteppers() {
+    for (const [key, cfg] of Object.entries(STEPPERS)) {
+      const host = $(`[data-stepper="${key}"]`);
+      if (!host.childElementCount) {
+        host.innerHTML = `<button type="button" data-step="-1" aria-label="weniger">−</button><output></output><button type="button" data-step="1" aria-label="mehr">+</button>`;
+      }
+      host.querySelector('output').textContent = cfg.fmt(state[key]);
+    }
+  }
+
+  function renderAll() {
+    renderBeats();
+    renderTempo();
+    const m = meter();
+    const groupings = GROUPINGS[state.meter];
+    $('.grouping-box').hidden = !groupings;
+    if (groupings) chips('grouping', groupings.map(([label]) => [label, label]), groupings.find(([, list]) => list.join() === accents().join())?.[0] ?? '');
+    renderSelects();
+    $$('[data-switch]').forEach((input) => { input.checked = !!state[input.dataset.switch]; });
+    $$('[data-body]').forEach((body) => { body.hidden = !state[body.dataset.body]; });
+    chips('timerMinutes', TIMER_CHOICES.map((n) => [n, `${n} min`]), state.timerMinutes);
+    $('[data-extra="vibrate"]').hidden = !('vibrate' in navigator);
+    renderSteppers();
+    renderTransport();
+    if (!run.playing) renderStatus();
+  }
+
+  /* ------------------------------------------------------------------------
+     AKTIONEN
+     ------------------------------------------------------------------------ */
+
+  function setBpm(value) {
+    state.bpm = clamp(Math.round(value), 30, 250);
+    state.eighths = state.bpm * eighthsPerBeat(state.meter);
+    renderTempo();
+    persist();
+    notifyParent();
+  }
+
+  function tapTempo() {
+    const now = performance.now();
+    tapTimes = tapTimes.filter((x) => now - x < 2500);
+    tapTimes.push(now);
+    const btn = $('.tap-btn');
+    btn.classList.add('is-tapped');
+    setTimeout(() => btn.classList.remove('is-tapped'), 120);
+    if (tapTimes.length < 2) return;
+    const recent = tapTimes.slice(-6);
+    setBpm(60000 / ((recent[recent.length - 1] - recent[0]) / (recent.length - 1)));
+  }
+
+  /** Wechsel der Taktart während des Spielens: sofort mit einer neuen Eins
+   *  weiterzählen (Takt-, Trainer- und Stummtakt-Zähler beginnen neu). */
+  function changeMeter(id) {
+    // Tempo so umrechnen, dass die Achtel gleich schnell bleiben.
+    const before = eighthsPerBeat(state.meter);
+    state.meter = id;
+    state.bpm = clamp(Math.round(state.eighths / eighthsPerBeat(id)), 30, 250);
+    state.trainerTarget = clamp(Math.round(state.trainerTarget * before / eighthsPerBeat(id)), STEPPERS.trainerTarget.min, STEPPERS.trainerTarget.max);
+    const m = meter();
+    if (m.unit !== 12 && SUBDIVISIONS.find((x) => x.id === state.subdivision)?.quarterOnly) state.subdivision = 'none';
+    ensureLoopFitsMeter();
+    if (run.playing) { run.tick = 0; run.queue = []; }
+    renderAll();
+    persist();
+  }
+
+  document.addEventListener('click', (e) => {
+    const bpmBtn = e.target.closest('[data-bpm]');
+    if (bpmBtn) { setBpm(state.bpm + Number(bpmBtn.dataset.bpm)); return; }
+    const beatBtn = e.target.closest('[data-beat-index]');
+    if (beatBtn) {
+      const list = [...accents()];
+      const i = Number(beatBtn.dataset.beatIndex);
+      list[i] = { 3: 2, 2: 1, 1: 0, 0: 3 }[list[i]];
+      state.accents[state.meter] = list;
+      renderBeats();
+      persist();
+      return;
+    }
+    const chip = e.target.closest('[data-chip]');
+    if (chip) {
+      const { chip: name, value } = chip.dataset;
+      if (name === 'meter') { changeMeter(value); return; }
+      if (name === 'grouping') {
+        const found = GROUPINGS[state.meter]?.find(([label]) => label === value);
+        if (found) { state.accents[state.meter] = [...found[1]]; renderAll(); persist(); }
+        return;
+      }
+      if (name === 'timerMinutes') state.timerMinutes = Number(value);
+      else state[name] = value;
+      if (name === 'loop' || name === 'sound') ensureLoopFitsMeter();
+      renderAll();
+      persist();
+      // Klang/Loop antippen spielt ihn kurz vor, wenn gerade nichts läuft.
+      if ((name === 'sound' || name === 'loop') && !run.playing) preview();
+      return;
+    }
+    const stepBtn = e.target.closest('[data-step]');
+    if (stepBtn) {
+      const key = stepBtn.closest('[data-stepper]').dataset.stepper;
+      const cfg = STEPPERS[key];
+      state[key] = clamp(state[key] + Number(stepBtn.dataset.step) * cfg.step, cfg.min, cfg.max);
+      renderSteppers();
+      renderTempo();
+      persist();
+      return;
+    }
+    if (e.target.closest('[data-open-settings]')) { openSettings(true); return; }
+    if (e.target.closest('[data-close-settings]') || e.target.classList.contains('settings-sheet')) { openSettings(false); return; }
+    if (e.target.closest('.play')) { if (run.playing) stop(); else start(); return; }
+    if (e.target.closest('.tap-btn')) tapTempo();
+  });
+
+  document.addEventListener('change', (e) => {
+    const sel = e.target.dataset?.select;
+    if (sel) {
+      const value = e.target.value;
+      if (sel === 'meter') { changeMeter(value); return; }
+      if (sel === 'subdivision') state.subdivision = value;
+      if (sel === 'sound') {
+        if (value.startsWith('loop:')) { state.sound = 'drums'; state.loop = value.slice(5); } else state.sound = value;
+        ensureLoopFitsMeter();
+      }
+      renderAll();
+      persist();
+      // Klang/Loop wählen spielt ihn kurz vor, wenn gerade nichts läuft.
+      if (sel === 'sound' && !run.playing) preview();
+      return;
+    }
+    const key = e.target.dataset?.switch;
+    if (!key) return;
+    state[key] = e.target.checked;
+    if (key === 'trainer' && run.playing) run.startBpm = state.bpm;
+    if (key === 'keepAwake' && run.playing) {
+      if (state.keepAwake) requestWakeLock();
+      else { run.wakeLock?.release?.().catch(() => {}); run.wakeLock = null; }
+    }
+    renderAll();
+    persist();
+    if (key === 'showFab') notifyParent();
+  });
+
+  document.addEventListener('input', (e) => {
+    if (e.target.classList.contains('tempo-slider')) setBpm(Number(e.target.value));
+  });
+
+  function openSettings(open) {
+    $('.settings-sheet').hidden = !open;
+    const btn = $('[data-open-settings]');
+    btn.setAttribute('aria-expanded', String(open));
+    if (open) $('[data-close-settings]').focus(); else btn.focus();
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('.settings-sheet').hidden) { openSettings(false); return; }
+    // Esc schließt das Tool auch dann, wenn der Fokus hier im iframe liegt
+    // (die App hört auf diese Nachricht, siehe initTools in app.js).
+    if (e.key === 'Escape' && window.parent !== window) { window.parent.postMessage({ type: 'chor-tool-close' }, location.origin); return; }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const focused = document.activeElement;
+    const onControl = focused && /BUTTON|INPUT/.test(focused.tagName);
+    if (e.code === 'Space' && !onControl) { e.preventDefault(); if (run.playing) stop(); else start(); }
+    else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !(focused?.type === 'range')) { e.preventDefault(); setBpm(state.bpm + (e.key === 'ArrowUp' ? 1 : -1)); }
+    else if ((e.key === 't' || e.key === 'T') && !e.repeat) tapTempo();
+  });
+
+  /** Ein Takt zum Vorhören des gewählten Klangs bzw. Loops. */
+  async function preview() {
+    try { await engine.start(); } catch { return; }
+    if (state.sound === 'drums') await Promise.race([engine.loadSamples(), new Promise((r) => setTimeout(r, 1500))]);
+    if (run.playing) return;
+    const t0 = engine.ctx.currentTime + .05;
+    const bt = barTicks();
+    const saved = run.queue;
+    run.queue = [];
+    for (let tick = 0; tick < bt; tick++) {
+      // scheduleTick liest nur den Zustand und schreibt in run.queue — die
+      // Einträge hier gleich wieder verwerfen.
+      scheduleTick(tick, t0 + tick * tickSeconds());
+    }
+    run.queue = saved;
+    noteIdle();
+  }
+
+  function requestWakeLock() {
+    if (!navigator.wakeLock) return;
+    navigator.wakeLock.request('screen').then((lock) => {
+      if (!run.playing) { lock.release().catch(() => {}); return; }
+      run.wakeLock = lock;
+      lock.addEventListener('release', () => { if (run.wakeLock === lock) run.wakeLock = null; });
+    }).catch(() => {});
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    // Die Bildschirm-Sperre verfällt beim Wegschalten; zurück im
+    // Vordergrund neu anfordern, solange das Metronom läuft.
+    if (document.visibilityState === 'visible' && run.playing && state.keepAwake && !run.wakeLock) requestWakeLock();
+    if (document.visibilityState === 'hidden' && !run.playing) { cancelIdle(); engine.idle(() => run.playing); }
+  });
+
+  /** Selbstprüfung (Konsole des iframes: `metronom.selfCheck()`) — leer =
+   *  bestanden. Stellt den Zustand danach wieder her. */
+  function selfCheck() {
+    const errors = [];
+    const saved = JSON.parse(JSON.stringify(state));
+    const persistBefore = storage;
+    const roundtrip = () => { const copy = JSON.parse(JSON.stringify(state)); sanitize(copy); };
+    try {
+      state.meter = '6/8'; setBpm(60);
+      const eighth = tickSeconds() * TICKS_PER_QUARTER / 2;
+      if (Math.abs(eighth - 1 / 3) > 1e-9) errors.push(`6/8 ♩. = 60: Achtel ${eighth.toFixed(4)} s statt 0,333`);
+      if (tempoSymbol('6/8') !== '♩.' || tempoSymbol('7/8') !== '♪' || tempoSymbol('4/4') !== '♩') errors.push('Tempo-Zeichen falsch');
+      state.meter = '4/4'; setBpm(120);
+      changeMeter('6/8'); roundtrip();
+      if (state.bpm !== 80) errors.push(`4/4 ♩ = 120 → 6/8 zeigt ${state.bpm} statt ♩. = 80`);
+      changeMeter('4/4'); roundtrip();
+      if (state.bpm !== 120) errors.push(`6/8 → 4/4 zeigt ${state.bpm} statt 120`);
+      state.meter = '6/8'; setBpm(80); changeMeter('4/4');
+      if (state.bpm !== 120) errors.push(`6/8 ♩. = 80 → 4/4 zeigt ${state.bpm}`);
+      setBpm(100);
+      for (const id of ['7/8', '4/4', '6/8', '4/4', '12/8', '4/4']) { changeMeter(id); roundtrip(); }
+      if (state.bpm !== 100) errors.push(`Taktwechsel mit Speichern/Laden driftet: ${state.bpm} statt 100`);
+      state.meter = '4/4'; setBpm(120); changeMeter('7/8');
+      if (state.bpm !== 240) errors.push(`4/4 ♩ = 120 → 7/8 zeigt ${state.bpm} statt ♪ = 240`);
+      // Alter Stand (Viertel, ohne tempoRef): 6/8 mit 120 → ♩. = 80.
+      sanitize({ meter: '6/8', bpm: 120 });
+      if (state.bpm !== 80) errors.push(`alter Stand 6/8/120 → ${state.bpm} statt 80`);
+      sanitize({ meter: '4/4', bpm: 120 });
+      if (state.bpm !== 120) errors.push('alter Stand 4/4 verändert');
+      sanitize({ meter: '6/8', bpm: 80, tempoRef: 'beat' });
+      if (state.bpm !== 80) errors.push('neuer Stand doppelt umgerechnet');
+      // Drumloops: jeder Schlag liegt ganzzahlig im Takt, bekannte Instrumente.
+      for (const loop of LOOPS) {
+        const m = METERS.find((x) => x.id === loop.meter);
+        if (!m) { errors.push(`Loop ${loop.id}: Taktart ${loop.meter}`); continue; }
+        for (const hits of [loop.hits, loop.variationHits, loop.firstHits].filter(Boolean)) {
+          for (const [tick, list] of hits) {
+            if (!Number.isInteger(tick) || tick < 0 || tick >= m.beats * m.unit) errors.push(`Loop ${loop.id}: Tick ${tick} außerhalb`);
+            for (const [kind, vel] of list) if (!DRUM_KINDS.includes(kind) || !(vel > 0 && vel <= 1)) errors.push(`Loop ${loop.id}: ${kind}/${vel}`);
+          }
+        }
+      }
+      if (new Set(LOOPS.map((l) => l.id)).size !== LOOPS.length) errors.push('Loop-IDs doppelt');
+      sanitize({ meter: '3/4', sound: 'drums', loop: 'waltz', tempoRef: 'beat', bpm: 90 });
+      if (state.loop !== 'walzer') errors.push(`alte Loop-ID waltz → ${state.loop}`);
+      // Gruppierungen passen zur Taktart.
+      if (document.documentElement.hasAttribute('data-own-back') !== EMBEDDED) errors.push('data-own-back passt nicht zu ?embedded');
+      if (!backBtn || !backBtn.hasAttribute('data-own-back-btn') || backBtn.hidden === (EMBEDDED && window.parent !== window)) errors.push('Zurück-Knopf fehlt oder falsch sichtbar');
+      for (const [id, list] of Object.entries(GROUPINGS)) {
+        const beats = METERS.find((m) => m.id === id).beats;
+        list.forEach(([label, acc]) => { if (acc.length !== beats || label.split('+').reduce((a, b) => a + Number(b), 0) !== (id === '7/8' ? 7 : 5)) errors.push(`Gruppierung ${id} ${label}`); });
+      }
+    } finally {
+      for (const k of Object.keys(state)) delete state[k];
+      Object.assign(state, saved);
+      void persistBefore;
+      renderAll();
+    }
+    return errors;
+  }
+  window.metronom = { state, METERS, LOOPS, GROUPINGS, eighthsPerBeat, tempoSymbol, tickSeconds, sanitize, selfCheck };
+
+  renderAll();
+  if (storage) {
+    Promise.resolve(storage.load('metronome')).then((data) => { if (data && !run.playing) { sanitize(data); renderAll(); notifyParent(); } }).catch(() => {});
+  }
+  notifyParent();
+})();
+</script>
+</body>
+</html>
