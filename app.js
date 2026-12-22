@@ -3342,8 +3342,10 @@ async function renameSong(song) {
     $('#player-title').textContent = displayTitle(renamed);
     // Adresse und die offenen Listen tragen noch die alte Kennung.
     if (location.hash === `#song/${song.id}`) history.replaceState(history.state, '', `#song/${id}`);
-    for (const record of [...songLoops, ...songRecordings]) { record.songId = id; record.songTitle = title; }
     updateMiniPlayer();
+    // Loops, REC, Notiz und Liedtext im Speicher tragen noch die alte Kennung;
+    // die nächste Änderung schriebe sie sonst zurück.
+    await Promise.all([loadSongLoops(), loadSongRecordings(), loadSongNote(), loadSongLyricsNote()]);
   }
   playQueue = null;
   await renderStorageManager();
@@ -12796,6 +12798,11 @@ async function openSongMenu() {
     { value: 'delete', label: t('common.delete'), icon: ICON_DELETE, danger: true },
   ]);
   if (!action || playerSong !== song) return;
+  // Eine laufende oder noch ungesicherte Aufnahme hängt an diesem Song.
+  if ((action === 'rename' || action === 'delete') && recHost === 'player' && recorderBusy()) {
+    banner(t('player.songMenuRecBusy'), { kind: 'error' });
+    return;
+  }
   if (action === 'search') openSongSearch(settings.songSearchService);
   else if (action === 'rename') await renameSong(song);
   else if (action === 'export') await exportSong(song, btn);
