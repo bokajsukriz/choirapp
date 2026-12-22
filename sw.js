@@ -91,7 +91,7 @@ const SHELL = [...SHELL_REQUIRED, ...SHELL_OPTIONAL];
 // dieser Fassung gehört (halb ausgeliefertes Update), wird nie gespeichert.
 const SHELL_HASHES = {
   './index.html': 'd0b16d8f54979aaa',
-  './app.js': 'b24689ab7f2680d4',
+  './app.js': '5dad4e5367e702bc',
   './lightshow.js': '784eed251e939a14',
   './strings.js': '19fe7af6a143c7d7',
   './zip-reader.js': '44e4f97d27c4ac27',
