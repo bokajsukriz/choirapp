@@ -13507,14 +13507,17 @@ function recInputQuality({ label = '', sampleRate = 0 } = {}) {
  * gerade auf Bluetooth zeigende Systemvorgabe.
  */
 function pickBuiltInMicId(devices) {
-  const ids = new Set();
-  for (const device of devices || []) {
-    if (device.kind !== 'audioinput') continue;
-    if (!device.deviceId || device.deviceId === 'default' || device.deviceId === 'communications') continue;
-    if (!REC_BUILTIN_LABEL_RE.test(String(device.label || ''))) continue;
-    ids.add(device.deviceId);
-  }
-  return ids.size === 1 ? [...ids][0] : null;
+  const inputs = (devices || []).filter((d) => d.kind === 'audioinput'
+    && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications');
+  const only = (list) => { const ids = new Set(list.map((d) => d.deviceId)); return ids.size === 1 ? [...ids][0] : null; };
+  const builtIn = inputs.filter((d) => REC_BUILTIN_LABEL_RE.test(String(d.label || '')));
+  if (builtIn.length) return only(builtIn);
+  // Handymikrofon nur ausdrücklich wählen, wenn es etwas zu umgehen gibt: ein
+  // weiterer Eingang ist da, der ein Bluetooth-Kopfhörer sein kann.
+  const phone = inputs.filter((d) => REC_PHONE_MIC_RE.test(String(d.label || '').trim()));
+  const others = inputs.filter((d) => !phone.includes(d));
+  if (others.some((d) => /macbook|imac/i.test(String(d.label || '')))) return null; // iPhone als Mikrofon eines Mac
+  return others.some((d) => d.label && !REC_NO_HEADSET_RE.test(d.label)) ? only(phone) : null;
 }
 
 function recordingAudioConstraints(deviceId = null) {
@@ -13625,6 +13628,10 @@ function setRecUI(recording) {
 // Länge des Takes — sonst lägen Wellenform, Zuschnitt und Dauer daneben.
 let recPausedMs = 0;
 let recPauseStartedAt = 0;
+// Handys nennen ihr eigenes Mikrofon anders: „iPhone Mikrofon", bei Chrome
+// unter Android „Speakerphone". „Headset earpiece" steht dort immer dabei.
+const REC_PHONE_MIC_RE = /(iphone|ipad).*mi[ck]ro|mi[ck]ro.*(iphone|ipad)|^speakerphone$/i;
+const REC_NO_HEADSET_RE = /earpiece|wired|usb/i;
 
 /** Bisher aufgenommene Sekunden, ohne Pausen. */
 function recElapsedSec() {
@@ -14110,7 +14117,8 @@ async function startRecording({ withSong = false } = {}) {
     // fehlendes Mikrofon braucht eine ganz andere Abhilfe (U10). Technische
     // Details nur ins Fehlerprotokoll, nicht in den Hinweis.
     logAppError('REC-MIC', err);
-    banner(t(micErrorKey(err)), { kind: 'error' });
+    micNotice?.();
+    micNotice = banner(t(micErrorKey(err)), { kind: 'error' });
     return;
   }
   updateRecInputWarning(recStream);
@@ -14216,7 +14224,7 @@ function micErrorKey(err) {
     case 'TypeError':
       return 'msg.micUnsupported';
     default:
-      return 'msg.micDenied';
+      return micDeniedKey({ ios: isIOSDevice, android: IS_ANDROID, installed: isStandaloneApp() });
   }
 }
 
@@ -14258,6 +14266,7 @@ let levelPaused = false;
 // Wellenform auf der Take-Karte (siehe drawTakeWaveform). Gedeckelt bei
 // LEVEL_TAKE_MAX Spalten (~27 Minuten bei 80ms/Spalte); ist der Deckel
 // erreicht, wird die bisherige Liste ausgedünnt und ab da nur noch jede
+  micNotice?.(); micNotice = null;
 // levelTakeStride-te Spalte übernommen — die Form bleibt, der Speicher bleibt
 // begrenzt. Zurückgesetzt bei startLevelMeter() sowie beim Verwerfen/
 // Speichern des Takes, nicht bei stopLevelMeter().
@@ -14348,6 +14357,18 @@ function startLevelMeter(stream) {
     // Ein einzelner Sample-Ausschlag nahe Vollausschlag bedeutet bereits
     // Verzerrung — die Textwarnung bleibt kurz stehen, sonst wäre ein
     // Spitzenwert bei 60 Bildern pro Sekunde kaum zu sehen.
+/** Wo man das Mikrofon nachträglich erlaubt, hängt vom Gerät ab: die
+ *  installierte App hat keine Adresszeile, das iPhone regelt es zentral. */
+function micDeniedKey({ ios, android, installed }) {
+  if (ios) return 'msg.micDeniedIos';
+  return android && installed ? 'msg.micDeniedAndroid' : 'msg.micDenied';
+}
+
+// Für den Tuner und die Übungen im iframe (gleiche Herkunft).
+window.chorMicDeniedText = () => t(micErrorKey({ name: 'NotAllowedError' }));
+
+let micNotice = null; // nur ein Mikrofon-Hinweis, auch bei mehrfachem Tippen
+
     if (peak >= 0.985) levelClipUntil = Date.now() + 1500;
     rn('meterWarning').hidden = Date.now() >= levelClipUntil;
 
@@ -25147,6 +25168,25 @@ function runSelfTests() {
   // Unsinnige Werte dürfen nicht in ein NaN laufen, das später stumm im
   // schedule() des Zeitdehners landet.
   checks++;
+  // So nennen Handys ihr eigenes Mikrofon.
+  for (const [labels, want] of [
+    [['iPhone Mikrofon', 'AirPods Pro'], 'd0'], [['Soundcore', 'iPad-Mikrofon'], 'd1'], [['iPhone Microphone'], null],
+    [['Speakerphone', 'Headset earpiece', 'Bluetooth headset'], 'd0'], [['Speakerphone', 'Headset earpiece'], null],
+    [['MacBook Pro-Mikrofon', 'iPhone Mikrofon'], null], [['iPhone Mikrofon', 'USB Audio'], null],
+  ]) {
+    const got = pickBuiltInMicId(labels.map((label, i) => ({ kind: 'audioinput', deviceId: `d${i}`, label })));
+    if (got !== want) failed.push(`pickBuiltInMicId(${labels.join(', ')}): ${got} statt ${want}`);
+  }
+  for (const [env, want] of [
+    [{ ios: true, installed: true }, 'msg.micDeniedIos'], [{ ios: true }, 'msg.micDeniedIos'],
+    [{ android: true, installed: true }, 'msg.micDeniedAndroid'], [{ android: true }, 'msg.micDenied'], [{ installed: true }, 'msg.micDenied'],
+  ]) if (micDeniedKey(env) !== want) failed.push(`micDeniedKey(${JSON.stringify(env)}) ist nicht ${want}`);
+  if (Math.abs(loopJumpDelay(9.8, 10, .5) - 400) > 1) {
+    failed.push('loopJumpDelay(): rechnet das Tempo nicht ein');
+  }
+  if (loopJumpDelay(5, 10, 1) !== null || loopJumpDelay(10.1, 10, 1) !== 0) {
+    failed.push('loopJumpDelay(): plant zu früh oder in die Vergangenheit');
+  }
   if (hdSemitonesForRate(0) !== 0) failed.push('hdSemitonesForRate(0) müsste 0 liefern');
   checks++;
   if (hdSemitonesForRate(-1) !== 0) failed.push('hdSemitonesForRate(-1) müsste 0 liefern');
