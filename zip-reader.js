@@ -64,7 +64,12 @@ function decodeEntryName(bytes, flags) {
   try {
     return utf8Strict.decode(bytes);   // viele Packer setzen das Flag nicht, sind aber UTF-8
   } catch {
-    return decodeCP437(bytes);
+    // Manche Windows-Programme schreiben Windows-1252 statt CP437. Ab 0xC0
+    // liegen dort Umlaute und Akzente, in CP437 außer „ß“ (0xE1) nur Rahmen-
+    // und Formelzeichen, die in keinem Liedtitel stehen.
+    const high = bytes.filter((b) => b >= 0x80);
+    const windows = high.every((b) => b >= 0xC0) && high.some((b) => b !== 0xE1);
+    return windows ? new TextDecoder('windows-1252').decode(bytes) : decodeCP437(bytes);
   }
 }
 
@@ -188,7 +193,7 @@ function crc32Start() { return 0xFFFFFFFF; }
 function crc32Finish(state) { return (state ^ 0xFFFFFFFF) >>> 0; }
 
 /** CRC-32 eines Blobs, in Chunks über dessen Stream gelesen. */
-async function crc32OfBlob(blob) {
+export async function crc32OfBlob(blob) {
   let state = crc32Start();
   const reader = blob.stream().getReader();
   for (;;) {
@@ -472,7 +477,9 @@ export function createZipReader(limits, onDiagnostic) {
       }
 
       const nameBytes = new Uint8Array(cd.buffer, cd.byteOffset + p + 46, nameLen);
-      const path = decodeEntryName(nameBytes, flags);
+      let path = decodeEntryName(nameBytes, flags);
+      // Ältere Windows-Programme trennen Ordner mit „\“ statt „/“.
+      if (!path.includes('/')) path = path.replaceAll('\\', '/');
 
       // ZIP64-Zusatzfeld (0x0001) trägt die echten Werte für alles, was mit
       // Platzhaltern markiert ist — in genau dieser Reihenfolge.

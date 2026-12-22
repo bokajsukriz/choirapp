@@ -336,7 +336,7 @@ Einträge, von oben nach unten — der häufigste Weg steht unten, am Daumen:
    (`createPlaceholderSong()`).
 2. **„Aufnahmen importieren“** — öffnet `#rec-import-input` (liegt auf
    oberster Ebene, nicht mehr in den Einstellungen) für eigene REC-Exporte,
-   fremde Mitschnitte (MP3, M4A, AAC, WAV, WebM) und REC-Pakete, siehe
+   fremde Mitschnitte (alles, was das Gerät abspielt) und REC-Pakete, siehe
    [Aufnahmen importieren](#aufnahmen-importieren).
 3. **„Songs importieren“** — öffnet die Import-Ansicht (`#import-view`) und
    trägt die Zahl neuer Funde des [Dropbox-Abgleichs](#dropbox-abgleich)
@@ -345,13 +345,19 @@ Einträge, von oben nach unten — der häufigste Weg steht unten, am Daumen:
 In der Import-Ansicht stehen „Dropbox öffnen“, „Mit Dropbox abgleichen“
 (gekennzeichnet als „In Entwicklung“), **„Dateien auswählen“** und am Desktop
 „Stattdessen einen Ordner wählen“. „Dateien auswählen“ (`#import-files-input`,
-Mehrfachauswahl) sortiert selbst (`startFilesImport()`, reine Sortierung in
-`classifyImportFiles()` nach Endung, ohne Endung nach MIME-Typ):
+Mehrfachauswahl) sortiert selbst (`startFilesImport()`). Was eine Datei ist,
+entscheidet für beide Importknöpfe dieselbe reine Funktion `detectFile()`:
+zuerst der Dateianfang, dann MIME-Typ und Endung. `sortImportFiles()` probiert
+Aufnahmen außerdem kurz aus (`probePlayable()`); was das Gerät eindeutig nicht
+abspielt, wird mit Grund abgelehnt (`import.reject.*`), eine ausbleibende
+Antwort zählt nicht als Fehler. In ZIP, Ordner und Dropbox läuft die Probe
+beim Schreiben, je Format einmal.
 
 - **genau eine `.zip`** → der gewohnte ZIP-Import (`startZipImport()`);
-- **`.json`** → je Datei `importSongPackage()` (Song-Paket, siehe
-  [Song-Export/-Import](#song-export-import));
-- **Audiodateien** (Endungen aus `AUDIO_RE`) → ein Song aus losen Dateien
+- **`.json`** → je Datei das passende Einspielen (`importPackageFile()`:
+  Song-Paket, siehe [Song-Export/-Import](#song-export-import), REC-Paket oder
+  Sicherung — jedes mit eigener Rückfrage);
+- **Audiodateien** → ein Song aus losen Dateien
   (`startLooseAudioImport()`): Titelvorschlag aus den Dateinamen
   (`suggestSongTitleFromFiles()`: Endung und Stimmkürzel nach den Regeln von
   `detectVoice()` weg, Schreibweise des Originals bleibt, häufigster Rest,
@@ -361,13 +367,33 @@ Mehrfachauswahl) sortiert selbst (`startFilesImport()`, reine Sortierung in
   `scanFiles()` (die Dateien liegen im Wurzelverzeichnis, der Titel kommt als
   Wurzeltitel), `ensureMyVoice()`, `analyzeAgainstLibrary()`, `openPicker()`.
   Gibt es den Song schon (auch als Platzhalter), ergänzt bzw. ersetzt die
-  Auswahlmaske wie bei jedem Import;
+  Auswahlmaske wie bei jedem Import. Eine anders benannte Aufnahme ersetzt
+  keine vorhandene Stimme, sondern kommt als weitere Spur dazu
+  (`keepOtherRecordings()`); die Stimme ist in der Maske je Datei wählbar;
 - **ZIP zusammen mit anderen Dateien oder mehrere ZIPs** → Meldung, es wird
-  nichts importiert; **unbekannte Endungen** werden im Banner genannt und
-  übersprungen.
+  nichts importiert; **alles andere** (PDF, Bild, Text …) wird im Banner mit
+  dem richtigen Weg genannt und übersprungen.
 
 Song-Pakete und lose Dateien lassen sich in einer Auswahl mischen; sie
 laufen nacheinander.
+
+**Zuordnung.** `scanFiles()` macht aus jedem Ordner einen Song. Ordner, die
+nur nach Stimmen heißen („Sopran“, „Alt“), sind keine Songs, sondern geben die
+Stimme an (`findVoiceFolders()`). Liegen in einer ZIP oder einem Ordner lose
+Aufnahmen mehrerer Lieder, fragt die App, ob jedes ein eigener Song wird
+(`looseSongTitles()`). Songs hängen an ihrem Titel: Ändert sich eine
+Titelregel, gehört der frühere Titel in `formerTitles()`, damit
+`findStoredSong()` den vorhandenen Song wiederfindet; gespeicherte Stimmen
+gehen vor neu erkannten (`keepStoredVoices()`).
+
+**Geändert oder nicht:** über die Größe, bei Dateien aus einer ZIP zusätzlich
+über deren Prüfsumme (`crc32` an Spur und Noten). Noten und Liedtext eines
+vorhandenen Songs erscheinen nur als eigene Zeile, wenn sie neu oder geändert
+sind (`markExtras()`).
+
+**Abbrechen:** ✕, Esc und Zurück fragen während des Schreibens nach und
+beenden den Import nach der aktuellen Datei; was geschrieben ist, bleibt, und
+der Bericht zählt nur, was in der Datenbank steht.
 
 ## Dropbox-Abgleich
 
@@ -408,9 +434,9 @@ Gerät).
   nicht mehr passender Link meldet sich, einmal je Link.
 - **Was als geändert gilt:** über den Dropbox-Hash (`remoteVersion`, dazu
   `remotePath` an jeder Spur, `remoteVersion` an Noten, `lyricsRemoteVersion`
-  am Song); ohne gespeicherten Hash (Song kam per ZIP) wie beim ZIP-Import
-  über die Größe. Noten und Liedtext eines vorhandenen Songs erscheinen nur
-  als eigene Zeile, wenn sie neu oder geändert sind (`markDropboxExtras()`).
+  am Song); ohne gespeicherten Hash (Song kam per ZIP) über die Größe.
+- **Überlastung:** Antworten mit 429 oder 5xx versucht `dropboxSyncFetch()`
+  nach kurzer Pause noch zweimal.
 - **Nie löschen:** Was aus der Dropbox verschwindet, bleibt in der App. Von
   Hand gelöschte Songs merkt sich `settings.dropboxIgnoredSongs`; sie bleiben
   in der Auswahl wählbar, werden aber weder vorausgewählt noch gemeldet.
@@ -905,16 +931,16 @@ Hinweis kommt danach wieder.
 ## Aufnahmen importieren
 
 „Aufnahmen importieren“ im +-Menü der Songs-Seite (`#rec-import-input`,
-`importRecordingFiles()`) nimmt `.mp3`, `.m4a`, `.aac`, `.wav` und `.webm`
-(Endung, ohne Endung der MIME-Typ, `recImportExt()`) sowie `.json`-REC-Pakete
-(siehe [REC-Pakete](#rec-pakete)). WebM ist das Aufnahmeformat der App in
-Chrome/Android: RECs, die für die MP3-Umwandlung zu lang sind, gehen beim
+`importRecordingFiles()`) nimmt alles, was das Gerät als Ton abspielt
+(`sortImportFiles()`, siehe [Import](#import)) — auch Sprachnachrichten und die
+Tonspur eines Videos bis 200 MB — sowie `.json`-REC-Pakete
+(siehe [REC-Pakete](#rec-pakete)). Eine ZIP führt nach Rückfrage zum
+Song-Import, eine Sicherung zum Einspielen. WebM ist das Aufnahmeformat der App
+in Chrome/Android: RECs, die für die MP3-Umwandlung zu lang sind, gehen beim
 Export so hinaus und müssen sich zurückholen lassen. Solche Dateien tragen oft
 keine Länge im Kopf; `probeAudioDuration()` springt dann einmal ans Ende, bis
-der Browser die Dauer kennt (höchstens 15 s). Andere Formate werden im Banner
-genannt und nicht importiert. Die Dateien laufen nacheinander; geprüft wird zuerst nur der
-Dateianfang (`inspectRecImportFile()`): Signatur (`looksLikeAudio()`, vor allem
-anderen — sonst zählt die Datei als „nicht als Audio erkannt“), ID3-Tags,
+der Browser die Dauer kennt (höchstens 15 s). Die Dateien laufen nacheinander;
+gelesen wird nur der Dateianfang (`inspectRecImportFile()`): ID3-Tags,
 Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
 (`probeAudioDuration()`).
 
@@ -945,7 +971,7 @@ Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
     (zählt im Ergebnisbanner als übersprungen), und „Song und Stimme auch für
     die übrigen … übernehmen“ ordnet den Rest ohne weitere Dialoge zu (Name je
     Datei wie oben).
-  `mimeType` kommt aus der Endung (`AUDIO_MIME`: m4a → `audio/mp4`, wav →
+  `mimeType` kommt aus der Endung, sonst aus dem erkannten Inhalt (`AUDIO_MIME`: m4a → `audio/mp4`, wav →
   `audio/wav`, aac → `audio/aac`, mp3 → `audio/mpeg`).
 - **Komprimieren anbieten** (eigene wie fremde Aufnahmen,
   `storeImportedRecording()`): wenn die Datei größer als 10 MB ist **und**
@@ -969,7 +995,7 @@ Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
   dekodieren (`alacDecodable()`: `canPlayType('audio/mp4; codecs="alac"')`,
   sonst ein echter Dekodierversuch — in Chrome/Android scheitert beides),
   wird die Datei nicht importiert; die Meldung nennt den Tipp, in Sprachmemos
-  „Komprimiert“ zu wählen oder auf dem iPhone zu importieren. Kann es
+  „Komprimiert“ zu wählen. Kann es
   dekodieren (Safari), kommt der Komprimier-Dialog unabhängig von der Größe,
   mit dem Hinweis, dass das Original sonst nur auf Apple-Geräten spielt.
 
