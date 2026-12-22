@@ -17991,7 +17991,7 @@ function showRecExportProgressDialog(titleKey = 'rec.exportTitle', textKey = 're
   const box = el('div', { class: 'dialog' },
     el('h2', { text: t(titleKey) }),
     el('p', { text: t(textKey) }),
-    el('div', { class: 'meter' }, bar),
+    el('div', { class: 'progress' }, bar),
     status);
   const layer = el('div', { class: 'overlay' }, box);
   mountModal(layer, { busy: true });
@@ -23789,7 +23789,7 @@ function showBackupProgressDialog(estimatedTotal, { title = t('backup.runningTit
   const box = el('div', { class: 'dialog' },
     el('h2', { text: title }),
     el('p', { text }),
-    el('div', { class: 'meter' }, bar),
+    el('div', { class: 'progress' }, bar),
     status);
   const layer = el('div', { class: 'overlay' }, box);
   mountModal(layer, { busy: true });
