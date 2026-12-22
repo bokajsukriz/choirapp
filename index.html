@@ -3340,22 +3340,15 @@ input[type="checkbox"] {
 .metronome-fab-open:active { transform: scale(.94); }
 .metronome-fab-open svg { width: 18px; height: 18px; }
 .metronome-fab-bpm { font-size: .66rem; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
-/* Schlag-Puls: ein Ring, der vom Knopf wegläuft (Hauptschlag kräftiger). */
+/* Schlag-Puls: ein Ring, der kurz aufleuchtet (Hauptschlag kräftiger). Ohne
+   Animation: sie zeichnete fast durchgehend und kostete im Hintergrund mehr
+   Akku als das Metronom selbst. */
 .metronome-fab-open::after {
   content: ""; position: absolute; inset: 0; border-radius: 50%;
-  pointer-events: none; opacity: 0;
-  box-shadow: 0 0 0 0 rgba(var(--accent-rgb), .55);
+  pointer-events: none;
 }
-.metronome-fab-open.is-beat::after { animation: metronome-fab-pulse .32s ease-out; }
-.metronome-fab-open.is-accent::after { animation: metronome-fab-pulse-strong .4s ease-out; }
-@keyframes metronome-fab-pulse {
-  from { opacity: 1; box-shadow: 0 0 0 0 rgba(var(--accent-rgb), .45); }
-  to { opacity: 0; box-shadow: 0 0 0 7px rgba(var(--accent-rgb), 0); }
-}
-@keyframes metronome-fab-pulse-strong {
-  from { opacity: 1; box-shadow: 0 0 0 0 rgba(var(--accent-rgb), .7); }
-  to { opacity: 0; box-shadow: 0 0 0 11px rgba(var(--accent-rgb), 0); }
-}
+.metronome-fab-open.is-beat::after { box-shadow: 0 0 0 3px rgba(var(--accent-rgb), .4); }
+.metronome-fab-open.is-accent::after { box-shadow: 0 0 0 5px rgba(var(--accent-rgb), .6); }
 .metronome-fab-stop {
   position: absolute; top: -7px; right: -9px;
   width: 24px; height: 24px; padding: 0;
@@ -3369,7 +3362,7 @@ input[type="checkbox"] {
 .metronome-fab-stop::before { content: ""; position: absolute; inset: -4px; border-radius: 50%; }
 .metronome-fab-stop svg { width: 10px; height: 10px; }
 @media (prefers-reduced-motion: reduce) {
-  .metronome-fab-open.is-beat::after, .metronome-fab-open.is-accent::after { animation: none; }
+  .metronome-fab-open.is-beat::after, .metronome-fab-open.is-accent::after { box-shadow: none; }
 }
 
 /* Lichtshow-Bühne (siehe openLightshowStage/closeLightshowStage). Keine
