@@ -1105,7 +1105,11 @@ Dunkel schaltet.
   Auf niedrigen Bildschirmen ist sie von selbst eingeklappt, bei „Serious“ im
   Lyrics-Reiter immer (`updateFooterCompact()`).
 - **Menü des Songs:** online suchen, umbenennen, exportieren, löschen
-  (`openSongMenu()`).
+  (`openSongMenu()`). Frühere Titel merkt sich der Song (`aliases`), damit
+  Dropbox, Setlisten und Sicherungen ihn weiter erkennen.
+- **Mehrere Fenster:** Änderungen an Einstellungen und Bestand gehen über einen
+  `BroadcastChannel` an andere offene Fenster; `refreshOpenSong()` gleicht den
+  offenen Song ab, der Ton wechselt erst, wenn gerade nichts läuft.
 
 ## Wichtige Regel für Änderungen
 

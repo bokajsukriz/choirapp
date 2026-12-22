@@ -1115,16 +1115,42 @@ async function tx(storeNames, mode, fn) {
   return withDb((db) => txOn(db, storeNames, mode, fn));
 }
 
+/**
+ * Merkt sich, was eine Schreibtransaktion ändert, und meldet es nach ihrem
+ * Abschluss einmal an onDataChanged(). An dieser einen Stelle hängt alles, was
+ * vom Bestand abgeleitet ist, damit kein Aufrufer es vergessen kann.
+ */
+function watchWrites(stores) {
+  const changes = [];
+  const proto = IDBObjectStore.prototype;
+  for (const store of stores) {
+    const note = (op, method, keyOf) => {
+      store[method] = (...args) => {
+        changes.push({ store: store.name, op, ...keyOf(args[0]) });
+        return proto[method].apply(store, args);
+      };
+    };
+    const ofRecord = (r) => ({ key: r?.key, type: r?.type || null });
+    note('put', 'put', ofRecord);
+    note('put', 'add', ofRecord);
+    note('delete', 'delete', (key) => ({ key }));
+    note('clear', 'clear', () => ({}));
+  }
+  return () => { if (changes.length) onDataChanged(changes); };
+}
+
 function txOn(db, storeNames, mode, fn) {
   const names = Array.isArray(storeNames) ? storeNames : [storeNames];
   return new Promise((resolve, reject) => {
     const t = db.transaction(names, mode);
+    const stores = names.map((n) => t.objectStore(n));
+    const written = mode === 'readwrite' ? watchWrites(stores) : null;
     let out;
-    t.oncomplete = () => resolve(out);
+    t.oncomplete = () => { written?.(); resolve(out); };
     t.onerror    = () => reject(t.error);
     t.onabort    = () => reject(t.error || new Error('Transaktion abgebrochen'));
     try {
-      out = fn(...names.map((n) => t.objectStore(n)), t);
+      out = fn(...stores, t);
     } catch (err) {
       try { t.abort(); } catch { /* bereits beendet */ }
       reject(err);
@@ -2143,11 +2169,31 @@ async function saveSettings(patch) {
   }
   applySettingsSideEffects(patch);
   try {
-    await DB.metaPut(settings);
+    await writeSettingsPatch(patch);
   } catch (err) {
+    // Beim nächsten Speichern noch einmal mitgeben.
+    pendingSettingsPatch = { ...pendingSettingsPatch, ...patch };
     bannerError(t('msg.settingSaveFailed'), 'SETTINGS-SAVE', err);
   }
   return settings;
+}
+
+/**
+ * Nur die geänderten Felder auf den gespeicherten Datensatz anwenden, Lesen und
+ * Schreiben in einer Transaktion. Ein zweites offenes Fenster schriebe sonst
+ * seinen alten Gesamtstand über das, was hier gerade geändert wurde.
+ */
+async function writeSettingsPatch(patch) {
+  const retried = pendingSettingsPatch;
+  const all = { ...retried, ...patch };
+  await tx('meta', 'readwrite', (meta) => {
+    meta.get(SETTINGS_KEY).onsuccess = (e) => {
+      const stored = e.target.result;
+      meta.put({ ...(stored || settings), ...all, key: SETTINGS_KEY, type: 'settings' });
+    };
+  });
+  if (pendingSettingsPatch === retried) pendingSettingsPatch = {};
+  tellOtherWindows({ type: 'settings', patch: all });
 }
 
 /* ==========================================================================
@@ -2876,6 +2922,21 @@ const songsRenderRuns = latestRuns();
 let songsRenderSignature = null;
 
 /**
+ * Kennung für einen Titel und der Song, der dort schon liegt. Ergeben zwei
+ * verschiedene Titel zufällig denselben Kurzwert, weicht der zweite auf
+ * „…-2“ aus, statt den ersten zu überschreiben. `lookup(key)` liefert den
+ * Song zu einem Schlüssel (Vorgabe: Datenbank).
+ */
+async function songSlot(normTitle, lookup = (key) => DB.metaGet(key)) {
+  const base = hashId(normTitle);
+  for (let n = 1; ; n++) {
+    const id = n === 1 ? base : `${base}-${n}`;
+    const song = await lookup(`song:${id}`);
+    if (!song || (song.normTitle || normalizeTitle(song.title || '')) === normTitle) return { id, song: song || null };
+  }
+}
+
+/**
  * Legt einen Song ganz ohne Aufnahme an — für Liedtexte/Notizen oder eine
  * Setliste, bevor die Stimmen importiert sind. Nutzt dieselbe ID-Herleitung
  * wie der Import (hashId(normTitle)): kommt später ein echter Import mit
@@ -2884,12 +2945,14 @@ let songsRenderSignature = null;
 async function createPlaceholderSong(rawTitle) {
   const title = rawTitle.trim();
   const normTitle = normalizeTitle(title);
-  const existing = await DB.metaGet(`song:${hashId(normTitle)}`).catch(() => null);
+  // Ein Lesefehler bricht hier ab: „nicht lesbar" ist nicht „nicht da", und
+  // ein leerer Song ersetzte sonst den vorhandenen samt Stimmen.
+  const { id, song: existing } = await songSlot(normTitle);
   if (existing) return existing;
   const song = {
-    key: `song:${hashId(normTitle)}`,
+    key: `song:${id}`,
     type: 'song',
-    id: hashId(normTitle),
+    id,
     title,
     normTitle,
     collections: [],
@@ -3292,6 +3355,18 @@ async function detachSongLinks(song, preloaded = null) {
 }
 
 /**
+ * Frühere Titel eines Songs (normalisiert). Dropbox, Setlisten und ältere
+ * Sicherungen kennen ihn weiter unter dem alten Namen — ohne sie käme er dort
+ * als neuer, zweiter Song zurück.
+ */
+function songAliases(song, normTitle = song.normTitle) {
+  const old = song.normTitle || normalizeTitle(song.title || '');
+  return [...new Set([...(Array.isArray(song.aliases) ? song.aliases : []), old])]
+    .filter((n) => typeof n === 'string' && n && n !== normTitle).slice(-SONG_MAX_ALIASES);
+}
+const SONG_MAX_ALIASES = 20;
+
+/**
  * Benennt einen Song samt seiner titelbasierten Verknüpfungen um. Die ID
  * folgt weiterhin dem normalisierten Titel, damit insbesondere ein späterer
  * Import zu einem umbenannten Platzhalter wieder denselben Song ergänzt.
@@ -3307,40 +3382,68 @@ async function renameSong(song) {
   if (!title || title === song.title) return;
 
   const normTitle = normalizeTitle(title);
-  const id = hashId(normTitle);
-  const key = `song:${id}`;
-  if (key !== song.key && await DB.metaGet(key).catch(() => null)) {
-    banner(t('settings.data.renameSongExists'), { kind: 'error' });
+  let renamed = null;
+  let clash = false;
+  let gone = false;
+  let id, key;
+  try {
+    const slot = await songSlot(normTitle);
+    id = slot.id;
+    key = `song:${id}`;
+    const [links, playlists, routines] = await Promise.all([
+      songLinkRecords(),
+      DB.metaByType('playlist'),
+      DB.metaByType('routine'),
+    ]);
+    const linked = links.filter((record) => record.songId === song.id);
+    for (const record of linked) {
+      record.songId = id;
+      record.songTitle = title;
+    }
+    const oldNorm = song.normTitle || normalizeTitle(song.title);
+    const changedPlaylists = playlists.filter((playlist) =>
+      (playlist.songTitles || []).some((songTitle) => normalizeTitle(songTitle) === oldNorm));
+    for (const playlist of changedPlaylists) {
+      playlist.songTitles = playlist.songTitles.map((songTitle) =>
+        normalizeTitle(songTitle) === oldNorm ? title : songTitle);
+    }
+    // Übe-Programme tragen die Song-Kennung im Schlüssel.
+    const ownRoutines = key === song.key ? [] : routines.filter((r) => r.scope !== 'setlist' && r.targetId === song.id);
+
+    await tx(['meta'], 'readwrite', (store) => {
+      const write = (now) => {
+        renamed = { ...now, key, id, title, normTitle, aliases: songAliases(now, normTitle) };
+        store.put(renamed);
+        for (const record of linked) store.put(record);
+        for (const playlist of changedPlaylists) store.put(playlist);
+        for (const r of ownRoutines) {
+          store.put({ ...r, key: routineKeyFor(r.scope, id), targetId: id });
+          store.delete(r.key);
+        }
+        if (key !== song.key) store.delete(song.key);
+      };
+      // Frisch gelesen: der Song kann seit dem Öffnen des Dialogs Stimmen
+      // bekommen haben, und der neue Titel kann inzwischen vergeben sein.
+      store.get(song.key).onsuccess = (e) => {
+        const now = e.target.result;
+        if (!now) { gone = true; return; }
+        if (key === song.key) { write(now); return; }
+        store.get(key).onsuccess = (e2) => { if (e2.target.result) clash = true; else write(now); };
+      };
+    });
+  } catch (err) {
+    bannerError(t('settings.data.renameSongFailed'), 'SONG-RENAME', err);
     return;
   }
-
-  const [links, playlists] = await Promise.all([
-    songLinkRecords(),
-    DB.metaByType('playlist'),
-  ]);
-  const linked = links.filter((record) => record.songId === song.id);
-  for (const record of linked) {
-    record.songId = id;
-    record.songTitle = title;
+  if (clash || gone) {
+    banner(t(clash ? 'settings.data.renameSongExists' : 'msg.songGone'), { kind: 'error' });
+    return;
   }
-  const oldNorm = song.normTitle || normalizeTitle(song.title);
-  const changedPlaylists = playlists.filter((playlist) =>
-    (playlist.songTitles || []).some((songTitle) => normalizeTitle(songTitle) === oldNorm));
-  for (const playlist of changedPlaylists) {
-    playlist.songTitles = playlist.songTitles.map((songTitle) =>
-      normalizeTitle(songTitle) === oldNorm ? title : songTitle);
-  }
-
-  const renamed = { ...song, key, id, title, normTitle };
-  await tx(['meta'], 'readwrite', (store) => {
-    store.put(renamed);
-    for (const record of linked) store.put(record);
-    for (const playlist of changedPlaylists) store.put(playlist);
-    if (key !== song.key) store.delete(song.key);
-  });
+  if (routine && routine.scope !== 'setlist' && routine.targetId === song.id) routine.targetId = id;
   dropSongCache();
   if (playerSong?.id === song.id) {
     playerSong = renamed;
+    if (Audio.song) Audio.song = renamed;
     $('#player-title').textContent = displayTitle(renamed);
     // Adresse und die offenen Listen tragen noch die alte Kennung.
     if (location.hash === `#song/${song.id}`) history.replaceState(history.state, '', `#song/${id}`);
@@ -3377,8 +3480,14 @@ async function songLinkRecords() {
  */
 async function attachSimilarSongData(requests) {
   const records = await songLinkRecords();
+  const routines = await DB.metaByType('routine');
   const toUpdate = [];
   for (const { fromId, toId, toTitle } of requests) {
+    for (const r of routines) {
+      const key = routineKeyFor(r.scope, toId);
+      if (r.scope === 'setlist' || r.targetId !== fromId || routines.some((x) => x.key === key)) continue;
+      await DB.metaPut({ ...r, key, targetId: toId });
+    }
     for (const rec of records.filter((r) => r.songId === fromId)) {
       rec.songId = toId;
       rec.songTitle = toTitle;
@@ -3389,43 +3498,61 @@ async function attachSimilarSongData(requests) {
   return toUpdate.length;
 }
 
-async function deleteTrack(song, track) {
-  // Mit der letzten Stimme verschwindet der ganze Song (siehe unten).
-  const last = song.tracks.length === 1;
+/** Den Song so, wie er jetzt gespeichert ist; bei Lesefehler Meldung und undefined, null = nicht mehr da. */
+async function readSongNow(song) {
+  try {
+    return await DB.metaGet(song.key) || null;
+  } catch (err) {
+    bannerError(t('msg.songReadFailed'), 'SONG-READ', err);
+    return undefined;
+  }
+}
+
+async function deleteTrack(shown, shownTrack) {
+  // Die Liste kann älter sein als die Datenbank (Import, anderes Fenster).
+  const song = await readSongNow(shown);
+  if (song === undefined) return;
+  const track = song?.tracks.find((tr) => tr.fileKey === shownTrack.fileKey);
+  if (!track) { await refreshAfterDelete(); return; }
+  // Mit der letzten Stimme verschwindet der ganze Song.
+  if (song.tracks.length === 1) {
+    await deleteSong(song, { text: t('dlg.deleteLastVoiceText').replace('{voice}', trackName(track)) });
+    return;
+  }
   const ok = await confirmDialog({
-    title: t(last ? 'dlg.deleteSongTitle' : 'dlg.deleteVoiceTitle'),
-    text: t(last ? 'dlg.deleteLastVoiceText' : 'dlg.deleteVoiceText')
+    title: t('dlg.deleteVoiceTitle'),
+    text: t('dlg.deleteVoiceText')
       .replace('{voice}', trackName(track)).replace('{song}', song.title)
       .replace('{size}', fmtBytes(track.size || 0)),
     okLabel: t('common.delete'), danger: true,
   });
   if (!ok) return;
 
-  // Erst den Datensatz, dann die Datei(en): bricht mittendrin etwas ab
-  // (Tab-Absturz, Stromausfall), bleibt so höchstens eine verwaiste, aber
-  // harmlose Datei übrig — nie ein Song, der auf eine schon gelöschte Datei
-  // zeigt und beim nächsten Abspielversuch scheitert.
-  song.tracks = song.tracks.filter((t) => t !== track);
-  if (song.tracks.length) {
-    await DB.metaPut(song);
-    await DB.fileDelete(track.fileKey);
-  } else {
-    // Ohne Aufnahme ist der Song leer — dann ganz entfernen.
-    await detachSongLinks(song);
-    await DB.metaDelete(song.key);
-    await DB.fileDelete([track.fileKey, ...(song.scores || []).map((s) => s.fileKey)]);
-  }
+  // Datensatz und Datei in einer Transaktion, der Datensatz frisch gelesen.
+  await tx(['files', 'meta'], 'readwrite', (files, meta) => {
+    meta.get(song.key).onsuccess = (e) => {
+      const now = e.target.result;
+      if (!now?.tracks?.some((tr) => tr.fileKey === track.fileKey)) return;
+      meta.put({ ...now, tracks: now.tracks.filter((tr) => tr.fileKey !== track.fileKey) });
+      files.delete(track.fileKey);
+    };
+  });
+  dropSongCache();
+  await refreshOpenSong();
   await refreshAfterDelete();
-  banner(t(last ? 'msg.songDeleted' : 'msg.voiceDeleted'), { kind: 'ok' });
+  banner(t('msg.voiceDeleted'), { kind: 'ok' });
 }
 
-async function deleteSong(song) {
+async function deleteSong(shown, { text = t('dlg.deleteSongText') } = {}) {
   const ok = await confirmDialog({
     title: t('dlg.deleteSongTitle'),
-    text: t('dlg.deleteSongText').replace('{song}', song.title),
+    text: text.replace('{song}', shown.title),
     okLabel: t('common.delete'), danger: true,
   });
   if (!ok) return;
+  const song = await readSongNow(shown);
+  if (song === undefined) return;
+  if (!song) { await refreshAfterDelete(); return; }
 
   // Datensatz und Dateien atomar (siehe DB.deleteMetaAndFiles).
   const keys = [...song.tracks.map((t) => t.fileKey), ...(song.scores || []).map((s) => s.fileKey)];
@@ -3433,7 +3560,7 @@ async function deleteSong(song) {
   await DB.deleteMetaAndFiles(song.key, keys);
   // Platzhalter (ohne Aufnahme) zählen nicht: kommt der Song später in die
   // Dropbox, soll der Abgleich ihn melden.
-  if (song.tracks.length) await rememberDeletedForSync([song.normTitle || normalizeTitle(song.title)]);
+  if (song.tracks.length) await rememberDeletedForSync(syncTitles(song));
   if (playerSong && playerSong.id === song.id) closePlayer();
   await refreshAfterDelete();
   banner(t('msg.songDeleted'), { kind: 'ok' });
@@ -3472,8 +3599,7 @@ $('#btn-drop-audio').addEventListener('click', async () => {
         ...(song.scores || []).map((x) => x.fileKey),
       ]);
     }
-    await rememberDeletedForSync(songs.filter((song) => song.tracks.length)
-      .map((song) => song.normTitle || normalizeTitle(song.title)));
+    await rememberDeletedForSync(songs.filter((song) => song.tracks.length).flatMap(syncTitles));
     if (playerSong) closePlayer();
     banner(t('msg.songsRemovedFreed').replace('{songs}', tPlural(songs.length, 'common.songOne', 'common.songMany')).replace('{size}', fmtBytes(bytes)), { kind: 'ok' });
     await refreshAfterDelete();
@@ -5503,6 +5629,11 @@ async function rememberDeletedForSync(normTitles) {
   await saveSettings({ dropboxIgnoredSongs: list.slice(-DROPBOX_SYNC_MAX_IGNORED) });
 }
 
+/** Alle Titel, unter denen der Abgleich einen Song kennen kann. */
+function syncTitles(song) {
+  return [song.normTitle || normalizeTitle(song.title), ...(song.aliases || [])];
+}
+
 async function forgetDeletedForSync(normTitles) {
   const current = settings.dropboxIgnoredSongs || [];
   if (!normTitles.length || !current.some((n) => normTitles.includes(n))) return;
@@ -5580,6 +5711,8 @@ try {
   if ('BroadcastChannel' in window) {
     dataChannel = new BroadcastChannel('chorapp-data');
     dataChannel.onmessage = (e) => {
+      if (e.data?.type === 'settings') { onSettingsFromOtherWindow(e.data.patch); return; }
+      if (e.data?.type === 'data') { onDataFromOtherWindow(e.data.types); return; }
       if (e.data?.type !== 'wiped') return;
       wipedElsewhere = true; // ohne Rückfrage neu laden, auch mitten in einer Aufnahme
       dataGeneration++;      // laufende Schreibvorgänge verwerfen
@@ -5587,6 +5720,49 @@ try {
     };
   }
 } catch { /* nicht unterstützt */ }
+
+function tellOtherWindows(message) {
+  try { dataChannel?.postMessage(message); } catch { /* Kanal zu */ }
+}
+
+function onSettingsFromOtherWindow(patch) {
+  if (!isPlainObject(patch) || settingsLoadFailed) return;
+  settings = { ...settings, ...patch };
+  applySettingsSideEffects(patch);
+  if (currentView === 'settings') renderSettings().catch((err) => console.warn('[settings] Fenster', err));
+}
+
+// Songs und Notizen, die ein anderes Fenster gerade geändert hat: die eigenen
+// Zwischenspeicher verwerfen und nachladen, was sichtbar ist.
+function onDataFromOtherWindow(types) {
+  if (!Array.isArray(types)) return;
+  if (types.includes('song')) dropSongCache();
+  if (types.includes('note')) dropNoteCache();
+  if (types.includes('lyricsNote')) dropLyricsNoteCache();
+  if (currentView === 'songs') renderSongs();
+  if (currentView === 'playlists') renderPlaylists();
+  refreshOpenSong(types).catch((err) => console.warn('[player] Fenster', err));
+}
+
+const SHARED_TYPES = new Set(['song', 'note', 'lyricsNote', 'loop', 'recording', 'recChain', 'playlist']);
+let otherWindowTypes = new Set();
+let otherWindowTimer = null;
+
+/** Nach jedem Schreibzugriff, siehe watchWrites(). Darf nie werfen und nichts aufhalten. */
+function onDataChanged(changes) {
+  for (const c of changes) {
+    const type = c.store === 'meta' && (c.type || String(c.key ?? '').split(':')[0]);
+    if (type && SHARED_TYPES.has(type)) otherWindowTypes.add(type);
+  }
+  // Gebündelt: ein Import schreibt in vielen kleinen Schritten.
+  if (otherWindowTypes.size && !otherWindowTimer) {
+    otherWindowTimer = setTimeout(() => {
+      otherWindowTimer = null;
+      tellOtherWindows({ type: 'data', types: [...otherWindowTypes] });
+      otherWindowTypes = new Set();
+    }, 500);
+  }
+}
 
 /* ==========================================================================
    AUDIO — Wiedergabe über ein natives <audio>-Element
@@ -7144,6 +7320,7 @@ async function commitTrackMutation(fileKey, mutate) {
   return withDb((db) => new Promise((resolve, reject) => {
     const t = db.transaction('meta', 'readwrite');
     const store = t.objectStore('meta');
+    const written = watchWrites([store]);
     const idx = store.index('type');
     let outcome = null;
     const req = idx.getAll(IDBKeyRange.only('song'));
@@ -7157,7 +7334,7 @@ async function commitTrackMutation(fileKey, mutate) {
       }
     };
     req.onerror = () => reject(req.error);
-    t.oncomplete = () => resolve(outcome);
+    t.oncomplete = () => { written(); resolve(outcome); };
     t.onerror = () => reject(t.error);
     t.onabort = () => reject(t.error || new Error('Transaktion abgebrochen'));
   })).then((outcome) => { if (outcome) dropSongCache(); return outcome; });
@@ -9241,6 +9418,13 @@ function markDropboxExtras(song) {
 async function analyzeAgainstLibrary(songs, { source = null } = {}) {
   const existing = await DB.metaByType('song');
   const byNorm = new Map(existing.map((s) => [s.normTitle, s]));
+  // Umbenannte Songs auch unter dem früheren Titel erkennen — außer die Quelle
+  // führt daneben schon ihren heutigen Titel: dann sind es zwei Songs.
+  const inScan = new Set(songs.map((s) => s.normTitle));
+  for (const s of existing) {
+    if (inScan.has(s.normTitle)) continue;
+    for (const alias of s.aliases || []) if (!byNorm.has(alias)) byNorm.set(alias, s);
+  }
 
   // Zusätzlich nach Kerntitel gruppieren: „Blaue Augen neu" ist ein anderer
   // Song als „Blaue Augen", aber der Nutzer soll sehen, dass eine ähnliche
@@ -11385,7 +11569,10 @@ $('#folder-input').addEventListener('change', async (e) => {
 });
 
 $('#sheet-close').addEventListener('click', closeSheet);
-$('#sheet-import').addEventListener('click', () => runImport());
+$('#sheet-import').addEventListener('click', async () => {
+  await runImport();
+  await refreshOpenSong();
+});
 
 $('#sheet-presets').addEventListener('click', (e) => {
   const btn = e.target.closest('.preset');
@@ -11825,13 +12012,28 @@ function showBrokenNotice(track) {
  * Keine Stimme lässt sich mehr abspielen — dann sind die Dateien hinter den
  * Datensätzen verschwunden. Ein zweiter Import allein hilft nicht: dort gelten
  * gleich große Dateien als „bereits vorhanden" und werden übersprungen. Also
- * erst den Song entfernen (Loops, Notizen und Playlisten bleiben), danach
+ * neu laden, und nur wenn das nicht hilft, den Song entfernen (Loops, Notizen und Playlisten bleiben), danach
  * direkt zum Import.
  */
 async function repairBrokenSong(song) {
-  await deleteSong(song);
-  if (!(await DB.metaGet(song.key).catch(() => null))) showView('import');
+  const now = await readSongNow(song);
+  if (now === undefined) return;
+  if (!now) { await openPlayer(song.id); return; }
+  // Erst nachsehen, ob es überhaupt noch stimmt: Der Song kann inzwischen neu
+  // importiert sein, oder das Lesen klappt beim zweiten Mal.
+  const known = new Set(song.tracks.map((tr) => tr.fileKey));
+  const replaced = now.tracks.some((tr) => !known.has(tr.fileKey));
+  const readable = !replaced && repairTried !== song.key
+    && (await Promise.all(now.tracks.map((tr) => DB.fileGet(tr.fileKey).then((r) => !!(r?.data?.byteLength || r?.blob?.size), () => true)))).some(Boolean);
+  if (replaced || readable) {
+    repairTried = song.key;
+    await openPlayer(song.id);
+    return;
+  }
+  await deleteSong(now);
+  if (await readSongNow(now) === null) showView('import');
 }
+let repairTried = null;
 
 /**
  * Sichtbarer Ausschnitt der Suchleiste: normal die ganze Aufnahme; bei einem
@@ -12259,6 +12461,65 @@ async function openPlayer(songId) {
 }
 
 /**
+ * Gleicht den offenen Song mit der Datenbank ab — nach einem Import, nach dem
+ * Löschen einer Stimme oder wenn ein anderes Fenster ihn geändert hat. Ohne das
+ * zeigte der Player auf Dateien, die es nicht mehr gibt. Der Datensatz wird
+ * sofort ersetzt, der Ton erst, wenn gerade nichts läuft (reloadOpenTrack).
+ */
+async function refreshOpenSong(types = null) {
+  const song = playerSong;
+  if (!song) return;
+  let now;
+  try { now = await DB.metaGet(song.key); } catch (err) { console.warn('[player] Song nachladen', err); return; }
+  if (playerSong !== song || !now) return;
+  const before = song.tracks || [];
+  const current = before.find((tr) => tr.fileKey === playerVoice);
+  for (const tr of now.tracks || []) {
+    if (before.some((x) => x.broken && x.fileKey === tr.fileKey)) tr.broken = true;
+  }
+  const scoreKeys = (s) => (s.scores || []).map((x) => x.fileKey).join();
+  const newScores = scoreKeys(song) !== scoreKeys(now);
+  // Dasselbe Objekt behalten: laufende Abläufe erkennen den Song daran wieder.
+  for (const k of Object.keys(song)) if (!(k in now)) delete song[k];
+  Object.assign(song, now);
+  if (!song.tracks.some((tr) => tr.broken)) resetBrokenNotice();
+  if (current && !song.tracks.some((tr) => tr.fileKey === playerVoice)) {
+    const next = song.tracks.find((tr) => tr.voice === current.voice && tr.fileName === current.fileName)
+      || song.tracks.find((tr) => tr.voice === current.voice) || preferredTrack(song);
+    playerVoice = next?.fileKey || null;
+  }
+  renderVoiceSelect();
+  if (newScores) renderPlayerExtras();
+  const has = (...names) => !types || names.some((n) => types.includes(n));
+  await Promise.all([
+    has('loop') && loadSongLoops(), has('recording', 'recChain') && loadSongRecordings(),
+    has('note') && loadSongNote(), has('lyricsNote', 'song') && loadSongLyricsNote(),
+  ]);
+  await reloadOpenTrack();
+}
+
+let reloadTrackTimer = null;
+const RELOAD_TRACK_RETRY_MS = 3000;
+
+async function reloadOpenTrack() {
+  clearTimeout(reloadTrackTimer);
+  const song = playerSong;
+  if (!song) return;
+  const hadTrack = Audio.currentSourceKind === 'track' && !!Audio.currentKey;
+  const track = song.tracks.find((tr) => tr.fileKey === playerVoice) || preferredTrack(song);
+  if (hadTrack ? Audio.currentKey === track?.fileKey : !track || Audio.loading.size) return;
+  if (Audio.playing || audioPreview || recorderBusy() || Audio.loading.size) {
+    reloadTrackTimer = setTimeout(() => {
+      if (playerSong === song) reloadOpenTrack().catch((err) => console.warn('[player] nachladen', err));
+    }, RELOAD_TRACK_RETRY_MS);
+    return;
+  }
+  // Der bisherige Platzhalter hat jetzt Stimmen (oder keine mehr): neu aufbauen.
+  if (!hadTrack || !track) { await openPlayer(song.id); return; }
+  await selectTrack(track);
+}
+
+/**
  * Erklärung oben im Player für einen Platzhalter-Song ohne Aufnahme. Einmal
  * weggeklickt, merkt sich das dauerhaft in den Einstellungen (siehe
  * settings.placeholderHintDismissed) und erscheint nicht wieder.
@@ -12312,7 +12573,17 @@ function showReplacedNotice(song) {
         onclick: async () => {
           box.hidden = true;
           delete song.replacedNotice;
-          await DB.metaPut(song);
+          // Nur den Hinweis entfernen, nicht den ganzen Song zurückschreiben:
+          // er kann seit dem Öffnen neue Stimmen haben oder gelöscht sein.
+          await tx('meta', 'readwrite', (meta) => {
+            meta.get(song.key).onsuccess = (e) => {
+              const now = e.target.result;
+              if (!now?.replacedNotice) return;
+              delete now.replacedNotice;
+              meta.put(now);
+            };
+          }).catch((err) => logAppError('SONG-NOTICE', err));
+          dropSongCache();
         },
       }));
     box.hidden = false;
@@ -16287,7 +16558,7 @@ async function exportRecording(recording, anchorBtn) {
  * metaWithAudioParts()), nie einen String über alle Audiodaten.
  */
 async function buildRecChainPackageParts(chain, members, onProgress, missing = []) {
-  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"recChain","recordings":[`];
+  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"dataVersion":${DATA_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"recChain","recordings":[`];
   let first = true, done = 0, used = 0;
   const ids = [];
   for (const r of members) {
@@ -19389,10 +19660,12 @@ function playlistToText(pl) {
   return [`# ${pl.name}`, ...pl.songTitles.map((title, i) => `${i + 1}. ${title}`)].join('\n') + '\n';
 }
 
-/** Ordnet einen Titel einem Song zu — über den normalisierten Titel (4.5). */
+/** Ordnet einen Titel einem Song zu — über den normalisierten Titel (4.5), sonst über einen früheren (siehe songAliases). */
 function findSongByTitle(songs, title) {
   const norm = normalizeTitle(title);
-  return songs.find((s) => s.normTitle === norm) || null;
+  if (!norm) return null;
+  return songs.find((s) => s.normTitle === norm)
+    || songs.find((s) => Array.isArray(s.aliases) && s.aliases.includes(norm)) || null;
 }
 
 async function savePlaylist(pl) {
@@ -21674,12 +21947,13 @@ async function buildBackupParts(opts, onProgress, { sink = null, dry = false, ex
     onProgress?.(doneBytes);
   };
 
-  await emit(`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(dry ? '' : (exportedAt || new Date().toISOString()))}`);
+  await emit(`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"dataVersion":${DATA_VERSION},"exportedAt":${JSON.stringify(dry ? '' : (exportedAt || new Date().toISOString()))}`);
   await emit(`,"songs":${JSON.stringify(songs
     .sort((a, b) => collator.compare(a.title, b.title))
     .map((s) => ({
       title: s.title, voices: s.tracks.map((t) => t.voice),
       artist: s.artist || null, lyrics: s.lyrics || null,
+      ...(s.aliases?.length ? { aliases: s.aliases } : {}),
     })))}`);
 
   if (opts.settings) {
@@ -22752,7 +23026,7 @@ async function buildSongPackageParts(song, opts, onProgress) {
   const report = (rawSize) => { doneBytes += rawSize || 0; onProgress?.(audioTotal > 0 ? Math.min(1, doneBytes / audioTotal) : 1); };
 
   const counts = { loops: 0, notes: 0, lyricsNotes: 0, recordings: 0, tracks: 0, scores: 0, routines: 0 };
-  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"song"`];
+  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"dataVersion":${DATA_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"song"`];
   parts.push(`,"songs":${JSON.stringify([{
     title: song.title, voices: (song.tracks || []).map((tr) => tr.voice),
     artist: song.artist || null, lyrics: song.lyrics || null,
@@ -23005,6 +23279,13 @@ function validateBackupSkeleton(data) {
 
 }
 
+/** Frühere Titel aus einer Sicherung; keine, die hier schon ein Song trägt. */
+function backupAliases(raw, songs) {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((n) => typeof n === 'string' && n.length <= BACKUP_MAX_TITLE_LEN).map(normalizeTitle))]
+    .filter((n) => n && !songs.some((s) => s.normTitle === n || s.aliases?.includes(n))).slice(-SONG_MAX_ALIASES);
+}
+
 /**
  * Prüft `settings`-Felder aus einer Sicherung (oder einer anderen fremden
  * Quelle) gegen ihre bekannten Wertebereiche und lässt alles andere weg.
@@ -23168,12 +23449,16 @@ async function restoreBackup(...args) {
 
 async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = false } = {}) {
   validateBackupSkeleton(data);
+  migrateBackup(data);
   const {
     resolveAudioBlob = async (v, mimeType) => base64ToBlob(v, mimeType),
     resolveAudioSize = async (v) => base64Size(v.length, v.slice(-2)),
   } = audio;
   const listOf = (v) => (Array.isArray(v) ? v.filter(isPlainObject) : []);
-  const songs = await DB.metaByType('song').catch(() => []);
+  // Ohne Auffangen: gälte „nicht lesbar" als „leer", ersetzten die Einträge der
+  // Datei vorhandene Songs samt Stimmen.
+  const songs = await DB.metaByType('song');
+  const songByKey = async (key) => songs.find((s) => s.key === key) || null;
   const songsInDb = new Set(songs.map((s) => s.key)); // Fehlt einer davon später, wurde er zwischendurch gelöscht.
   const loops = listOf(data.loops);
   const playlists = listOf(data.playlists);
@@ -23329,8 +23614,9 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       const existingSong = findSongByTitle(songs, title);
       // Der Datensatz entsteht nur im Speicher — das Schreiben übernimmt der
       // Batch, damit bei einem Abbruch kein leerer Song zurückbleibt.
+      const { id } = existingSong || await songSlot(normTitle, songByKey);
       const song = existingSong || {
-        key: `song:${hashId(normTitle)}`, type: 'song', id: hashId(normTitle),
+        key: `song:${id}`, type: 'song', id,
         title, normTitle,
         artist: typeof s.artist === 'string' ? s.artist : undefined,
         collections: [], tracks: [], scores: [],
@@ -23440,13 +23726,16 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       }
       const title = meta.title.trim();
       const normTitle = normalizeTitle(title);
+      const { id } = await songSlot(normTitle, songByKey);
       const song = {
-        key: `song:${hashId(normTitle)}`, type: 'song', id: hashId(normTitle),
+        key: `song:${id}`, type: 'song', id,
         title, normTitle, collections: [], tracks: [], scores: [],
         lyrics: typeof meta.lyrics === 'string' && meta.lyrics.length <= BACKUP_MAX_TEXT_LEN ? meta.lyrics : null,
         importedAt: new Date().toISOString(),
       };
       if (typeof meta.artist === 'string') song.artist = meta.artist;
+      const aliases = backupAliases(meta.aliases, songs);
+      if (aliases.length) song.aliases = aliases;
       if (song.lyrics) lyricsFilled++;
       metadataSongs.push(song);
       songs.push(song);
@@ -23720,12 +24009,8 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   await renderPlaylists();
   await renderSettings();
   if (truncated) banner(t('backup.restoreTruncated'), { kind: 'error', timeout: 0 });
-  if (playerSong) {
-    // Der offene Song kann Stimmen, Noten oder Liedtext bekommen haben.
-    const current = await DB.metaGet(playerSong.key).catch(() => null);
-    if (current) Object.assign(playerSong, { tracks: current.tracks, scores: current.scores, lyrics: current.lyrics });
-  }
-  if (playerSong) { await loadSongNote(); await loadSongLyricsNote(); }
+  // Der offene Song kann Stimmen, Noten oder Liedtext bekommen haben.
+  await refreshOpenSong();
   if (pkg === 'song') {
     // `relinked`: Loops, Notizen und RECs, die beim Löschen des Songs nur vom
     // Song gelöst wurden (detachSongLinks), hängen jetzt wieder an ihm — sie
@@ -24012,6 +24297,18 @@ const DATA_MIGRATIONS = {
   // 2: async () => { … },
 };
 
+/**
+ * Dasselbe für den Inhalt einer Sicherung, `(data) => void`, je Zielversion:
+ * Sie kann aus einer Fassung vor der Umstellung stammen. Zu jeder Umstellung
+ * oben, die ein gesichertes Feld betrifft, gehört hier eine.
+ */
+const BACKUP_MIGRATIONS = {};
+
+function migrateBackup(data) {
+  const from = Number.isInteger(data.dataVersion) ? data.dataVersion : 1;
+  for (let v = from + 1; v <= DATA_VERSION; v++) BACKUP_MIGRATIONS[v]?.(data);
+}
+
 /** @returns {Promise<boolean>} ob sich das Datenformat seit dem letzten Start geändert hat */
 async function runDataMigrations() {
   if (settingsLoadFailed) return false;
@@ -24029,6 +24326,14 @@ async function runDataMigrations() {
     dlog('data:newer-than-app', { seen, app: DATA_VERSION });
     return false;
   }
+  // Nur ein Fenster stellt um; ein zweites wartet und findet es dann erledigt vor.
+  if (navigator.locks?.request) return navigator.locks.request('chorapp-umstellung', () => migrateData());
+  return migrateData();
+}
+
+async function migrateData() {
+  const stored = await DB.metaGet(SETTINGS_KEY);
+  const seen = Number.isInteger(stored?.dataVersion) ? stored.dataVersion : DATA_VERSION;
   for (let v = seen + 1; v <= DATA_VERSION; v++) {
     const migrate = DATA_MIGRATIONS[v];
     if (migrate) {
@@ -25252,6 +25557,19 @@ function runSelfTests() {
     const songs = [{ title: 'Blaue Augen', normTitle: normalizeTitle('Blaue Augen') }, { title: 'Andere', normTitle: normalizeTitle('Andere') }];
     if (filterSongsByQuery(songs, 'blaue AUGEN').length !== 1) failed.push('filterSongsByQuery müsste Groß-/Kleinschreibung ignorieren');
     if (filterSongsByQuery(songs, '').length !== songs.length) failed.push('filterSongsByQuery mit leerer Suche müsste alles liefern');
+  }
+
+  // Umbenannter Song: unter dem früheren Titel weiter auffindbar, der genaue
+  // Titel eines anderen Songs geht aber vor.
+  checks++;
+  {
+    const renamed = { title: 'Neu', normTitle: 'neu', aliases: songAliases({ normTitle: 'alt', aliases: ['aelter'] }, 'neu') };
+    if (renamed.aliases.join() !== 'aelter,alt') failed.push(`songAliases: frühere Titel fehlen (${renamed.aliases})`);
+    if (songAliases(renamed, 'alt').join() !== 'aelter,neu') failed.push('songAliases: der heutige Titel ist kein früherer');
+    if (findSongByTitle([renamed], 'Alt') !== renamed) failed.push('findSongByTitle: früherer Titel nicht erkannt');
+    const exact = { title: 'Alt', normTitle: 'alt' };
+    if (findSongByTitle([renamed, exact], 'Alt') !== exact) failed.push('findSongByTitle: der genaue Titel muss vorgehen');
+    if (backupAliases(['Alt', 'Frei', 5], [renamed]).join() !== 'frei') failed.push('backupAliases: vergebene Titel dürfen nicht übernommen werden');
   }
 
   checks++;
