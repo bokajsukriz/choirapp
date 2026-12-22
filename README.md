@@ -1079,8 +1079,8 @@ farbigen Player-Kopf um; `--sc-voice` (Farbe der gewählten Stimme) setzt
 - **Laufende Aufnahme:** Außerhalb der Aufnahme-Ansicht zeigt `#rec-bar` die
   Dauer und führt zurück (`updateRecBar()`).
 - **Bedienleiste im Player:** Ein Pfeil klappt sie auf eine Zeile ein und auf.
-  Auf niedrigen Bildschirmen ist sie im Lyrics-Reiter von selbst eingeklappt,
-  bei „Serious“ immer (`updateFooterCompact()`).
+  Auf niedrigen Bildschirmen ist sie von selbst eingeklappt, bei „Serious“ im
+  Lyrics-Reiter immer (`updateFooterCompact()`).
 - **Menü des Songs:** online suchen, umbenennen, exportieren, löschen
   (`openSongMenu()`).
 

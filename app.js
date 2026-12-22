@@ -11757,8 +11757,8 @@ $('#mini-player-play').addEventListener('click', () => $('#btn-play').click());
 /**
  * Bedienleiste auf eine Zeile einklappen (Play, Zeitleiste, Pfeil) und wieder
  * aufklappen. Von selbst eingeklappt ist sie, wo sonst kaum Inhalt zu sehen
- * wäre: im Lyrics-Reiter bei Serious immer, bei Konfetti nur auf niedrigen
- * Bildschirmen (kleines Handy, Querformat); bei Serious dort in jedem Reiter.
+ * wäre: auf niedrigen Bildschirmen (kleines Handy, Querformat) in jedem
+ * Reiter, bei Serious im Lyrics-Reiter immer.
  * Konfetti zeigt den Pfeil überall, Serious nur, wo von selbst eingeklappt
  * wird. Was man antippt, gilt für Lyrics und die übrigen Reiter getrennt, bis
  * die App neu startet; in Serious bis zum Reiterwechsel.
@@ -11775,7 +11775,7 @@ function updateFooterCompact() {
   if (serious && tab !== footTab) footChoice.lyrics = footChoice.other = null;
   footTab = tab;
   const where = tab === 'tab-btn-lyrics' ? 'lyrics' : 'other';
-  const auto = serious ? where === 'lyrics' || lowScreen.matches : where === 'lyrics' && lowScreen.matches;
+  const auto = lowScreen.matches || (serious && where === 'lyrics');
   btn.hidden = serious && !auto;
   const compact = !btn.hidden && !(footChoice[where] ?? !auto);
   foot.classList.toggle('player-foot--compact', compact);
