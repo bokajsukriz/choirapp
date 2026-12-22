@@ -1,6 +1,8 @@
 name: Prüfung
 on:
   pull_request:
+  push:
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -11,7 +13,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Prüfsummen in sw.js
+        run: node werkzeug/stempel.mjs --pruefen
       - name: SW_VERSION erhöht?
+        if: github.event_name == 'pull_request'
         run: node werkzeug/version.mjs "origin/${{ github.base_ref }}"
       - name: Browser holen
         run: npm install -g playwright@1.63.0 && playwright install --with-deps chromium

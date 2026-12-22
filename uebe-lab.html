@@ -369,7 +369,7 @@
   .gauge-zone { position: absolute; top: 0; bottom: 0; left: 40%; width: 20%; background: rgba(47,158,91,.18); } /* ±10 Cent bei ±50; showPitch setzt sie je Skala (gaugeZone) */
   .gauge-tick { position: absolute; top: 0; width: 1px; height: 30%; background: var(--line); }
   .gauge-tick.is-major { height: 55%; background: var(--muted); opacity: .5; }
-  .gauge-needle { position: absolute; top: 4px; bottom: 4px; width: 4px; margin-left: -2px; border-radius: 2px; left: 50%; background: var(--muted); transition: left .08s linear, background .15s; }
+  .gauge-needle { position: absolute; top: 4px; bottom: 4px; width: 4px; margin-left: -2px; border-radius: 2px; left: 50%; background: var(--muted); }
   .gauge-needle.is-ok { background: #2f9e5b; }
   .gauge-needle.is-near { background: #e0a100; }
   .gauge-needle.is-off { background: var(--bad); }
@@ -848,6 +848,7 @@
   .sing-mic .mic-slash { stroke: var(--muted); stroke-width: 1.5; stroke-linecap: round; }
   .sing-mic.is-open .mic-slash { display: none; }
   .sing-mic .mic-fill { fill: #6cbf8a; transition: y .08s linear, height .08s linear; }
+  .tuner-mic .mic-fill { transition: none; } /* der Tuner zeichnet gedrosselt, siehe TUNER_FRAME_SEC */
   .sing-mic.is-hot .mic-fill { fill: var(--bad); }
   .sing-mic.is-hot .mic-cap, .sing-mic.is-hot .mic-stand { stroke: var(--bad); }
   @media (max-height: 720px) { .sing-page .sing-stage { height: 300px; } }
@@ -1429,6 +1430,7 @@
     'Der Zugriff aufs Mikrofon wurde nicht erlaubt. Erlaube ihn in den Einstellungen des Browsers und versuche es noch einmal.': ['Microphone access was not allowed. Allow it in the browser settings and try again.', 'Brak zgody na użycie mikrofonu. Zezwól na niego w ustawieniach przeglądarki i spróbuj ponownie.'],
     'Es wurde kein Mikrofon gefunden.': ['No microphone was found.', 'Nie znaleziono mikrofonu.'],
     'Das Mikrofon ließ sich nicht starten. Schließe andere Apps, die es benutzen, und versuche es noch einmal.': ['The microphone could not be started. Close other apps that use it and try again.', 'Nie udało się uruchomić mikrofonu. Zamknij inne aplikacje, które go używają, i spróbuj ponownie.'],
+    'Etwas lauter oder näher ans Handy …': ['A little louder or closer to the phone …', 'Trochę głośniej lub bliżej telefonu …'],
     'Singe einen Ton …': ['Sing a note …', 'Zaśpiewaj dźwięk …'],
     'Zu tief — {note} liegt höher': ['Too low — {note} is higher', 'Za nisko — {note} jest wyżej'],
     'Zu hoch — {note} liegt tiefer': ['Too high — {note} is lower', 'Za wysoko — {note} jest niżej'],
@@ -9832,14 +9834,20 @@
     consumer: null, error: '', onsets: null, lastFrameTime: null,
   };
 
-  function detectPitch(buf, sampleRate) {
+  // Unter diesem Pegel (−40 dBFS) gilt ein Signal als Stille. Der Tuner hört
+  // leiser hin: ohne automatische Verstärkung liegt eine leise Stimme, das
+  // Handy auf dem Tisch, darunter. Rauschen verwirft die Klarheitsprüfung.
+  const PITCH_MIN_RMS = .01;
+  const TUNER_MIN_RMS = .0032;  // −50 dBFS: ab hier zeigt der Tuner den Ton
+  const TUNER_FAINT_RMS = .0013; // −58 dBFS: ab hier bittet er um mehr
+  function detectPitch(buf, sampleRate, minRms = PITCH_MIN_RMS) {
     const n = buf.length >> 1;
     if (!voice.x || voice.x.length !== n) voice.x = new Float32Array(n);
     const x = voice.x;
     let energy = 0;
     for (let i = 0; i < n; i++) { const v = (buf[2 * i] + buf[2 * i + 1]) * .5; x[i] = v; energy += v * v; }
     const rms = Math.sqrt(energy / n);
-    if (rms < .01) return null;
+    if (rms < minRms) return null;
     const sr = sampleRate / 2;
     const w = n >> 1;
     const minTau = Math.max(2, Math.floor(sr / PITCH_MAX_HZ));
@@ -9876,7 +9884,8 @@
   const RECORDING_CONSTRAINTS = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } };
 
   /* ---- Bluetooth-Ausweichen (Kopie aus app.js: REC_HEADSET_LABEL_RE,
-     REC_BUILTIN_LABEL_RE, recInputQuality, pickBuiltInMicId, preferWideBandMic).
+     REC_BUILTIN_LABEL_RE, REC_PHONE_MIC_RE, REC_NO_HEADSET_RE, recInputQuality,
+     pickBuiltInMicId, preferWideBandMic).
      Öffnet der Browser das Mikrofon eines Bluetooth-Kopfhörers, schaltet der
      ins Freisprechprofil: Telefonbandbreite, und die Elektronik des Headsets
      dämpft gleichbleibende Töne wie einen gehaltenen Ton als Rauschen weg.
@@ -9884,6 +9893,19 @@
      dann im Musikprofil. ---- */
   const HEADSET_LABEL_RE = /bluetooth|airpods|air pods|beats|buds|headset|hands[\s-]?free|freisprech|\bhfp\b|\bbt\b/i;
   const BUILTIN_LABEL_RE = /built[\s-]?in|internal|eingebaut|integriert|microphone array|mikrofonarray|wbudowan/i;
+  const PHONE_MIC_RE = /(iphone|ipad).*mi[ck]ro|mi[ck]ro.*(iphone|ipad)|^speakerphone$/i;
+  const NO_HEADSET_RE = /earpiece|wired|usb/i;
+  function pickBuiltInMicId(devices) {
+    const inputs = (devices || []).filter((d) => d.kind === 'audioinput'
+      && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications');
+    const only = (list) => { const ids = new Set(list.map((d) => d.deviceId)); return ids.size === 1 ? [...ids][0] : null; };
+    const builtIn = inputs.filter((d) => BUILTIN_LABEL_RE.test(String(d.label || '')));
+    if (builtIn.length) return only(builtIn);
+    const phone = inputs.filter((d) => PHONE_MIC_RE.test(String(d.label || '').trim()));
+    const others = inputs.filter((d) => !phone.includes(d));
+    if (others.some((d) => /macbook|imac/i.test(String(d.label || '')))) return null;
+    return others.some((d) => d.label && !NO_HEADSET_RE.test(d.label)) ? only(phone) : null;
+  }
   function streamIsHeadset(stream) {
     const track = stream?.getAudioTracks?.()[0];
     const rate = track?.getSettings?.().sampleRate || 0;
@@ -9891,17 +9913,13 @@
   }
   async function preferBuiltInMic(stream) {
     if (!streamIsHeadset(stream) || !navigator.mediaDevices?.enumerateDevices) return stream;
-    let ids;
-    try {
-      ids = (await navigator.mediaDevices.enumerateDevices())
-        .filter((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications' && BUILTIN_LABEL_RE.test(d.label || ''))
-        .map((d) => d.deviceId);
-    } catch { return stream; }
-    if (new Set(ids).size !== 1) return stream;
+    let id;
+    try { id = pickBuiltInMicId(await navigator.mediaDevices.enumerateDevices()); } catch { return stream; }
+    if (!id) return stream;
     // Den Headset-Stream zuerst freigeben — erst das lässt den Kopfhörer zurück ins Musikprofil schalten.
     stream.getTracks().forEach((track) => track.stop());
     try {
-      return await navigator.mediaDevices.getUserMedia({ audio: { ...RECORDING_CONSTRAINTS.audio, deviceId: { exact: ids[0] } } });
+      return await navigator.mediaDevices.getUserMedia({ audio: { ...RECORDING_CONSTRAINTS.audio, deviceId: { exact: id } } });
     } catch {
       return navigator.mediaDevices.getUserMedia(RECORDING_CONSTRAINTS); // lieber das Headset als gar kein Mikrofon
     }
@@ -9921,6 +9939,10 @@
     return promise;
   }
   let headsetHintShown = false;
+  /** Die App kennt den Weg zur Freigabe auf diesem Gerät; allein geöffnet leer. */
+  function micDeniedText() {
+    try { return window.parent !== window ? window.parent.chorMicDeniedText?.() || '' : ''; } catch { return ''; }
+  }
   async function micStart(consumer) {
     const err = $('.mic-error');
     err.textContent = '';
@@ -9957,11 +9979,12 @@
       voice.onsets = makeOnsetDetector();
       if (memoryCache.micDenied) { memoryCache.micDenied = false; saveMemory('micDenied', false); }
       voice.lastFrameTime = null;
+      voice.tunerAt = -1; voice.faintAt = -1;
       renderVoice();
       voiceLoop();
       return true;
     } catch (e) {
-      voice.error = e?.name === 'NotAllowedError' ? tr('Der Zugriff aufs Mikrofon wurde nicht erlaubt. Erlaube ihn in den Einstellungen des Browsers und versuche es noch einmal.')
+      voice.error = e?.name === 'NotAllowedError' ? micDeniedText() || tr('Der Zugriff aufs Mikrofon wurde nicht erlaubt. Erlaube ihn in den Einstellungen des Browsers und versuche es noch einmal.')
         : e?.name === 'NotFoundError' ? tr('Es wurde kein Mikrofon gefunden.')
         : tr('Das Mikrofon ließ sich nicht starten. Schließe andere Apps, die es benutzen, und versuche es noch einmal.');
       err.textContent = voice.error;
@@ -10031,6 +10054,10 @@
     }
   }
 
+  // Tuner: rund 30 Messungen je Sekunde. Jedes Bild zu rechnen und zu zeichnen
+  // macht nur warm; bei 20 schwankt die Anzeige dagegen schon bei Vibrato.
+  // Übungen laufen weiter mit jedem Bild.
+  const TUNER_FRAME_SEC = .028;
   function voiceLoop() {
     if (!voice.analyser) return;
     const now = engine.ctx.currentTime;
@@ -10043,16 +10070,24 @@
     }
     if (voice.consumer === 'singtap') { singTapFrame(now); voice.frame = requestAnimationFrame(voiceLoop); return; }
     if (voice.consumer === 'sing') { singFrame(now); updateSingMic(now); if (sing.task && sing.phase !== 'result') updateSingProgress(now); voice.frame = requestAnimationFrame(voiceLoop); return; }
+    if (now >= voice.tunerAt && now - voice.tunerAt < TUNER_FRAME_SEC) { voice.frame = requestAnimationFrame(voiceLoop); return; }
+    voice.tunerAt = now;
     voice.analyser.getFloatTimeDomainData(voice.buffer);
     updateSingMic(now, $('.tuner-mic'), 'tuner');
-    const result = detectPitch(voice.buffer, engine.ctx.sampleRate);
-    const raw = result && result.clarity > .8 ? hzToMidi(result.freq) : null;
+    const result = detectPitch(voice.buffer, engine.ctx.sampleRate, TUNER_FAINT_RMS);
+    const clear = !!result && result.clarity > .8;
+    const raw = clear && result.rms >= TUNER_MIN_RMS ? hzToMidi(result.freq) : null;
+    if (clear && raw === null) voice.faintAt = now;
     const midi = pitchStep(now, raw);
     voice.history.push({ t: now, midi: raw });
     while (voice.history.length && voice.history[0].t < now - HISTORY_SECONDS) voice.history.shift();
-    trackRange(now, raw);
+    // Der gemessene Umfang bleibt gespeichert: dort zählt nur ein kräftiger Ton.
+    trackRange(now, raw !== null && result.rms >= PITCH_MIN_RMS ? raw : null);
     showPitch(midi, midi === null ? null : noteHz(midi));
-    drawHistory(now);
+    // Leerer Verlauf: nur das Raster, das muss nicht laufend neu gezeichnet werden.
+    const silent = !voice.history.some((p) => p.midi !== null);
+    if (!silent || !voice.historyEmpty || now - voice.historyAt > .5) { drawHistory(now); voice.historyAt = now; }
+    voice.historyEmpty = silent;
     voice.frame = requestAnimationFrame(voiceLoop);
   }
 
@@ -10104,7 +10139,8 @@
     if (midi === null) {
       if (!noteEl.classList.contains('is-idle')) noteEl.classList.add('is-idle');
       if (!voice.analyser) noteEl.textContent = '–';
-      $('.tuner-hz').textContent = voice.analyser ? tr('Singe einen Ton …') : '';
+      $('.tuner-hz').textContent = !voice.analyser ? ''
+        : tr(voice.faintAt >= 0 && engine.ctx.currentTime - voice.faintAt < 1 ? 'Etwas lauter oder näher ans Handy …' : 'Singe einen Ton …');
       setClass(needle, 'gauge-needle is-idle');
       msg.textContent = '';
       setClass(msg, 'tuner-msg');
@@ -12459,12 +12495,14 @@
       for (let i = 0; i < buf.length; i++) { const v = buf[i]; e += v * v; if (Math.abs(v) > peak) peak = Math.abs(v); }
       const db = 10 * Math.log10(e / buf.length + 1e-12);
       const target = clamp((db + 50) / 40, 0, 1);
-      st.lv += (target - st.lv) * (target > st.lv ? .5 : .08);
+      // Beim Tuner kommen nur halb so viele Bilder, darum größere Schritte.
+      const [up, down] = consumer === 'tuner' ? [.75, .15] : [.5, .08];
+      st.lv += (target - st.lv) * (target > st.lv ? up : down);
       lv = st.lv;
       if (db > -3 || peak >= .98) st.hotUntil = now + .5;
       hot = now < st.hotUntil;
     } else st.lv = 0;
-    const state = !open ? 'off' : hot ? 'hot' : lv > .08 ? 'on' : 'quiet';
+    const state = !open ? 'off' : hot ? 'hot' : lv > (consumer === 'tuner' ? .01 : .08) ? 'on' : 'quiet';
     if (state !== st.state) {
       st.state = state;
       el.classList.toggle('is-open', open);
@@ -18843,18 +18881,19 @@
   function tunerCheck() {
     const errors = [];
     const sr = 48000;
+    const frameRate = 30; // wie TUNER_FRAME_SEC
     const saved = { recent: voice.recent, lastVoiced: voice.lastVoiced, a4: tuningA4 };
     /** Signal (Frequenz als Funktion der Zeit) → angezeigte MIDI-Werte je Bildschirmbild. */
-    const run = (freqAt, seconds = 2.4) => {
+    const run = (freqAt, seconds = 2.4, level = .4) => {
       const n = Math.round(seconds * sr);
       const sig = new Float32Array(n);
       let phase = 0;
-      for (let i = 0; i < n; i++) { phase += 2 * Math.PI * freqAt(i / sr) / sr; sig[i] = .4 * Math.sin(phase); }
+      for (let i = 0; i < n; i++) { phase += 2 * Math.PI * freqAt(i / sr) / sr; sig[i] = level * Math.sin(phase); }
       voice.recent = []; voice.lastVoiced = -1;
       const shown = [];
-      for (let t = 2048 / sr; t < seconds; t += 1 / 60) {
+      for (let t = 2048 / sr; t < seconds; t += 1 / frameRate) {
         const end = Math.floor(t * sr);
-        const r = detectPitch(sig.subarray(end - 2048, end), sr);
+        const r = detectPitch(sig.subarray(end - 2048, end), sr, TUNER_MIN_RMS);
         const midi = pitchStep(t, r && r.clarity > .8 ? hzToMidi(r.freq) : null);
         shown.push({ t, midi });
       }
@@ -18875,6 +18914,8 @@
         if (list.some((p) => p.midi === null || Math.round(p.midi) !== midi)) errors.push(`Tuner: ${hz} Hz nicht als ${noteLabel(midi)} erkannt`);
         if (worst(cents(list, midi)) > 3) errors.push(`Tuner: ${hz} Hz weicht ${worst(cents(list, midi)).toFixed(1)} Cent ab`);
       }
+      if (worst(cents(run(() => 220, 2.4, .0056), 57)) > 3) errors.push('Tuner: leiser Ton (−48 dBFS) nicht erkannt');
+      if (run(() => 220, 2.4, .002).some((p) => p.midi !== null)) errors.push('Tuner: zeigt Töne unter −50 dBFS');
       tuningA4 = 443;
       const a443 = run(() => 443);
       if (a443.some((p) => p.midi === null || noteLabel(Math.round(p.midi)) !== 'a′') || worst(cents(a443, 69)) > 2) errors.push('Tuner: Kammerton 443 → 443 Hz nicht „a′ ±0“');

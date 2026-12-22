@@ -1357,6 +1357,12 @@ button.card-row:focus-visible {
 
 .pick-track .grow { flex: 1; min-width: 0; }
 .pick-track .size { color: var(--muted); font-size: 0.83rem; flex: 0 0 auto; }
+.pick-voice-row { display: flex; align-items: center; gap: 10px; padding: 0 0 8px 32px; }
+.pick-voice {
+  flex: 1; min-width: 0; max-width: 220px; min-height: var(--tap); padding: 0 10px;
+  border: 1px solid var(--pill-line); border-radius: 10px;
+  background: var(--surface); color: var(--text); font: inherit;
+}
 
 input[type="checkbox"] {
   width: 22px;
@@ -3340,22 +3346,15 @@ input[type="checkbox"] {
 .metronome-fab-open:active { transform: scale(.94); }
 .metronome-fab-open svg { width: 18px; height: 18px; }
 .metronome-fab-bpm { font-size: .66rem; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
-/* Schlag-Puls: ein Ring, der vom Knopf wegläuft (Hauptschlag kräftiger). */
+/* Schlag-Puls: ein Ring, der kurz aufleuchtet (Hauptschlag kräftiger). Ohne
+   Animation: sie zeichnete fast durchgehend und kostete im Hintergrund mehr
+   Akku als das Metronom selbst. */
 .metronome-fab-open::after {
   content: ""; position: absolute; inset: 0; border-radius: 50%;
-  pointer-events: none; opacity: 0;
-  box-shadow: 0 0 0 0 rgba(var(--accent-rgb), .55);
+  pointer-events: none;
 }
-.metronome-fab-open.is-beat::after { animation: metronome-fab-pulse .32s ease-out; }
-.metronome-fab-open.is-accent::after { animation: metronome-fab-pulse-strong .4s ease-out; }
-@keyframes metronome-fab-pulse {
-  from { opacity: 1; box-shadow: 0 0 0 0 rgba(var(--accent-rgb), .45); }
-  to { opacity: 0; box-shadow: 0 0 0 7px rgba(var(--accent-rgb), 0); }
-}
-@keyframes metronome-fab-pulse-strong {
-  from { opacity: 1; box-shadow: 0 0 0 0 rgba(var(--accent-rgb), .7); }
-  to { opacity: 0; box-shadow: 0 0 0 11px rgba(var(--accent-rgb), 0); }
-}
+.metronome-fab-open.is-beat::after { box-shadow: 0 0 0 3px rgba(var(--accent-rgb), .4); }
+.metronome-fab-open.is-accent::after { box-shadow: 0 0 0 5px rgba(var(--accent-rgb), .6); }
 .metronome-fab-stop {
   position: absolute; top: -7px; right: -9px;
   width: 24px; height: 24px; padding: 0;
@@ -3369,7 +3368,7 @@ input[type="checkbox"] {
 .metronome-fab-stop::before { content: ""; position: absolute; inset: -4px; border-radius: 50%; }
 .metronome-fab-stop svg { width: 10px; height: 10px; }
 @media (prefers-reduced-motion: reduce) {
-  .metronome-fab-open.is-beat::after, .metronome-fab-open.is-accent::after { animation: none; }
+  .metronome-fab-open.is-beat::after, .metronome-fab-open.is-accent::after { box-shadow: none; }
 }
 
 /* Lichtshow-Bühne (siehe openLightshowStage/closeLightshowStage). Keine
@@ -5561,9 +5560,9 @@ input[type="checkbox"] {
       </button>
       <!-- Ein Feld für alles, was zu Songs wird: eine ZIP aus der Dropbox,
            Song-Pakete (.json) oder die Audiodateien eines Songs. Sortiert wird
-           in startFilesImport() (classifyImportFiles). -->
+           in startFilesImport(). -->
       <input class="visually-hidden" id="import-files-input" type="file" tabindex="-1" aria-hidden="true" multiple
-             accept=".zip,application/zip,application/x-zip-compressed,.json,application/json,.mp3,.m4a,.aac,.wav,.ogg,.opus,.flac,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/ogg,audio/opus,audio/flac,audio/x-flac">
+             accept=".zip,application/zip,application/x-zip-compressed,.json,application/json,audio/*,application/ogg,.mp3,.m4a,.aac,.wav,.ogg,.oga,.opus,.flac,.qta,.3ga,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/ogg,audio/opus,audio/flac,audio/x-flac,audio/webm,audio/3gpp">
       <button class="btn btn--primary btn--block" id="btn-import-files" type="button" style="margin-top:10px" data-i18n="import.pickFilesBtn">
         Dateien auswählen
       </button>
@@ -5579,6 +5578,17 @@ input[type="checkbox"] {
     </div>
 
     <div id="import-report"></div>
+
+    <div class="card" id="import-howto">
+      <h2 data-i18n="import.howtoTitle">So bekommst du die ZIP-Datei</h2>
+      <ol class="steps small">
+        <li data-i18n-html="import.howto1">Tippe oben auf <strong>„Dropbox öffnen“</strong>.</li>
+        <li data-i18n-html="import.howto2">Tippe dort auf <strong>„Herunterladen“</strong>. Siehst du es nicht, tippe zuerst auf „…“.</li>
+        <li data-i18n="import.howto3">Warte, bis der Download fertig ist, und komm hierher zurück.</li>
+        <li id="import-howto-ios" data-i18n="import.howtoIos" hidden>Tippe die ZIP-Datei nicht an, sonst entpackt das iPhone sie.</li>
+        <li data-i18n-html="import.howto4">Tippe oben auf <strong>„Dateien auswählen“</strong> und nimm die neueste ZIP-Datei. Sie liegt meist unter „Downloads“.</li>
+      </ol>
+    </div>
 
     <div class="card">
       <h2 data-i18n="import.goodToKnowTitle">Gut zu wissen</h2>
@@ -5873,6 +5883,7 @@ input[type="checkbox"] {
       <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
       <span data-i18n="scores.addPdf">PDF hinzufügen</span>
     </button>
+    <p class="small muted" style="margin:10px 0 0" data-i18n="scores.photoTip">Noten auf Papier? Scanne sie als PDF: auf dem iPhone in „Dateien“ über „Dokumente scannen“, auf Android in Google Drive über „Scannen“.</p>
   </div>
 </section>
 
@@ -6387,6 +6398,15 @@ input[type="checkbox"] {
           <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
         </button>
 
+        <!-- Schutzkopie im dauerhaften Speicher des Browsers (syncSafetyCopy), nur Chromium. -->
+        <button class="setting-item setting-item--toggle" id="btn-safety-copy" type="button" hidden>
+          <span class="setting-main">
+            <span class="setting-label" data-i18n="copy.title">Schutzkopie im Browser</span>
+            <span class="setting-sub" id="safety-copy-status"></span>
+          </span>
+          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+
         <button class="setting-item setting-item--toggle" id="btn-backup-import" type="button">
           <span class="setting-main">
             <span class="setting-label" data-i18n="settings.data.restoreBtn">Wiederherstellen</span>
@@ -6485,10 +6505,7 @@ input[type="checkbox"] {
     <div class="card">
       <h2><svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 4.9.8c0 1.7-2.4 2-2.4 3.7"/><circle cx="12" cy="17" r=".6" fill="currentColor" stroke="none"/></svg><span data-i18n="settings.help.title">Hilfe</span></h2>
       <p class="small muted" style="margin:0 0 10px" data-i18n="settings.help.intro">
-        Die Aufnahmen kommen als ZIP-Datei aus der Dropbox in die App.
-        Der Knopf unten zeigt Schritt für Schritt, wie das auf dem iPhone
-        und auf Android geht.
-      </p>
+        Die Aufnahmen kommen als ZIP-Datei aus der Dropbox in die App. Der Knopf unten zeigt dir die Schritte.</p>
       <div class="setting-list">
 
         <button class="setting-item setting-item--toggle" id="btn-help-import" type="button">
@@ -6807,7 +6824,7 @@ input[type="checkbox"] {
      nicht erst in die Einstellungen springen muss. Nimmt eigene REC-Exporte,
      fremde Mitschnitte und REC-Pakete (.json). -->
 <input class="visually-hidden" id="scores-add-input" type="file" tabindex="-1" aria-hidden="true" accept=".pdf,application/pdf" multiple>
-<input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept=".mp3,.m4a,.aac,.wav,.webm,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/webm,.json,application/json" multiple>
+<input class="visually-hidden" id="rec-import-input" type="file" tabindex="-1" aria-hidden="true" accept="audio/*,video/*,application/ogg,.mp3,.m4a,.aac,.wav,.webm,.ogg,.oga,.opus,.flac,.qta,.3gp,.3ga,.mp4,.mov,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/wave,audio/webm,audio/ogg,audio/opus,audio/flac,audio/3gpp,.json,application/json,.zip,application/zip,application/x-zip-compressed" multiple>
 
 <!-- Dasselbe für die Setlisten (siehe btn-playlist-add-fab, unten rechts wie
      bei den Songs). „Eigene erstellen" steht unten, also am dichtesten am

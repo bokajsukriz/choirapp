@@ -3,7 +3,7 @@
 // Modul-Top-Ebene stehen, deshalb hier vor der IIFE statt darin.
 import { LIGHTSHOW_VOICES, lightshowVoiceIndex, lightshowVoiceColor, LIGHTSHOWS, lightshowScale, lightshowMix, lightshowFrame } from './lightshow.js';
 import { STRINGS } from './strings.js';
-import { createZipReader, zipFailure, isJunkPath, zipPrefetchStarts, canInflate, ZipError } from './zip-reader.js';
+import { createZipReader, zipFailure, isJunkPath, zipPrefetchStarts, canInflate, crc32OfBlob, ZipError } from './zip-reader.js';
 
 'use strict';
 (() => {
@@ -341,16 +341,18 @@ function clearErrorLog() {
  */
 function bannerError(text, code, err, opts = {}) {
   logAppError(code, err);
+  if (isDiskFullError(err)) text = `${text} ${t('msg.diskFullHint')}`;
   return banner(`${text} (Code ${code})`, { ...opts, kind: 'error' });
 }
 
+/** Zum Weitergeben, deshalb ohne die Datei- und Songnamen, die in den Meldungen stecken können. */
 function errorLogText() {
   if (!errorLog.length) return 'Keine Fehler aufgezeichnet.';
   return errorLog.map((e) => {
     const time = new Date(e.time).toLocaleString(currentLocale());
-    const tech = [e.name, e.message].filter(Boolean).join(': ');
+    const tech = [e.name, redactErrorMessage(e.message)].filter(Boolean).join(': ');
     return `${time} · ${e.code}${tech ? ` · ${tech}` : ''}`;
-  }).join('\n');
+  }).join('\n') + startLogText();
 }
 
 function renderErrorLog() {
@@ -443,7 +445,7 @@ function debugLogText() {
     const extra = Object.entries(rest).map(([k, v]) => `${k}=${v}`).join(' ');
     return `+${t}ms  ${event}${extra ? '  ' + extra : ''}`;
   });
-  return header + lines.join('\n');
+  return header + lines.join('\n') + startLogText();
 }
 
 function clearDebugLog() {
@@ -997,6 +999,7 @@ overlay.addEventListener('click', (e) => { if (e.target === overlay) closeDialog
 const DB_NAME    = 'chor-app';
 const DB_VERSION = 1;
 let dbPromise = null;
+let dbDataLoss = null; // 'total', wenn der Browser eine beschädigte Datenbank geleert hat
 
 /**
  * true, wenn der Browser IndexedDB gar nicht anbietet oder den Zugriff
@@ -1040,8 +1043,11 @@ function openDB() {
       return;
     }
 
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (e) => {
       const db = req.result;
+      // Chromium legt eine beschädigte Datenbank stillschweigend leer neu an
+      // und verrät es nur hier.
+      if (e.dataLoss && e.dataLoss !== 'none') dbDataLoss = e.dataLoss;
       if (!db.objectStoreNames.contains('files')) {
         db.createObjectStore('files', { keyPath: 'key' });
       }
@@ -1069,6 +1075,7 @@ function openDB() {
       // Neuladen (LOG-5).
       db.onclose = () => {
         dlog('db:closed', {});
+        noteStartLog({ dbClosed: true });
         if (dbPromise === thisOpen) dbPromise = null;
       };
       resolve(db);
@@ -1115,16 +1122,69 @@ async function tx(storeNames, mode, fn) {
   return withDb((db) => txOn(db, storeNames, mode, fn));
 }
 
+/**
+ * Merkt sich, was eine Schreibtransaktion ändert, und meldet es nach ihrem
+ * Abschluss einmal an onDataChanged(). An dieser einen Stelle hängt alles, was
+ * vom Bestand abgeleitet ist, damit kein Aufrufer es vergessen kann.
+ */
+function watchWrites(stores) {
+  const changes = [];
+  const proto = IDBObjectStore.prototype;
+  for (const store of stores) {
+    const note = (op, method, keyOf) => {
+      store[method] = (...args) => {
+        changes.push({ store: store.name, op, ...keyOf(args[0]) });
+        return proto[method].apply(store, args);
+      };
+    };
+    const ofRecord = (r) => ({ key: r?.key, type: r?.type || null });
+    note('put', 'put', ofRecord);
+    note('put', 'add', ofRecord);
+    note('delete', 'delete', (key) => ({ key }));
+    note('clear', 'clear', () => ({}));
+  }
+  return () => { if (changes.length) onDataChanged(changes); };
+}
+
+/**
+ * Lehnt erst beim Abbruch ab und nennt den Grund. Im `error`-Ereignis ist
+ * `t.error` noch leer, nur die Anfrage selbst kennt ihn — so meldet Safari
+ * vollen Speicher.
+ */
+function rejectWithCause(t, reject) {
+  let cause = null;
+  t.onerror = (e) => { cause = cause || e.target?.error || null; };
+  t.onabort = () => {
+    const err = t.error || cause || new Error('Transaktion abgebrochen');
+    noteStartLog({ writeError: `${err.name}${isDiskFullError(err) ? ' (voll)' : ''}`, writeErrorAt: Date.now() });
+    reject(err);
+  };
+}
+
+/**
+ * Ist das Gerät voll? Nur Safari und das Öffnen der Datenbank melden das mit
+ * dem vorgesehenen Fehlernamen; Chromium nennt es beim Schreiben „Failed to
+ * write blobs“ oder nur im Text. Schätzungen des freien Platzes helfen nicht.
+ */
+function isDiskFullError(err) {
+  for (let e = err, n = 0; e && n < 4; e = e.cause, n++) {
+    if (e.name === 'QuotaExceededError') return true;
+    if (/NO_SPACE|failed to write blobs|full disk|disk (is )?full|no space left|not enough (disk |storage )?space/i.test(String(e.message || ''))) return true;
+  }
+  return false;
+}
+
 function txOn(db, storeNames, mode, fn) {
   const names = Array.isArray(storeNames) ? storeNames : [storeNames];
   return new Promise((resolve, reject) => {
     const t = db.transaction(names, mode);
+    const stores = names.map((n) => t.objectStore(n));
+    const written = mode === 'readwrite' ? watchWrites(stores) : null;
     let out;
-    t.oncomplete = () => resolve(out);
-    t.onerror    = () => reject(t.error);
-    t.onabort    = () => reject(t.error || new Error('Transaktion abgebrochen'));
+    t.oncomplete = () => { written?.(); resolve(out); };
+    rejectWithCause(t, reject);
     try {
-      out = fn(...names.map((n) => t.objectStore(n)), t);
+      out = fn(...stores, t);
     } catch (err) {
       try { t.abort(); } catch { /* bereits beendet */ }
       reject(err);
@@ -1361,6 +1421,7 @@ const DEFAULT_SETTINGS = {
   keepScreenOn: false,        // Bildschirm im Player nicht sperren lassen
   shuffleMode: false,         // zufälliges statt geordnetes „nächstes Lied"
   lastImportAt: null,         // Zeitpunkt des letzten erfolgreichen Imports
+  separateStorageSeen: false, // Hinweis „installierte App hat eigenen Speicher“ (iPhone) schon gezeigt
   debugLog: false,            // Diagnose-Log für schwer reproduzierbare Fehler (Beta)
   defaultPlayerTab: 'loops',  // Reiter, der beim Öffnen eines Songs zuerst erscheint
   accentColor: '#F868B0',     // Akzentfarbe — siehe ACCENT_PRESETS/applyAccentColor
@@ -2038,6 +2099,7 @@ function applySettingsSideEffects(patch) {
    in den Vordergrund kommt. Klappt es, werden die echten Einstellungen
    übernommen und der Hinweis verschwindet. */
 let closeSettingsLoadBanner = null;
+let diskFullAtStart = false;
 let settingsRetryTimer = null;
 /** Patches, die während settingsLoadFailed nur im Speicher landen konnten. */
 let pendingSettingsPatch = {};
@@ -2046,7 +2108,7 @@ const SETTINGS_RETRY_DELAYS_MS = [3000, 10000, 30000];
 function showSettingsLoadFailed() {
   if (!closeSettingsLoadBanner) {
     logAppError('SETTINGS-LOAD', new Error('settings read failed twice'));
-    closeSettingsLoadBanner = banner(t('msg.settingsLoadFailed'), {
+    closeSettingsLoadBanner = banner(t(diskFullAtStart ? 'msg.diskFull' : 'msg.settingsLoadFailed'), {
       kind: 'error',
       timeout: 0,
       action: { label: t('common.reload'), onClick: () => location.reload() },
@@ -2143,11 +2205,31 @@ async function saveSettings(patch) {
   }
   applySettingsSideEffects(patch);
   try {
-    await DB.metaPut(settings);
+    await writeSettingsPatch(patch);
   } catch (err) {
+    // Beim nächsten Speichern noch einmal mitgeben.
+    pendingSettingsPatch = { ...pendingSettingsPatch, ...patch };
     bannerError(t('msg.settingSaveFailed'), 'SETTINGS-SAVE', err);
   }
   return settings;
+}
+
+/**
+ * Nur die geänderten Felder auf den gespeicherten Datensatz anwenden, Lesen und
+ * Schreiben in einer Transaktion. Ein zweites offenes Fenster schriebe sonst
+ * seinen alten Gesamtstand über das, was hier gerade geändert wurde.
+ */
+async function writeSettingsPatch(patch) {
+  const retried = pendingSettingsPatch;
+  const all = { ...retried, ...patch };
+  await tx('meta', 'readwrite', (meta) => {
+    meta.get(SETTINGS_KEY).onsuccess = (e) => {
+      const stored = e.target.result;
+      meta.put({ ...(stored || settings), ...all, key: SETTINGS_KEY, type: 'settings' });
+    };
+  });
+  if (pendingSettingsPatch === retried) pendingSettingsPatch = {};
+  tellOtherWindows({ type: 'settings', patch: all });
 }
 
 /* ==========================================================================
@@ -2155,9 +2237,11 @@ async function saveSettings(patch) {
    ========================================================================== */
 
 /**
- * Bittet den Browser, die Daten dauerhaft zu behalten. Ohne das räumt iOS die
- * Daten einer Web-App nach 7 Tagen ohne Benutzung ab — bei 2 GB Aufnahmen ein
- * schmerzhafter Verlust.
+ * Bittet den Browser, die Daten dauerhaft zu behalten. Safari löscht Daten
+ * einer Seite, die sieben Tage nicht benutzt wurde — das betrifft die Seite im
+ * Browser, nicht die installierte App. Chrome räumt bei Platzmangel und lässt
+ * sich davon auf Android auch durch die Zusage nicht immer abhalten: Verlass
+ * ist nur auf eine Sicherung.
  */
 async function requestPersistence() {
   if (!navigator.storage || !navigator.storage.persist) return false;
@@ -2181,10 +2265,633 @@ async function storageInfo() {
 }
 
 /* ==========================================================================
+   DATENVERLUST ERKENNEN
+
+   Räumt der Browser die Datenbank, sieht die App aus wie frisch installiert.
+   Damit sie das unterscheiden kann, liegt in der Datenbank eine Kennung und im
+   localStorage (den die Räumung stehen lässt) eine Merkhilfe: nur Anzahlen und
+   Zeitpunkte, keine Titel oder Namen. Anzahlen da, Kennung weg = Verlust.
+   Dazu ein kleines Startprotokoll, das den Ablauf hinterher erklärt.
+   ========================================================================== */
+
+const DATA_LINE_KEY = 'dataLine';          // Datensatz { key, id }: Kennung dieses Bestands
+const DATA_MEMO_KEY = 'bvg-data-memo';
+const START_LOG_KEY = 'bvg-start-log';
+const MAX_START_LOG = 30;
+const COUNTED_TYPES = { songs: 'song', recs: 'recording', loops: 'loop', notes: 'note', lyrics: 'lyricsNote', playlists: 'playlist' };
+
+/** Beim Start erkannter Verlust, { memo }; null, sobald entschieden ist, wie es weitergeht. */
+let dataLoss = null;
+
+function readLocalJson(key) {
+  try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
+}
+
+function writeLocalJson(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* voll oder privater Modus */ }
+}
+
+/** Die Merkhilfe, auf gültige Zahlen beschränkt; null, wenn es keine gibt. */
+function sanitizeDataMemo(raw) {
+  if (!isPlainObject(raw)) return null;
+  const memo = {};
+  for (const k of Object.keys(COUNTED_TYPES)) memo[k] = Number.isSafeInteger(raw[k]) && raw[k] > 0 ? raw[k] : 0;
+  memo.backupAt = typeof raw.backupAt === 'string' && !Number.isNaN(Date.parse(raw.backupAt)) ? raw.backupAt : null;
+  return memo;
+}
+
+function dataTotal(counts) {
+  return counts ? Object.keys(COUNTED_TYPES).reduce((n, k) => n + (counts[k] || 0), 0) : 0;
+}
+
+/** Ist der Bestand verloren gegangen? Rein (Selbsttest). */
+function isDataLoss({ memo, counts, hasLine, dbLoss }) {
+  if (dataTotal(counts)) return false;
+  return dbLoss === 'total' || (!hasLine && dataTotal(memo) > 0);
+}
+
+async function dataCounts() {
+  const out = {};
+  await withDb((db) => Promise.all(Object.entries(COUNTED_TYPES).map(async ([k, type]) => {
+    out[k] = await reqPromise(db.transaction('meta', 'readonly').objectStore('meta').index('type').count(IDBKeyRange.only(type)));
+  })));
+  return out;
+}
+
+/** „3 Songs, 7 RECs, 2 Notizen“ — nur, was es gibt. */
+function dataCountsText(counts) {
+  const words = {
+    songs: ['common.songOne', 'common.songMany'], recs: ['count.recOne', 'count.recMany'],
+    loops: ['count.loopOne', 'count.loopMany'], notes: ['count.noteOne', 'count.noteMany'],
+    lyrics: ['count.lyricsOne', 'count.lyricsMany'], playlists: ['count.playlistOne', 'count.playlistMany'],
+  };
+  return Object.entries(words).filter(([k]) => counts[k] > 0).map(([k, [one, many]]) => tPlural(counts[k], one, many)).join(', ');
+}
+
+/** Kennung dieses Bestands, bei Bedarf neu angelegt. */
+async function ensureDataLine() {
+  let id = null;
+  await tx('meta', 'readwrite', (meta) => {
+    meta.get(DATA_LINE_KEY).onsuccess = (e) => {
+      id = e.target.result?.id || null;
+      if (id) return;
+      id = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, '0')).join('');
+      meta.put({ key: DATA_LINE_KEY, id });
+    };
+  });
+  return id;
+}
+
+/** Beim Start: Verlust erkennen, sonst Kennung und Merkhilfe auf Stand bringen. */
+async function checkDataLine() {
+  try {
+    const [line, counts] = await Promise.all([DB.metaGet(DATA_LINE_KEY), dataCounts()]);
+    const memo = sanitizeDataMemo(readLocalJson(DATA_MEMO_KEY));
+    // Nur bei leerem Bestand nachsehen: Liegt in der Schutzkopie noch etwas von
+    // einem anderen Bestand, ging auch dann etwas verloren, wenn die Merkhilfe fehlt.
+    const kept = dataTotal(counts) ? null : await peekSafetyCopy();
+    const copy = kept && kept.line !== line?.id ? copyCounts(kept.records) : null;
+    const lost = isDataLoss({ memo, counts, hasLine: !!line, dbLoss: dbDataLoss }) || dataTotal(copy) > 0;
+    beginStartLog({ ...counts, dataLoss: dbDataLoss, lost, copyKept: dataTotal(copy) || null });
+    if (lost) {
+      dataLoss = { memo: memo || {}, copy: dataTotal(copy) ? copy : null };
+      logAppError('DATA-LOSS', new Error(`Datenbank leer, vorher ${dataTotal(memo)} Einträge`));
+      return;
+    }
+    await ensureDataLine();
+    saveDataMemo(counts);
+  } catch (err) {
+    console.warn('[daten] Prüfung beim Start', err);
+    beginStartLog({ readError: err?.name });
+  }
+}
+
+function saveDataMemo(counts) {
+  writeLocalJson(DATA_MEMO_KEY, { ...counts, backupAt: settings.lastBackupAt || null, at: new Date().toISOString() });
+}
+
+let dataMemoTimer = null;
+function updateDataMemoSoon() {
+  if (dataMemoTimer) return;
+  dataMemoTimer = setTimeout(async () => {
+    dataMemoTimer = null;
+    if (wipedElsewhere) return;
+    const counts = await dataCounts().catch(() => null);
+    // Nach einem Verlust die alten Zahlen behalten, bis hier wieder etwas liegt.
+    if (!counts || (dataLoss && !dataTotal(counts))) return;
+    if (dataLoss) await settleDataLoss();
+    saveDataMemo(counts);
+  }, 2000);
+}
+
+/** Entschieden (neu angefangen oder zurückgeholt): ab jetzt gilt dieser Bestand. */
+async function settleDataLoss() {
+  dataLoss = null;
+  scheduleSafetyCopy(COPY_START_DELAY_MS);
+  await ensureDataLine();
+  saveDataMemo(await dataCounts());
+}
+
+/* Je Start eine Zeile: Zahlen, Zusagen des Browsers und Fehlernamen. */
+let startLogEntry = null;
+
+function beginStartLog(data) {
+  startLogEntry = { at: new Date().toISOString(), standalone: isStandalone(), ...data };
+  saveStartLog();
+  setTimeout(async () => {
+    const [persisted, info] = await Promise.all([
+      navigator.storage?.persisted?.().catch(() => null) ?? null, storageInfo(),
+    ]);
+    noteStartLog({ version: $('#app-version').textContent, persisted, copyPersisted: safetyCopy.isProtected, usedMB: info ? Math.round(info.usage / 1e6) : null });
+  }, 6000);
+}
+
+function saveStartLog() {
+  const log = readLocalJson(START_LOG_KEY);
+  const older = (Array.isArray(log) ? log : []).filter((x) => isPlainObject(x) && x.at !== startLogEntry.at);
+  writeLocalJson(START_LOG_KEY, [startLogEntry, ...older].slice(0, MAX_START_LOG));
+}
+
+function noteStartLog(data) {
+  if (!startLogEntry || wipedElsewhere) return;
+  Object.assign(startLogEntry, data);
+  saveStartLog();
+}
+
+function startLogText() {
+  const log = readLocalJson(START_LOG_KEY);
+  if (!Array.isArray(log) || !log.length) return '';
+  return `\n\nStarts:\n${log.filter(isPlainObject).map(({ at, ...rest }) => `${at}  ${Object.entries(rest)
+    .filter(([, v]) => v !== null && v !== undefined && v !== false).map(([k, v]) => `${k}=${v}`).join(' ')}`).join('\n')}`;
+}
+
+function clearDataTraces() {
+  clearTimeout(dataMemoTimer);
+  startLogEntry = null;
+  for (const key of [DATA_MEMO_KEY, START_LOG_KEY]) {
+    try { localStorage.removeItem(key); } catch { /* z.B. privater Modus */ }
+  }
+}
+
+/* ==========================================================================
+   SCHUTZKOPIE
+
+   Was sich nicht neu importieren lässt (RECs, Loops, Notizen, Liedtexte,
+   Setlisten, Übe-Programme, Einstellungen, eigene Noten, Songtitel), liegt
+   zusätzlich in einem eigenen, dauerhaften Storage Bucket. Den nimmt der
+   Browser beim Aufräumen aus, auch dort, wo er die Hauptdatenbank trotz
+   Zusage löscht. Gibt es nur in Chromium; sonst passiert hier nichts.
+
+   Regeln: Die Kopie läuft nach und hält nie etwas auf. Sie übernimmt nur vom
+   selben Bestand (gleiche Kennung, siehe ensureDataLine) — nach einem Verlust
+   bleibt sie stehen, bis jemand entscheidet. Was in der Hauptdatenbank fehlt,
+   ohne dass es hier gelöscht wurde, bleibt noch 30 Tage liegen.
+   ========================================================================== */
+
+const COPY_BUCKET = 'chor-kopie';
+const COPY_DB_NAME = 'chor-app-kopie';
+const COPY_STATE_KEY = 'copyState';
+const COPY_LOCK = 'chorapp-kopie';
+const COPY_TYPES = ['song', 'settings', 'note', 'lyricsNote', 'loop', 'playlist', 'routine', 'recChain', 'toolState', 'grooveLab', 'progress', 'recording', 'labSample'];
+const COPY_AUDIO_BUDGET = 500 * 1024 * 1024;
+const COPY_AUDIO_MAX = 200 * 1024 * 1024;     // je Datei: sie muss beim Kopieren ganz in den Arbeitsspeicher
+const COPY_KEEP_MISSING_MS = 30 * 864e5;
+const COPY_START_DELAY_MS = 20 * 1000;
+const COPY_DELAY_MS = 5 * 1000;
+const COPY_BUSY_DELAY_MS = 30 * 1000;
+
+const safetyCopy = {
+  // Bucket und Datenbankzugang müssen dauerhaft gehalten werden: Räumt der
+  // Browser das Bucket-Objekt aus dem Arbeitsspeicher, hängen Transaktionen.
+  bucket: null, idb: null, db: null,
+  isProtected: false,
+  status: 'off',        // 'off' | 'waiting' | 'ok' | 'failed' | 'frozen'
+  counts: null,         // was in einer eingefrorenen Kopie liegt
+  skipped: 0,           // RECs, die nicht hineinpassen
+  at: null,
+  dirty: new Set(), deleted: new Set(),
+  timer: null, running: false, stopped: false, dismissed: false,
+};
+
+/** Dateien, auf die ein Datensatz zeigt. */
+function copyFileKeys(rec) {
+  if (rec.type === 'recording') return [rec.fileKey].filter(Boolean);
+  if (rec.type === 'labSample') return [rec.key];
+  if (rec.type === 'song') return (rec.scores || []).map((s) => s.fileKey);
+  return [];
+}
+
+/**
+ * Was in die Kopie gehört: Songs ohne ihre Stimmen und importierten Noten, der
+ * Rest unverändert. Mit Ton nur, was ins Budget passt — eigene Noten zuerst,
+ * dann die neuesten RECs. Rein (Selbsttest).
+ */
+function copyRecords(main, budget = COPY_AUDIO_BUDGET, max = COPY_AUDIO_MAX) {
+  let left = budget;
+  let skipped = 0;
+  const fits = (size) => {
+    if (!(size <= max) || size > left) return false;
+    left -= size;
+    return true;
+  };
+  const plain = main.filter((r) => !['song', 'recording', 'labSample'].includes(r.type));
+  const songs = main.filter((r) => r.type === 'song').map((s) => {
+    const { replacedNotice, ...song } = s;
+    return { ...song, tracks: [], scores: (s.scores || []).filter((x) => x.own && fits(x.size || 0)) };
+  });
+  const audio = main.filter((r) => r.type === 'recording' || r.type === 'labSample')
+    .sort((a, b) => String(b.createdAt || b.updatedAt || '').localeCompare(String(a.createdAt || a.updatedAt || '')))
+    .filter((r) => {
+      if (fits(r.size || 0)) return true;
+      if (r.type === 'recording') skipped++;
+      return false;
+    });
+  return { records: [...plain, ...songs.filter((s) => !s.scores.length), ...songs.filter((s) => s.scores.length), ...audio], skipped };
+}
+
+/**
+ * Was zu tun ist, damit die Kopie zum Bestand passt. `deleted`: hier bewusst
+ * gelöschte Schlüssel; `missing`: seit wann etwas ohne Löschung fehlt. Rein
+ * (Selbsttest).
+ */
+function copyPlan({ main, copy, files, dirty = new Set(), deleted = new Set(), missing = {}, now }) {
+  const { records, skipped } = copyRecords(main);
+  const have = new Map(copy.map((r) => [r.key, r]));
+  const wanted = new Set(records.map((r) => r.key));
+  const inMain = new Set(main.map((r) => r.key));
+  const put = records.filter((r) => !have.has(r.key) || dirty.has(r.key)
+    || copyFileKeys(r).some((k) => !files.has(k)) || JSON.stringify(have.get(r.key)) !== JSON.stringify(r));
+  const remove = [];
+  const nextMissing = {};
+  for (const key of have.keys()) {
+    if (wanted.has(key)) continue;
+    const since = Number.isFinite(missing[key]) ? missing[key] : now;
+    if (inMain.has(key) || deleted.has(key) || now - since > COPY_KEEP_MISSING_MS) remove.push(key);
+    else nextMissing[key] = since;
+  }
+  return { put, remove, missing: nextMissing, skipped };
+}
+
+function copyCounts(records) {
+  return Object.fromEntries(Object.entries(COUNTED_TYPES).map(([k, type]) => [k, records.filter((r) => r.type === type).length]));
+}
+
+/** Öffnet die Kopie; null, wenn es keine gibt (oder der Browser sie nicht kann bzw. nicht zusagt). */
+let copyOpening = null;
+function openSafetyCopy({ create = false } = {}) {
+  if (safetyCopy.db) return Promise.resolve(safetyCopy.db);
+  copyOpening = (copyOpening || Promise.resolve()).catch(() => {}).then(async () => {
+    if (safetyCopy.db) return safetyCopy.db;
+    const api = navigator.storageBuckets;
+    if (!api) return null;
+    const exists = (await api.keys()).includes(COPY_BUCKET);
+    // Ohne Zusage des Browsers wäre es nur eine zweite Kopie, die mit
+    // aufgeräumt wird und Platz kostet.
+    if (!exists && !(create && await navigator.storage.persisted())) return null;
+    safetyCopy.bucket = await api.open(COPY_BUCKET, { persisted: true });
+    if (!await safetyCopy.bucket.persisted()) await safetyCopy.bucket.persist().catch(() => false);
+    safetyCopy.isProtected = await safetyCopy.bucket.persisted();
+    safetyCopy.idb = safetyCopy.bucket.indexedDB;
+    const db = await new Promise((resolve, reject) => {
+      const req = safetyCopy.idb.open(COPY_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore('files', { keyPath: 'key' });
+        req.result.createObjectStore('meta', { keyPath: 'key' });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error('Kopie blockiert'));
+    });
+    db.onclose = () => { if (safetyCopy.db === db) safetyCopy.db = null; };
+    db.onversionchange = () => { db.close(); if (safetyCopy.db === db) safetyCopy.db = null; };
+    safetyCopy.db = db;
+    return db;
+  });
+  return copyOpening;
+}
+
+function copyTx(db, mode, fn) {
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(['files', 'meta'], mode);
+    let cause = null;
+    t.oncomplete = () => resolve();
+    t.onerror = (e) => { cause = cause || e.target?.error; };
+    t.onabort = () => reject(t.error || cause || new Error('Transaktion abgebrochen'));
+    fn(t.objectStore('files'), t.objectStore('meta'));
+  });
+}
+
+/** Inhalt der Kopie ohne Dateien; null, wenn es keine gibt. */
+async function readSafetyCopy() {
+  const db = await openSafetyCopy();
+  if (!db) return null;
+  let all, fileKeys;
+  await copyTx(db, 'readonly', (files, meta) => {
+    meta.getAll().onsuccess = (e) => { all = e.target.result; };
+    files.getAllKeys().onsuccess = (e) => { fileKeys = e.target.result; };
+  });
+  const byKey = (key) => all.find((r) => r.key === key);
+  const records = all.filter((r) => r.key !== DATA_LINE_KEY && r.key !== COPY_STATE_KEY);
+  return { line: byKey(DATA_LINE_KEY)?.id || null, missing: byKey(COPY_STATE_KEY)?.missing || {}, records, files: new Set(fileKeys) };
+}
+
+/** Bestand und Kennung aus derselben Transaktion, damit beides zusammengehört. */
+async function readCopySource() {
+  let line = null;
+  const main = [];
+  await tx('meta', 'readonly', (meta) => {
+    meta.get(DATA_LINE_KEY).onsuccess = (e) => { line = e.target.result?.id || null; };
+    for (const type of COPY_TYPES) meta.index('type').getAll(IDBKeyRange.only(type)).onsuccess = (e) => { main.push(...e.target.result); };
+    meta.get(AUTO_BACKUP_DIR_KEY).onsuccess = (e) => { if (e.target.result) main.push(e.target.result); };
+  });
+  return { line, main };
+}
+
+/** Nichts davon soll Aufnahme, Wiedergabe oder Import stören. */
+function safetyCopyMustWait() {
+  return Audio.playing || !!audioPreview || recorderBusy() || normalizationImportActive || restoreRunning > 0 || autoBackup.running;
+}
+
+function scheduleSafetyCopy(delay = COPY_DELAY_MS) {
+  if (!navigator.storageBuckets || safetyCopy.stopped) return;
+  clearTimeout(safetyCopy.timer);
+  safetyCopy.timer = setTimeout(syncSafetyCopy, delay);
+}
+
+function noteCopyChanges(changes) {
+  let any = false;
+  for (const c of changes) {
+    if (c.store !== 'meta' || !c.key || c.key === DATA_LINE_KEY) continue;
+    if (c.op === 'delete') { safetyCopy.deleted.add(c.key); safetyCopy.dirty.delete(c.key); any = true; }
+    else if (COPY_TYPES.includes(c.type) || c.key === AUTO_BACKUP_DIR_KEY) { safetyCopy.dirty.add(c.key); safetyCopy.deleted.delete(c.key); any = true; }
+  }
+  if (any) scheduleSafetyCopy();
+}
+
+async function syncSafetyCopy() {
+  if (!navigator.storageBuckets || safetyCopy.running || safetyCopy.stopped || dataLoss || wipedElsewhere || settingsLoadFailed) return;
+  if (safetyCopyMustWait()) { scheduleSafetyCopy(COPY_BUSY_DELAY_MS); return; }
+  safetyCopy.running = true;
+  const { dirty, deleted } = safetyCopy;
+  safetyCopy.dirty = new Set();
+  safetyCopy.deleted = new Set();
+  let finished = false;
+  try {
+    finished = navigator.locks?.request
+      ? await navigator.locks.request(COPY_LOCK, { ifAvailable: true }, (lock) => (lock ? copyPass(dirty, deleted) : false))
+      : await copyPass(dirty, deleted);
+  } catch (err) {
+    // Voll oder gestört: für diese Sitzung ruhen lassen. Der Bestand selbst ist
+    // davon nicht betroffen, also keine Meldung, nur ein Vermerk.
+    safetyCopy.stopped = true;
+    safetyCopy.status = 'failed';
+    noteStartLog({ copyError: err?.name || 'Error' });
+    dlog('copy:failed', { name: err?.name });
+  } finally {
+    safetyCopy.running = false;
+    if (!finished) {
+      for (const k of dirty) if (!safetyCopy.deleted.has(k)) safetyCopy.dirty.add(k);
+      for (const k of deleted) if (!safetyCopy.dirty.has(k)) safetyCopy.deleted.add(k);
+      if (safetyCopy.status !== 'frozen' && safetyCopy.status !== 'waiting') scheduleSafetyCopy(COPY_BUSY_DELAY_MS);
+    }
+    renderSafetyCopy();
+  }
+}
+
+/** @returns {Promise<boolean>} ob die Kopie jetzt auf Stand ist */
+async function copyPass(dirty, deleted) {
+  const db = await openSafetyCopy({ create: true });
+  if (!db || !safetyCopy.isProtected) { safetyCopy.status = 'waiting'; return false; }
+  const source = await readCopySource();
+  const copy = await readSafetyCopy();
+  if (!source.line || !copy) return false;
+  if (copy.line !== source.line) {
+    if (dataTotal(copyCounts(copy.records))) {
+      safetyCopy.counts = copyCounts(copy.records);
+      if (safetyCopy.status !== 'frozen') {
+        safetyCopy.status = 'frozen';
+        updateBackupReminder().catch(() => {});
+      }
+      return false;
+    }
+    await copyTx(db, 'readwrite', (files, meta) => { files.clear(); meta.clear(); meta.put({ key: DATA_LINE_KEY, id: source.line }); });
+    copy.records = []; copy.files = new Set(); copy.missing = {};
+  }
+  const plan = copyPlan({ main: source.main, copy: copy.records, files: copy.files, dirty, deleted, missing: copy.missing, now: Date.now() });
+  if (plan.remove.length || JSON.stringify(plan.missing) !== JSON.stringify(copy.missing)) {
+    await copyTx(db, 'readwrite', (files, meta) => {
+      for (const key of plan.remove) meta.delete(key);
+      meta.put({ key: COPY_STATE_KEY, missing: plan.missing });
+    });
+  }
+  for (const rec of plan.put) {
+    if (safetyCopy.stopped || wipedElsewhere) return false;
+    const needed = copyFileKeys(rec).filter((k) => !copy.files.has(k));
+    // Eine große Datei nicht mitten in eine Aufnahme hinein lesen.
+    if (needed.length && safetyCopyMustWait()) return false;
+    const fileRecs = [];
+    for (const key of needed) {
+      const file = await DB.fileGet(key);
+      if (file) fileRecs.push(file);
+    }
+    if (fileRecs.length < needed.length && rec.type !== 'song') continue; // Datei fehlt schon im Bestand
+    const lost = new Set(needed.filter((k) => !fileRecs.some((f) => f.key === k)));
+    const out = lost.size ? { ...rec, scores: rec.scores.filter((s) => !lost.has(s.fileKey)) } : rec;
+    await copyTx(db, 'readwrite', (files, meta) => {
+      for (const f of fileRecs) files.put(f);
+      meta.put(out);
+    });
+    for (const f of fileRecs) copy.files.add(f.key);
+  }
+  // Dateien, auf die nichts mehr zeigt.
+  const after = await readSafetyCopy();
+  const used = new Set(after.records.flatMap(copyFileKeys));
+  const unused = [...after.files].filter((k) => !used.has(k));
+  if (unused.length) await copyTx(db, 'readwrite', (files) => { for (const k of unused) files.delete(k); });
+  safetyCopy.status = 'ok';
+  safetyCopy.skipped = plan.skipped;
+  safetyCopy.at = new Date();
+  noteStartLog({ copy: after.records.length });
+  return true;
+}
+
+/** Für den Start: Inhalt der Kopie, ohne ihn je aufzuhalten. */
+function peekSafetyCopy() {
+  if (!navigator.storageBuckets) return Promise.resolve(null);
+  return Promise.race([
+    readSafetyCopy().catch((err) => { console.warn('[kopie]', err); return null; }),
+    new Promise((resolve) => setTimeout(resolve, 4000, null)),
+  ]);
+}
+
+/**
+ * Holt die Kopie in den Bestand zurück. Ergänzt nur: Vorhandenes bleibt, auch
+ * wenn inzwischen eine Sicherung eingespielt oder neu begonnen wurde. Danach
+ * lädt die App neu, damit Sprache, Design und Einstellungen überall gelten.
+ */
+async function rescueFromSafetyCopy() {
+  const close = banner(t('copy.running'), { timeout: 0 });
+  try {
+    const db = await openSafetyCopy();
+    const copy = db && await readSafetyCopy();
+    if (!copy) throw new Error('Keine Kopie vorhanden');
+    const { main } = await readCopySource();
+    const plan = rescuePlan(copy.records, main, { freshSettings: !settings.setupDoneAt });
+    for (const rec of plan) {
+      const fileRecs = [];
+      for (const key of copyFileKeys(rec)) {
+        if (!copy.files.has(key)) continue;
+        await copyTx(db, 'readonly', (files) => { files.get(key).onsuccess = (e) => { if (e.target.result) fileRecs.push(e.target.result); }; });
+      }
+      await tx(['files', 'meta'], 'readwrite', (files, meta) => {
+        for (const f of fileRecs) files.put(f);
+        meta.put(rec);
+      });
+    }
+    // Stammt die Kopie aus einer älteren Fassung, stellt der nächste Start sie um.
+    const copied = copy.records.find((r) => r.key === SETTINGS_KEY)?.dataVersion;
+    if (Number.isInteger(copied) && copied < settings.dataVersion && !plan.some((r) => r.key === SETTINGS_KEY)) await saveSettings({ dataVersion: copied });
+    // Erst jetzt gehört die Kopie zu diesem Bestand und läuft wieder mit.
+    dataLoss = null;
+    const id = await ensureDataLine();
+    await copyTx(db, 'readwrite', (files, meta) => { meta.put({ key: DATA_LINE_KEY, id }); });
+    saveDataMemo(await dataCounts());
+    try { sessionStorage.setItem(RESCUED_FLAG, '1'); } catch { /* z.B. privater Modus */ }
+    location.reload();
+    return true;
+  } catch (err) {
+    close();
+    bannerError(t('copy.failed'), 'COPY-RESCUE', err);
+    return false;
+  }
+}
+const RESCUED_FLAG = 'bvg-data-rescued';
+
+/** Welche Datensätze der Kopie im Bestand fehlen. Rein (Selbsttest). */
+function rescuePlan(copy, main, { freshSettings = false } = {}) {
+  const have = new Map(main.map((r) => [r.key, r]));
+  const of = (type) => main.filter((r) => r.type === type);
+  const sameSong = (a, b) => (a.songId && a.songId === b.songId)
+    || normalizeTitle(a.songTitle || '') === normalizeTitle(b.songTitle || '');
+  const out = [];
+  for (const rec of copy) {
+    const mine = have.get(rec.key);
+    if (rec.type === 'settings') {
+      if (!mine || freshSettings) out.push(rec);
+    } else if (rec.type === 'song') {
+      if (!mine) { out.push(rec); continue; }
+      const scores = (rec.scores || []).filter((s) => !(mine.scores || []).some((x) => x.fileKey === s.fileKey || (x.fileName === s.fileName && x.size === s.size)));
+      const lyrics = mine.lyrics || rec.lyrics || null;
+      if (scores.length || lyrics !== (mine.lyrics || null)) out.push({ ...mine, lyrics, scores: [...(mine.scores || []), ...scores] });
+    } else if (mine) {
+      // schon da
+    } else if (rec.type === 'recording') {
+      if (!of('recording').some((x) => sameSong(x, rec) && x.createdAt === rec.createdAt && x.size === rec.size)) out.push(rec);
+    } else if (rec.type === 'loop') {
+      if (!of('loop').some((x) => sameSong(x, rec) && Math.abs(x.start - rec.start) < 0.01 && Math.abs(x.end - rec.end) < 0.01)) out.push(rec);
+    } else if (rec.type === 'note' || rec.type === 'lyricsNote') {
+      // Je Song gibt es nur einen Text: einen abweichenden anhängen.
+      const other = of(rec.type).find((x) => sameSong(x, rec));
+      if (!other) out.push(rec);
+      else if (!(other.text || '').includes((rec.text || '').trim())) out.push({ ...other, text: `${other.text}\n\n${rec.text}` });
+    } else if (rec.type === 'playlist') {
+      const list = (p) => (p.songTitles || []).map(normalizeTitle).join('\n');
+      if (!of('playlist').some((x) => normalizeTitle(x.name || '') === normalizeTitle(rec.name || '') && list(x) === list(rec))) out.push(rec);
+    } else {
+      out.push(rec);
+    }
+  }
+  return out;
+}
+
+/** Kopie restlos entfernen; wirft, wenn etwas übrig bleibt. */
+async function deleteSafetyCopy() {
+  const api = navigator.storageBuckets;
+  if (!api || !(await api.keys()).includes(COPY_BUCKET)) return;
+  clearTimeout(safetyCopy.timer);
+  let emptied = false;
+  try {
+    const db = await openSafetyCopy();
+    if (db) {
+      await copyTx(db, 'readwrite', (files, meta) => { files.clear(); meta.clear(); });
+      emptied = true;
+      db.close();
+    }
+  } catch (err) { console.warn('[kopie] leeren', err); }
+  safetyCopy.db = safetyCopy.idb = safetyCopy.bucket = null;
+  try {
+    await api.delete(COPY_BUCKET);
+  } catch (err) {
+    if (!emptied) throw err; // geleert genügt; der leere Bucket stört nicht
+  }
+}
+
+/** Eine frühere Kopie, die nicht zum heutigen Bestand gehört: zurückholen, löschen oder liegen lassen. */
+async function openSafetyCopySettings() {
+  if (safetyCopy.status !== 'frozen') {
+    await choiceDialog({ title: t('copy.title'), text: `${safetyCopyText()} ${t('copy.explain')}`, options: [{ value: null, label: t('common.understood'), primary: true }], cancelLabel: null });
+    return;
+  }
+  const choice = await choiceDialog({
+    title: t('copy.title'), text: safetyCopyText(),
+    options: [
+      { value: 'rescue', label: t('copy.rescue'), primary: true },
+      { value: 'delete', label: t('copy.delete'), danger: true },
+    ],
+    cancelLabel: t('common.later'),
+  });
+  if (choice === 'rescue') await rescueFromSafetyCopy();
+  if (choice === 'delete') await askDeleteSafetyCopy();
+}
+
+async function askDeleteSafetyCopy() {
+  const ok = await confirmDialog({ title: t('copy.deleteTitle'), text: t('copy.deleteText'), okLabel: t('common.delete'), danger: true });
+  if (!ok) return;
+  await deleteSafetyCopy();
+  safetyCopy.status = 'off';
+  safetyCopy.counts = null;
+  renderSafetyCopy();
+  updateBackupReminder();
+  scheduleSafetyCopy(0);
+}
+
+function safetyCopyText() {
+  const { status, counts, skipped } = safetyCopy;
+  if (status === 'frozen') return t('copy.frozen').replace('{list}', dataCountsText(counts || {}));
+  if (status === 'failed') return t('copy.statusFailed');
+  if (status === 'waiting') return t('copy.statusWaiting');
+  if (status === 'ok') return t('copy.statusOk') + (skipped ? ` ${t('copy.skipped').replace('{recs}', tPlural(skipped, 'count.recOne', 'count.recMany'))}` : '');
+  return t('copy.statusSoon');
+}
+
+function renderSafetyCopy() {
+  const row = $('#btn-safety-copy');
+  if (!row) return;
+  row.hidden = !navigator.storageBuckets;
+  $('#safety-copy-status').textContent = safetyCopyText();
+}
+
+$('#btn-safety-copy').addEventListener('click', () => {
+  openSafetyCopySettings().catch((err) => bannerError(t('copy.failed'), 'COPY', err));
+});
+
+function initSafetyCopy() {
+  if (!navigator.storageBuckets || storageUnavailable) return;
+  scheduleSafetyCopy(COPY_START_DELAY_MS);
+  // Beim Verlassen gleich nachziehen, vor allem Löschungen.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && (safetyCopy.dirty.size || safetyCopy.deleted.size)) syncSafetyCopy();
+  });
+}
+
+/* ==========================================================================
    SCANNER — Ordner- und Dateierkennung (Spec 4.3)
    ========================================================================== */
 
-const AUDIO_RE = /\.(mp3|m4a|aac|wav|ogg|opus|flac)$/i;
+// Endungen, die in ZIP, Ordner und Dropbox als Aufnahme zählen. Videos (mp4,
+// mov) bewusst nicht: neben den Stimmen liegende Mitschnitte kämen sonst mit.
+// Einzeln gewählte Dateien erkennt detectFile() am Inhalt.
+const AUDIO_RE = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|webm|qta|3gp|3ga)$/i;
 const PDF_RE   = /\.pdf$/i;
 // Liedtext eines Songs: .txt (reiner Text, wird beim Import maskiert) oder
 // .md (schon im Liedtext-Format, siehe parseMarkdown).
@@ -2304,6 +3011,14 @@ const PATTERN_TO_VOICE = (() => {
   return map;
 })();
 
+/** Stimme zu einem Wort; „Sopran1“ und „Alt2“ zählen wie „Sopran 1“. */
+function voiceForWord(word) {
+  if (PATTERN_TO_VOICE.has(word)) return PATTERN_TO_VOICE.get(word);
+  const m = /^(\p{L}{3,})[1-4]$/u.exec(word);
+  const voice = m && PATTERN_TO_VOICE.get(m[1]);
+  return voice && voice !== 'FULL' && voice !== 'PIANO' ? voice : undefined;
+}
+
 /** Dateiname → Wortliste: Endung weg, klein, Umlaute auf, Trenner zu Leerzeichen. */
 function tokenizeName(fileName) {
   const withoutExt = fileName.replace(/\.[^.]+$/, '');
@@ -2333,16 +3048,14 @@ function detectVoice(fileName, folderName) {
   // obwohl der Dateiname sauber ist.
   function stripSameVoiceSuffix(voice, cut) {
     let end = tokens.length - cut;
-    while (end > 0 && PATTERN_TO_VOICE.get(tokens[end - 1]) === voice) end--;
+    while (end > 0 && voiceForWord(tokens[end - 1]) === voice) end--;
     return tokens.slice(0, end).join(' ');
   }
 
   // Regel 1 — letztes Wort
   const last = tokens[tokens.length - 1];
-  if (PATTERN_TO_VOICE.has(last)) {
-    const voice = PATTERN_TO_VOICE.get(last);
-    return { voice, rest: stripSameVoiceSuffix(voice, 1) };
-  }
+  const lastVoice = voiceForWord(last);
+  if (lastVoice) return { voice: lastVoice, rest: stripSameVoiceSuffix(lastVoice, 1) };
 
   // Regel 2 — letzte zwei Wörter zusammen ("full mix", "sopran 1", "soli lead")
   if (tokens.length >= 2) {
@@ -2357,19 +3070,45 @@ function detectVoice(fileName, folderName) {
   // Diese Zusatzbedingung verhindert Fehltreffer bei Titeln, die selbst mit
   // einem Stimmwort beginnen.
   const first = tokens[0];
-  if (PATTERN_TO_VOICE.has(first)) {
+  if (voiceForWord(first)) {
     const rest = tokens.slice(1).join(' ');
     if (rest && folderNorm && rest === folderNorm) {
-      return { voice: PATTERN_TO_VOICE.get(first), rest };
+      return { voice: voiceForWord(first), rest };
     }
   }
 
   return { voice: null, rest: tokens.join(' ') };
 }
 
-/** Führende Nummerierung entfernen („01 - Blaue Augen"), „2 Uhr nachts" bleibt heil. */
+/** Führende Nummerierung entfernen („01 - Blaue Augen"); „2 Uhr nachts" und
+ *  „10.000 Lieder" bleiben heil. */
 function cleanFolderTitle(name) {
-  return name.replace(/^\d{1,3}\s*[-._)]\s*/, '').replace(/\s+/g, ' ').trim() || name.trim();
+  return name.replace(/^\d{1,3}\s*[-._)]\s*(?!\d)/, '').replace(/\s+/g, ' ').trim() || name.trim();
+}
+
+/**
+ * Normalisierte Titel, unter denen frühere Fassungen denselben Ordner
+ * abgelegt hätten. Die Song-ID folgt dem Titel: Ohne diese Suche läge ein
+ * vorhandener Song nach dem nächsten Import doppelt da, ohne seine Loops.
+ */
+function formerTitles(rawName, title) {
+  const old = rawName.replace(/^\d{1,3}\s*[-._)]\s*/, '').replace(/\s+/g, ' ').trim() || rawName.trim();
+  const norm = normalizeTitle(old);
+  return norm && norm !== normalizeTitle(title) ? [norm] : [];
+}
+
+/** Songtitel aus einem ZIP-Namen. Das „(1)“ hängt der Browser beim zweiten
+ *  Herunterladen an, es gehört nicht zum Titel. */
+function zipSongTitle(fileName) {
+  const base = String(fileName).normalize('NFC').replace(/\.zip(\..*)?$/i, '');
+  const title = cleanFolderTitle(base.replace(/(\S)\s*\(\d{1,2}\)\s*$/, '$1'));
+  const former = [...new Set([...formerTitles(base, title), normalizeTitle(cleanFolderTitle(base))])];
+  return { title, former: former.filter((n) => n && n !== normalizeTitle(title)) };
+}
+
+/** Gleicher Dateiname? Umlaute kommen je nach Herkunft zerlegt oder ganz an. */
+function sameFileName(a, b) {
+  return String(a || '').normalize('NFC') === String(b || '').normalize('NFC');
 }
 
 /** Anzeigename einer OTHER-Spur: Dateiname ohne Endung, ohne Titel-Präfix. */
@@ -2389,51 +3128,181 @@ function otherLabel(fileName, songTitle) {
   return base;
 }
 
+/** Zählt dieser Eintrag als Aufnahme? `audio` setzt der Import, wenn er den
+ *  Inhalt schon geprüft hat (lose Dateien). */
+const isAudioItem = (item) => item.audio === true || AUDIO_RE.test(item.name);
+
+/**
+ * Ordner, die nach einer Stimme heißen („Sopran“, „Alt 2“), sind kein Song.
+ * Zwei Ablagen kommen vor: je Lied ein Ordner mit Stimmordnern darin
+ * (`mode: 'song'`) und je Stimme ein Ordner mit allen Liedern
+ * (`mode: 'voices'`, das Lied steht im Dateinamen).
+ *
+ * `known(norm, namen)`: Liegt der Ordner schon als Song in der Bibliothek,
+ * bleibt er einer — sonst hingen dessen Loops und Notizen an nichts mehr.
+ */
+function findVoiceFolders(byFolder, zipTitle, known) {
+  const parents = new Map();   // Elternordner → [{ folder, voice, audio }]
+  const otherSongs = new Set();   // Elternordner mit gewöhnlichen Songordnern
+  for (const [folder, items] of byFolder) {
+    const audio = items.filter(isAudioItem);
+    if (!folder || !audio.length) continue;
+    const slash = folder.lastIndexOf('/');
+    const parent = slash < 0 ? '' : folder.slice(0, slash);
+    const norm = normalizeTitle(cleanFolderTitle(folder.slice(slash + 1)));
+    const voice = PATTERN_TO_VOICE.get(norm) || voiceForWord(norm);
+    // Tragen die Dateien selbst andere Stimmen, ist es doch ein Lied („Solo“).
+    const fits = voice && audio.every((item) => {
+      const own = detectVoice(item.name, '').voice;
+      return !own || own === voice || own === 'FULL' || own === 'PIANO';
+    });
+    if (!fits) { otherSongs.add(parent); continue; }
+    if (!parents.has(parent)) parents.set(parent, []);
+    parents.get(parent).push({ folder, voice, audio, norm });
+  }
+
+  const result = new Map();
+  for (const [parent, folders] of parents) {
+    // Ein einzelner solcher Ordner neben anderen Liedern ist eher ein Titel.
+    if (folders.length < 2 && (!parent || otherSongs.has(parent))) continue;
+    if (folders.some((f) => known(f.norm, f.audio.map((i) => i.name)))) continue;
+    const parentNorm = normalizeTitle(parent ? cleanFolderTitle(parent.slice(parent.lastIndexOf('/') + 1)) : zipTitle);
+    const titlesPer = folders.map((f) => new Set(f.audio.map((i) => normalizeTitle(looseAudioTitle(i.name)))));
+    const all = titlesPer.flatMap((set) => [...set]);
+    const own = all.every((x) => !x || (parentNorm && (parentNorm.includes(x) || x.includes(parentNorm))));
+    const single = folders.every((f) => f.audio.length === 1) && new Set(all).size === all.length;
+    const mode = own || (parent && single) ? 'song' : 'voices';
+    for (const f of folders) result.set(f.folder, { voice: f.voice, mode, parent });
+  }
+  return result;
+}
+
+/**
+ * Aufnahmen ohne eigenen Ordner, die nach mehreren Liedern aussehen: der Ort
+ * und die Titel, sonst null. Rein; gefragt wird in scanForImport().
+ */
+function looseSongTitles(files, zipTitle) {
+  const paths = files.map((f) => ({ ...f, path: f.path.normalize('NFC'), name: f.path.slice(f.path.lastIndexOf('/') + 1) }));
+  const top = new Set(paths.map((f) => f.path.slice(0, Math.max(0, f.path.indexOf('/')))));
+  const folder = top.size === 1 ? [...top][0] : '';
+  const audio = paths.filter((f) => isAudioItem(f)
+    && f.path.slice(0, Math.max(0, f.path.lastIndexOf('/'))) === folder);
+  const base = normalizeTitle(folder ? cleanFolderTitle(folder) : zipTitle);
+  const titles = new Map();
+  for (const f of audio) {
+    const title = looseAudioTitle(f.name.normalize('NFC'));
+    const norm = normalizeTitle(title);
+    // Heißt eine Datei nur nach der Stimme oder wie der Ordner, ist es ein Lied.
+    if (!norm || (base && (norm === base || coreTitle(norm) === coreTitle(base)))) return null;
+    if (!titles.has(norm)) titles.set(norm, title);
+  }
+  return titles.size > 1 ? { folder, base, titles: [...titles.values()], names: audio.map((f) => f.name) } : null;
+}
+
 /**
  * Baut aus einer flachen Liste { path, ... } die Songstruktur.
  *
  * Ein Ordner ist ein *Song*, wenn er direkt Audiodateien enthält. Ein Ordner,
  * der nur Unterordner enthält, ist ein *Sammelordner* — sein Name wird zur
- * Liste `collections` der darin liegenden Songs.
+ * Liste `collections` der darin liegenden Songs. Stimmordner: siehe
+ * findVoiceFolders().
  *
  * @param {Array} files      Einträge mit `path` (Pfad mit / als Trenner)
  * @param {string} zipTitle  Titel für Dateien, die direkt im Wurzelverzeichnis liegen
+ * @param {object} [opts]    `former`: frühere Titel zu `zipTitle`;
+ *   `splitFolder`: Ordner, dessen Dateien je Titel einen Song ergeben;
+ *   `known`: siehe findVoiceFolders()
+ * @returns {{ songs: Array, notes: string[], extrasOnly: Array }} `extrasOnly`:
+ *   Ordner nur mit Noten/Text — brauchbar nur zu einem vorhandenen Song.
  */
-function scanFiles(files, zipTitle) {
+function scanFiles(files, zipTitle, { former = [], splitFolder = null, known = () => false } = {}) {
   // nach Ordner gruppieren
   const byFolder = new Map();
   for (const f of files) {
-    const slash = f.path.lastIndexOf('/');
-    const folder = slash < 0 ? '' : f.path.slice(0, slash);
-    const name = f.path.slice(slash + 1);
+    // Nur für die Zuordnung vereinheitlicht; `path` bleibt, wie die Quelle ihn kennt.
+    const path = f.path.normalize('NFC');
+    const slash = path.lastIndexOf('/');
+    const folder = slash < 0 ? '' : path.slice(0, slash);
+    const name = path.slice(slash + 1);
     if (!name) continue;
     if (!byFolder.has(folder)) byFolder.set(folder, []);
     byFolder.get(folder).push({ ...f, name, folder });
   }
 
   const songs = [];
+  const extrasOnly = [];
   const notes = [];   // Hinweise für den Bericht (abweichende Präfixe u.ä.)
 
+  // --- Ordner → Songs ------------------------------------------------------
+  const units = new Map();   // Kennung → { title, former, collections, items }
+  const unitFor = (key, make) => {
+    if (!units.has(key)) units.set(key, { items: [], ...make() });
+    return units.get(key);
+  };
+  const folderUnit = (folder) => unitFor(folder, () => {
+    const segments = folder ? folder.split('/') : [];
+    const folderName = segments.length ? segments[segments.length - 1] : '';
+    // Der nächsthöhere Ordner ist der Sammelordner (z.B. „Best of 2025").
+    const parent = segments.length >= 2 ? segments[segments.length - 2] : null;
+    // Wurzelverzeichnis: der ZIP-Dateiname gilt als Songtitel.
+    const title = folderName ? cleanFolderTitle(folderName) : zipTitle;
+    return {
+      title, match: folderName || title,
+      former: folderName ? formerTitles(folderName, title) : former,
+      collections: parent ? [cleanFolderTitle(parent)] : [],
+    };
+  });
+  // Dateien eines Ordners nach ihrem Titel auf Songs verteilen; Noten und
+  // Texte gehen zu dem Song, dessen Titel vorn im Namen steht.
+  const splitByTitle = (items, parent, voice) => {
+    const parentName = parent.slice(parent.lastIndexOf('/') + 1);
+    for (const item of items.filter(isAudioItem)) {
+      const title = looseAudioTitle(item.name) || (parentName ? cleanFolderTitle(parentName) : zipTitle);
+      unitFor(`${parent}\u0000${normalizeTitle(title)}`, () => ({
+        title, match: title, former: [], split: true, collections: parentName ? [cleanFolderTitle(parentName)] : [],
+      })).items.push({ ...item, folderVoice: voice });
+    }
+  };
+  const spreadExtras = (items, parent) => {
+    const mine = [...units].filter(([key]) => key.startsWith(`${parent}\u0000`)).map(([, unit]) => unit);
+    for (const item of items) {
+      if (isAudioItem(item)) continue;
+      const name = ` ${tokenizeName(item.name).join(' ')} `;
+      const unit = mine.filter((u) => name.includes(` ${normalizeTitle(u.title)} `))
+        .sort((x, y) => y.title.length - x.title.length)[0];
+      if (unit) unit.items.push(item);
+      else notes.push(t('import.noteUnassigned').replace('{file}', item.name));
+    }
+  };
+
+  const voiceFolders = findVoiceFolders(byFolder, zipTitle, known);
+  const spread = [];
   for (const [folder, items] of byFolder) {
-    const audio = items.filter((i) => AUDIO_RE.test(i.name));
-    if (!audio.length) continue;   // kein Songordner — Sammelordner oder Beiwerk
+    const vf = voiceFolders.get(folder);
+    if (vf?.mode === 'song') {
+      folderUnit(vf.parent).items.push(...items.map((i) => ({ ...i, folderVoice: vf.voice })));
+    } else if (vf) {
+      splitByTitle(items, vf.parent, vf.voice);
+      spread.push([items, vf.parent]);
+    } else if (folder === splitFolder) {
+      splitByTitle(items, folder, null);
+      spread.push([items, folder]);
+    } else {
+      folderUnit(folder).items.push(...items);
+    }
+  }
+  for (const [items, parent] of spread) spreadExtras(items, parent);
+
+  for (const [folder, { title, match, former: formerNorms, collections, items }] of units) {
+    const audio = items.filter(isAudioItem);
 
     // Dateien, die im Songordner liegen, aber weder Aufnahme noch Text noch
     // Noten sind, im Bericht nennen. Sonst fehlt am Ende eine Stimme und
     // niemand weiß, warum.
-    for (const item of items) {
-      if (AUDIO_RE.test(item.name) || TXT_RE.test(item.name) || PDF_RE.test(item.name)) continue;
+    for (const item of audio.length ? items : []) {
+      if (isAudioItem(item) || TXT_RE.test(item.name) || PDF_RE.test(item.name)) continue;
       notes.push(t('import.noteUnknownFormat').replace('{file}', item.name));
     }
-
-    const segments = folder ? folder.split('/') : [];
-    const folderName = segments.length ? segments[segments.length - 1] : '';
-    // Wurzelverzeichnis: der ZIP-Dateiname gilt als Songtitel.
-    const title = folderName ? cleanFolderTitle(folderName) : zipTitle;
-
-    // Der nächsthöhere Ordner ist der Sammelordner (z.B. „Best of 2025").
-    const parent = segments.length >= 2 ? segments[segments.length - 2] : null;
-    const collections = parent ? [cleanFolderTitle(parent)] : [];
 
     // --- Stimmen zuordnen -------------------------------------------------
     const tracks = [];
@@ -2447,15 +3316,16 @@ function scanFiles(files, zipTitle) {
     const takenVoices = new Set();
 
     for (const item of audio) {
-      const { voice, rest } = detectVoice(item.name, folderName || title);
+      const found = detectVoice(item.name, match);
+      const voice = found.voice || item.folderVoice;
       if (voice) {
         if (voice === 'FULL') hasFull = true;
 
         // Präfix, der nicht zum Ordner passt, deutet auf einen Ablagefehler hin.
-        const folderNorm = normalizeTitle(folderName || title);
-        if (rest && folderNorm && rest !== folderNorm) {
+        const folderNorm = normalizeTitle(match);
+        if (found.voice && found.rest && folderNorm && found.rest !== folderNorm) {
           notes.push(t('import.noteWrongFolder')
-            .replace('{file}', item.name).replace('{folder}', folderName || title));
+            .replace('{file}', item.name).replace('{folder}', match));
         }
 
         // „S1"/„S2" oder „Sopran 1"/„Sopran 2" fallen beide auf SOP. Die
@@ -2476,6 +3346,9 @@ function scanFiles(files, zipTitle) {
 
     // Sonderregel: kein Kürzel = Gesamtmischung — außer es gibt schon eine.
     // Nichts wird verworfen, im Zweifel landet die Datei als OTHER in der Liste.
+    // Die Datei, die genau wie der Song heißt, geht dabei vor.
+    const exact = (item) => (tokenizeName(item.name).join(' ') === normalizeTitle(match) ? 0 : 1);
+    withoutVoice.sort((a, b) => exact(a) - exact(b));
     for (const item of withoutVoice) {
       const voice = hasFull ? 'OTHER' : 'FULL';
       if (voice === 'FULL') hasFull = true;
@@ -2499,9 +3372,11 @@ function scanFiles(files, zipTitle) {
     const pdfEntries = items.filter((i) => PDF_RE.test(i.name))
       .sort((a, b) => collator.compare(a.name, b.name));
 
-    songs.push({
+    if (!tracks.length && !lyricsEntry && !pdfEntries.length) continue;   // Sammelordner oder Beiwerk
+    (tracks.length ? songs : extrasOnly).push({
       title,
       normTitle: normalizeTitle(title),
+      formerNorms,
       core: coreTitle(title),
       collections,
       folder,
@@ -2512,7 +3387,7 @@ function scanFiles(files, zipTitle) {
   }
 
   songs.sort((a, b) => collator.compare(a.title, b.title));
-  return { songs, notes };
+  return { songs, notes, extrasOnly };
 }
 
 /**
@@ -2876,6 +3751,21 @@ const songsRenderRuns = latestRuns();
 let songsRenderSignature = null;
 
 /**
+ * Kennung für einen Titel und der Song, der dort schon liegt. Ergeben zwei
+ * verschiedene Titel zufällig denselben Kurzwert, weicht der zweite auf
+ * „…-2“ aus, statt den ersten zu überschreiben. `lookup(key)` liefert den
+ * Song zu einem Schlüssel (Vorgabe: Datenbank).
+ */
+async function songSlot(normTitle, lookup = (key) => DB.metaGet(key)) {
+  const base = hashId(normTitle);
+  for (let n = 1; ; n++) {
+    const id = n === 1 ? base : `${base}-${n}`;
+    const song = await lookup(`song:${id}`);
+    if (!song || (song.normTitle || normalizeTitle(song.title || '')) === normTitle) return { id, song: song || null };
+  }
+}
+
+/**
  * Legt einen Song ganz ohne Aufnahme an — für Liedtexte/Notizen oder eine
  * Setliste, bevor die Stimmen importiert sind. Nutzt dieselbe ID-Herleitung
  * wie der Import (hashId(normTitle)): kommt später ein echter Import mit
@@ -2884,12 +3774,14 @@ let songsRenderSignature = null;
 async function createPlaceholderSong(rawTitle) {
   const title = rawTitle.trim();
   const normTitle = normalizeTitle(title);
-  const existing = await DB.metaGet(`song:${hashId(normTitle)}`).catch(() => null);
+  // Ein Lesefehler bricht hier ab: „nicht lesbar" ist nicht „nicht da", und
+  // ein leerer Song ersetzte sonst den vorhandenen samt Stimmen.
+  const { id, song: existing } = await songSlot(normTitle);
   if (existing) return existing;
   const song = {
-    key: `song:${hashId(normTitle)}`,
+    key: `song:${id}`,
     type: 'song',
-    id: hashId(normTitle),
+    id,
     title,
     normTitle,
     collections: [],
@@ -2915,7 +3807,7 @@ async function renderSongs() {
     songsRenderSignature = null;
     host.textContent = '';
     host.append(el('div', { class: 'card' },
-      el('p', { class: 'small', text: t('msg.songListFailed') })));
+      el('p', { class: 'small', text: t(isDiskFullError(err) ? 'msg.diskFull' : 'msg.songListFailed') })));
     return;
   }
   // Songs ohne Spur zeigen, ob es wenigstens eigene RECs gibt (songStatusBadge).
@@ -3292,6 +4184,18 @@ async function detachSongLinks(song, preloaded = null) {
 }
 
 /**
+ * Frühere Titel eines Songs (normalisiert). Dropbox, Setlisten und ältere
+ * Sicherungen kennen ihn weiter unter dem alten Namen — ohne sie käme er dort
+ * als neuer, zweiter Song zurück.
+ */
+function songAliases(song, normTitle = song.normTitle) {
+  const old = song.normTitle || normalizeTitle(song.title || '');
+  return [...new Set([...(Array.isArray(song.aliases) ? song.aliases : []), old])]
+    .filter((n) => typeof n === 'string' && n && n !== normTitle).slice(-SONG_MAX_ALIASES);
+}
+const SONG_MAX_ALIASES = 20;
+
+/**
  * Benennt einen Song samt seiner titelbasierten Verknüpfungen um. Die ID
  * folgt weiterhin dem normalisierten Titel, damit insbesondere ein späterer
  * Import zu einem umbenannten Platzhalter wieder denselben Song ergänzt.
@@ -3307,40 +4211,68 @@ async function renameSong(song) {
   if (!title || title === song.title) return;
 
   const normTitle = normalizeTitle(title);
-  const id = hashId(normTitle);
-  const key = `song:${id}`;
-  if (key !== song.key && await DB.metaGet(key).catch(() => null)) {
-    banner(t('settings.data.renameSongExists'), { kind: 'error' });
+  let renamed = null;
+  let clash = false;
+  let gone = false;
+  let id, key;
+  try {
+    const slot = await songSlot(normTitle);
+    id = slot.id;
+    key = `song:${id}`;
+    const [links, playlists, routines] = await Promise.all([
+      songLinkRecords(),
+      DB.metaByType('playlist'),
+      DB.metaByType('routine'),
+    ]);
+    const linked = links.filter((record) => record.songId === song.id);
+    for (const record of linked) {
+      record.songId = id;
+      record.songTitle = title;
+    }
+    const oldNorm = song.normTitle || normalizeTitle(song.title);
+    const changedPlaylists = playlists.filter((playlist) =>
+      (playlist.songTitles || []).some((songTitle) => normalizeTitle(songTitle) === oldNorm));
+    for (const playlist of changedPlaylists) {
+      playlist.songTitles = playlist.songTitles.map((songTitle) =>
+        normalizeTitle(songTitle) === oldNorm ? title : songTitle);
+    }
+    // Übe-Programme tragen die Song-Kennung im Schlüssel.
+    const ownRoutines = key === song.key ? [] : routines.filter((r) => r.scope !== 'setlist' && r.targetId === song.id);
+
+    await tx(['meta'], 'readwrite', (store) => {
+      const write = (now) => {
+        renamed = { ...now, key, id, title, normTitle, aliases: songAliases(now, normTitle) };
+        store.put(renamed);
+        for (const record of linked) store.put(record);
+        for (const playlist of changedPlaylists) store.put(playlist);
+        for (const r of ownRoutines) {
+          store.put({ ...r, key: routineKeyFor(r.scope, id), targetId: id });
+          store.delete(r.key);
+        }
+        if (key !== song.key) store.delete(song.key);
+      };
+      // Frisch gelesen: der Song kann seit dem Öffnen des Dialogs Stimmen
+      // bekommen haben, und der neue Titel kann inzwischen vergeben sein.
+      store.get(song.key).onsuccess = (e) => {
+        const now = e.target.result;
+        if (!now) { gone = true; return; }
+        if (key === song.key) { write(now); return; }
+        store.get(key).onsuccess = (e2) => { if (e2.target.result) clash = true; else write(now); };
+      };
+    });
+  } catch (err) {
+    bannerError(t('settings.data.renameSongFailed'), 'SONG-RENAME', err);
     return;
   }
-
-  const [links, playlists] = await Promise.all([
-    songLinkRecords(),
-    DB.metaByType('playlist'),
-  ]);
-  const linked = links.filter((record) => record.songId === song.id);
-  for (const record of linked) {
-    record.songId = id;
-    record.songTitle = title;
+  if (clash || gone) {
+    banner(t(clash ? 'settings.data.renameSongExists' : 'msg.songGone'), { kind: 'error' });
+    return;
   }
-  const oldNorm = song.normTitle || normalizeTitle(song.title);
-  const changedPlaylists = playlists.filter((playlist) =>
-    (playlist.songTitles || []).some((songTitle) => normalizeTitle(songTitle) === oldNorm));
-  for (const playlist of changedPlaylists) {
-    playlist.songTitles = playlist.songTitles.map((songTitle) =>
-      normalizeTitle(songTitle) === oldNorm ? title : songTitle);
-  }
-
-  const renamed = { ...song, key, id, title, normTitle };
-  await tx(['meta'], 'readwrite', (store) => {
-    store.put(renamed);
-    for (const record of linked) store.put(record);
-    for (const playlist of changedPlaylists) store.put(playlist);
-    if (key !== song.key) store.delete(song.key);
-  });
+  if (routine && routine.scope !== 'setlist' && routine.targetId === song.id) routine.targetId = id;
   dropSongCache();
   if (playerSong?.id === song.id) {
     playerSong = renamed;
+    if (Audio.song) Audio.song = renamed;
     $('#player-title').textContent = displayTitle(renamed);
     // Adresse und die offenen Listen tragen noch die alte Kennung.
     if (location.hash === `#song/${song.id}`) history.replaceState(history.state, '', `#song/${id}`);
@@ -3377,8 +4309,14 @@ async function songLinkRecords() {
  */
 async function attachSimilarSongData(requests) {
   const records = await songLinkRecords();
+  const routines = await DB.metaByType('routine');
   const toUpdate = [];
   for (const { fromId, toId, toTitle } of requests) {
+    for (const r of routines) {
+      const key = routineKeyFor(r.scope, toId);
+      if (r.scope === 'setlist' || r.targetId !== fromId || routines.some((x) => x.key === key)) continue;
+      await DB.metaPut({ ...r, key, targetId: toId });
+    }
     for (const rec of records.filter((r) => r.songId === fromId)) {
       rec.songId = toId;
       rec.songTitle = toTitle;
@@ -3389,43 +4327,61 @@ async function attachSimilarSongData(requests) {
   return toUpdate.length;
 }
 
-async function deleteTrack(song, track) {
-  // Mit der letzten Stimme verschwindet der ganze Song (siehe unten).
-  const last = song.tracks.length === 1;
+/** Den Song so, wie er jetzt gespeichert ist; bei Lesefehler Meldung und undefined, null = nicht mehr da. */
+async function readSongNow(song) {
+  try {
+    return await DB.metaGet(song.key) || null;
+  } catch (err) {
+    bannerError(t('msg.songReadFailed'), 'SONG-READ', err);
+    return undefined;
+  }
+}
+
+async function deleteTrack(shown, shownTrack) {
+  // Die Liste kann älter sein als die Datenbank (Import, anderes Fenster).
+  const song = await readSongNow(shown);
+  if (song === undefined) return;
+  const track = song?.tracks.find((tr) => tr.fileKey === shownTrack.fileKey);
+  if (!track) { await refreshAfterDelete(); return; }
+  // Mit der letzten Stimme verschwindet der ganze Song.
+  if (song.tracks.length === 1) {
+    await deleteSong(song, { text: t('dlg.deleteLastVoiceText').replace('{voice}', trackName(track)) });
+    return;
+  }
   const ok = await confirmDialog({
-    title: t(last ? 'dlg.deleteSongTitle' : 'dlg.deleteVoiceTitle'),
-    text: t(last ? 'dlg.deleteLastVoiceText' : 'dlg.deleteVoiceText')
+    title: t('dlg.deleteVoiceTitle'),
+    text: t('dlg.deleteVoiceText')
       .replace('{voice}', trackName(track)).replace('{song}', song.title)
       .replace('{size}', fmtBytes(track.size || 0)),
     okLabel: t('common.delete'), danger: true,
   });
   if (!ok) return;
 
-  // Erst den Datensatz, dann die Datei(en): bricht mittendrin etwas ab
-  // (Tab-Absturz, Stromausfall), bleibt so höchstens eine verwaiste, aber
-  // harmlose Datei übrig — nie ein Song, der auf eine schon gelöschte Datei
-  // zeigt und beim nächsten Abspielversuch scheitert.
-  song.tracks = song.tracks.filter((t) => t !== track);
-  if (song.tracks.length) {
-    await DB.metaPut(song);
-    await DB.fileDelete(track.fileKey);
-  } else {
-    // Ohne Aufnahme ist der Song leer — dann ganz entfernen.
-    await detachSongLinks(song);
-    await DB.metaDelete(song.key);
-    await DB.fileDelete([track.fileKey, ...(song.scores || []).map((s) => s.fileKey)]);
-  }
+  // Datensatz und Datei in einer Transaktion, der Datensatz frisch gelesen.
+  await tx(['files', 'meta'], 'readwrite', (files, meta) => {
+    meta.get(song.key).onsuccess = (e) => {
+      const now = e.target.result;
+      if (!now?.tracks?.some((tr) => tr.fileKey === track.fileKey)) return;
+      meta.put({ ...now, tracks: now.tracks.filter((tr) => tr.fileKey !== track.fileKey) });
+      files.delete(track.fileKey);
+    };
+  });
+  dropSongCache();
+  await refreshOpenSong();
   await refreshAfterDelete();
-  banner(t(last ? 'msg.songDeleted' : 'msg.voiceDeleted'), { kind: 'ok' });
+  banner(t('msg.voiceDeleted'), { kind: 'ok' });
 }
 
-async function deleteSong(song) {
+async function deleteSong(shown, { text = t('dlg.deleteSongText') } = {}) {
   const ok = await confirmDialog({
     title: t('dlg.deleteSongTitle'),
-    text: t('dlg.deleteSongText').replace('{song}', song.title),
+    text: text.replace('{song}', shown.title),
     okLabel: t('common.delete'), danger: true,
   });
   if (!ok) return;
+  const song = await readSongNow(shown);
+  if (song === undefined) return;
+  if (!song) { await refreshAfterDelete(); return; }
 
   // Datensatz und Dateien atomar (siehe DB.deleteMetaAndFiles).
   const keys = [...song.tracks.map((t) => t.fileKey), ...(song.scores || []).map((s) => s.fileKey)];
@@ -3433,7 +4389,7 @@ async function deleteSong(song) {
   await DB.deleteMetaAndFiles(song.key, keys);
   // Platzhalter (ohne Aufnahme) zählen nicht: kommt der Song später in die
   // Dropbox, soll der Abgleich ihn melden.
-  if (song.tracks.length) await rememberDeletedForSync([song.normTitle || normalizeTitle(song.title)]);
+  if (song.tracks.length) await rememberDeletedForSync(syncTitles(song));
   if (playerSong && playerSong.id === song.id) closePlayer();
   await refreshAfterDelete();
   banner(t('msg.songDeleted'), { kind: 'ok' });
@@ -3472,8 +4428,7 @@ $('#btn-drop-audio').addEventListener('click', async () => {
         ...(song.scores || []).map((x) => x.fileKey),
       ]);
     }
-    await rememberDeletedForSync(songs.filter((song) => song.tracks.length)
-      .map((song) => song.normTitle || normalizeTitle(song.title)));
+    await rememberDeletedForSync(songs.filter((song) => song.tracks.length).flatMap(syncTitles));
     if (playerSong) closePlayer();
     banner(t('msg.songsRemovedFreed').replace('{songs}', tPlural(songs.length, 'common.songOne', 'common.songMany')).replace('{size}', fmtBytes(bytes)), { kind: 'ok' });
     await refreshAfterDelete();
@@ -3590,6 +4545,7 @@ async function renderSettings() {
   await renderStorage();
   renderBackupAge();
   renderAutoBackupUi();
+  renderSafetyCopy();
   renderDropboxSetting();
   await renderExportCount();
   await renderStorageManager();
@@ -5078,7 +6034,10 @@ $$('#default-tab-picker .player-tab').forEach((btn) => {
   });
 });
 
-$('#btn-help-import').addEventListener('click', () => showView('import'));
+$('#btn-help-import').addEventListener('click', async () => {
+  await showView('import');
+  $('#import-howto').scrollIntoView({ block: 'start' });
+});
 
 /* ---- Dropbox öffnen ------------------------------------------------------
    Der Link wird nur lokal in settings.dropboxUrl gehalten (siehe dort). */
@@ -5160,6 +6119,7 @@ class DropboxSyncError extends Error {
 }
 
 let dropboxSyncRunning = false;
+let dropboxQuietRun = null;   // laufende Prüfung beim Start, null sonst
 
 /**
  * Eingabe der Server-Adresse → Herkunft ohne Pfad oder null. Erlaubt sind nur
@@ -5201,6 +6161,10 @@ async function askSyncWorkerUrl({ allowClear = false } = {}) {
   if (!raw.trim()) return allowClear ? '' : null;
   const url = normalizeSyncWorkerUrl(raw);
   if (!url) { banner(t('sync.workerInvalid'), { kind: 'error' }); return null; }
+  if (url !== dropboxSyncWorker() && !await confirmDialog({
+    title: t('sync.workerConfirmTitle'), text: t('sync.workerConfirmText').replace('{server}', new URL(url).host),
+    okLabel: t('sync.workerConfirmOk'),
+  })) return null;
   return url;
 }
 
@@ -5214,8 +6178,11 @@ async function editSyncWorkerUrl() {
   banner(t(url ? 'sync.workerSaved' : 'sync.workerRemoved'), { kind: 'info', timeout: 2500 });
 }
 
+/** Wartezeiten vor einem neuen Versuch, wenn der Server gerade überlastet ist. */
+const DROPBOX_SYNC_RETRY_MS = [1500, 5000];
+
 /** Eine Anfrage an den Worker. Der Link ist der Zugangsschutz (siehe README). */
-async function dropboxSyncFetch(endpoint, path) {
+async function dropboxSyncFetch(endpoint, path, attempt = 0) {
   const worker = dropboxSyncWorker();
   if (!worker) throw new DropboxSyncError('noWorker');
   let res;
@@ -5229,6 +6196,11 @@ async function dropboxSyncFetch(endpoint, path) {
   }
   if (res.status === 401) throw new DropboxSyncError('unauthorized');
   if (res.status === 503) throw new DropboxSyncError('setup');
+  if ((res.status === 429 || res.status >= 500) && attempt < DROPBOX_SYNC_RETRY_MS.length) {
+    const asked = Number(res.headers.get('Retry-After')) * 1000;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(15000, Math.max(asked || 0, DROPBOX_SYNC_RETRY_MS[attempt]))));
+    return dropboxSyncFetch(endpoint, path, attempt + 1);
+  }
   if (!res.ok) throw new DropboxSyncError('http', `${endpoint} ${res.status}`);
   return res;
 }
@@ -5265,18 +6237,23 @@ async function dropboxSyncListAll() {
   const files = [];
   const queue = [''];
   let folders = 0;
-  while (queue.length) {
-    if (++folders > DROPBOX_SYNC_MAX_FOLDERS) throw new DropboxSyncError('tooBig');
-    let entries;
+  const list = async (path) => {
     try {
-      entries = await (await dropboxSyncFetch('list', queue.shift())).json();
+      return dropboxSyncParseListing(await (await dropboxSyncFetch('list', path)).json());
     } catch (err) {
       if (err instanceof DropboxSyncError) throw err;
       throw new DropboxSyncError('badListing', err?.message);
     }
-    const parsed = dropboxSyncParseListing(entries);
-    files.push(...parsed.files);
-    queue.push(...parsed.folders);
+  };
+  while (queue.length) {
+    // Einige Ordner zugleich: nacheinander dauerte es bei vielen Songs lange.
+    const next = queue.splice(0, 4);
+    folders += next.length;
+    if (folders > DROPBOX_SYNC_MAX_FOLDERS) throw new DropboxSyncError('tooBig');
+    for (const parsed of await Promise.all(next.map(list))) {
+      files.push(...parsed.files);
+      queue.push(...parsed.folders);
+    }
     if (files.length > IMPORT_MAX_ENTRIES) throw new DropboxSyncError('tooBig');
   }
   return files;
@@ -5287,9 +6264,9 @@ async function dropboxSyncListAll() {
 async function dropboxSyncScan() {
   const listing = await dropboxSyncListAll();
   const inFolders = listing.filter((f) => f.path.includes('/'));
-  const { songs, notes } = scanFiles(inFolders, '');
+  const { songs, notes } = await scanForImport(inFolders, '');
   if (listing.some((f) => !f.path.includes('/') && AUDIO_RE.test(f.path))) notes.push(t('sync.noteRootFiles'));
-  await analyzeAgainstLibrary(songs, { source: 'dropbox' });
+  await analyzeAgainstLibrary(songs, { kind: 'dropbox' });
   return { songs, notes };
 }
 
@@ -5305,7 +6282,7 @@ function dropboxSyncNews(songs, { myVoices = [], ignored = [] } = {}) {
   let newSongs = 0, newTracks = 0, changedTracks = 0, extras = 0;
   for (const song of songs) {
     if (!song.existing) {
-      if (ignoredSet.has(song.normTitle)) continue;
+      if ([song.normTitle, ...(song.formerNorms || [])].some((n) => ignoredSet.has(n))) continue;
       newSongs++;
       items.push(`song:${song.normTitle}`);
       continue;
@@ -5410,7 +6387,7 @@ function showDropboxSyncError(err) {
 /** Knopf in der Import-Ansicht und Eintrag im +-Menü. Lädt nichts, öffnet nur
  *  die Auswahlmaske. */
 async function startDropboxSync() {
-  if (dropboxSyncRunning || pick) return;
+  if ((dropboxSyncRunning && !dropboxQuietRun) || pick) return;
   if (!dropboxSyncWorker()) {
     const worker = await askSyncWorkerUrl();
     if (!worker) return;
@@ -5424,8 +6401,10 @@ async function startDropboxSync() {
     renderDropboxSetting();
   }
   if (!(await ensureDropboxSyncNotice())) return;
-  dropboxSyncRunning = true;
   const close = banner(t('sync.checking'), { timeout: 0 });
+  await dropboxQuietRun;   // die Prüfung beim Start erst zu Ende laufen lassen
+  if (dropboxSyncRunning || pick) { close(); return; }
+  dropboxSyncRunning = true;
   try {
     await ensureMyVoice();
     const { songs, notes } = await dropboxSyncScan();
@@ -5433,9 +6412,7 @@ async function startDropboxSync() {
     dlog('sync:scan', { songs: songs.length });
     if (!songs.length) { banner(t('sync.noSongs'), { kind: 'error' }); return; }
     renderDropboxSyncBadge(dropboxSyncNews(songs, { myVoices: settings.myVoices, ignored: settings.dropboxIgnoredSongs }).total);
-    const foundFiles = songs.reduce((n, s) => n + s.tracks.length, 0);
-    const foundBytes = songs.reduce((n, s) => n + s.tracks.reduce((m, tr) => m + tr.size, 0), 0);
-    await openPicker({ songs, notes, skipped: [], source: { kind: 'dropbox' }, foundFiles, foundBytes });
+    await openPicker({ songs, notes, skipped: [], source: { kind: 'dropbox' } });
   } catch (err) {
     close();
     dlog('sync:fail', { code: err?.code, message: err?.message });
@@ -5488,7 +6465,10 @@ async function dropboxQuietCheck() {
 
 function scheduleDropboxQuietCheck() {
   if (!dropboxSyncWorker()) return;
-  setTimeout(() => { dropboxQuietCheck().catch((err) => console.warn('[sync] Prüfung beim Start', err)); }, DROPBOX_SYNC_START_DELAY_MS);
+  setTimeout(() => {
+    dropboxQuietRun = dropboxQuietCheck().catch((err) => console.warn('[sync] Prüfung beim Start', err))
+      .finally(() => { dropboxQuietRun = null; });
+  }, DROPBOX_SYNC_START_DELAY_MS);
 }
 
 /**
@@ -5501,6 +6481,11 @@ async function rememberDeletedForSync(normTitles) {
   if (!add.length) return;
   const list = [...(settings.dropboxIgnoredSongs || []).filter((n) => !add.includes(n)), ...add];
   await saveSettings({ dropboxIgnoredSongs: list.slice(-DROPBOX_SYNC_MAX_IGNORED) });
+}
+
+/** Alle Titel, unter denen der Abgleich einen Song kennen kann. */
+function syncTitles(song) {
+  return [song.normTitle || normalizeTitle(song.title), ...(song.aliases || [])];
 }
 
 async function forgetDeletedForSync(normTitles) {
@@ -5552,9 +6537,15 @@ $('#btn-wipe').addEventListener('click', async () => {
     playerLyricsNote = null;
     playerSong = null;
     renderPendingTake();
+    // Die Schutzkopie zuerst: Bliebe sie übrig, böte die App das Gelöschte
+    // gleich wieder zum Zurückholen an.
+    safetyCopy.stopped = true;
+    tellOtherWindows({ type: 'copy-stop' });
+    await deleteSafetyCopy();
     await DB.wipe();
     clearDebugLog();
     clearErrorLog();
+    clearDataTraces();
     try { sessionStorage.removeItem(COMPAT_UPDATE_FLAG); } catch { /* z.B. privater Modus */ }
     settings = { ...DEFAULT_SETTINGS };
     lastReport = null;
@@ -5580,6 +6571,9 @@ try {
   if ('BroadcastChannel' in window) {
     dataChannel = new BroadcastChannel('chorapp-data');
     dataChannel.onmessage = (e) => {
+      if (e.data?.type === 'settings') { onSettingsFromOtherWindow(e.data.patch); return; }
+      if (e.data?.type === 'copy-stop') { safetyCopy.stopped = true; return; }
+      if (e.data?.type === 'data') { onDataFromOtherWindow(e.data.types); return; }
       if (e.data?.type !== 'wiped') return;
       wipedElsewhere = true; // ohne Rückfrage neu laden, auch mitten in einer Aufnahme
       dataGeneration++;      // laufende Schreibvorgänge verwerfen
@@ -5587,6 +6581,51 @@ try {
     };
   }
 } catch { /* nicht unterstützt */ }
+
+function tellOtherWindows(message) {
+  try { dataChannel?.postMessage(message); } catch { /* Kanal zu */ }
+}
+
+function onSettingsFromOtherWindow(patch) {
+  if (!isPlainObject(patch) || settingsLoadFailed) return;
+  settings = { ...settings, ...patch };
+  applySettingsSideEffects(patch);
+  if (currentView === 'settings') renderSettings().catch((err) => console.warn('[settings] Fenster', err));
+}
+
+// Songs und Notizen, die ein anderes Fenster gerade geändert hat: die eigenen
+// Zwischenspeicher verwerfen und nachladen, was sichtbar ist.
+function onDataFromOtherWindow(types) {
+  if (!Array.isArray(types)) return;
+  if (types.includes('song')) dropSongCache();
+  if (types.includes('note')) dropNoteCache();
+  if (types.includes('lyricsNote')) dropLyricsNoteCache();
+  if (currentView === 'songs') renderSongs();
+  if (currentView === 'playlists') renderPlaylists();
+  refreshOpenSong(types).catch((err) => console.warn('[player] Fenster', err));
+}
+
+const SHARED_TYPES = new Set(['song', 'note', 'lyricsNote', 'loop', 'recording', 'recChain', 'playlist']);
+let otherWindowTypes = new Set();
+let otherWindowTimer = null;
+
+/** Nach jedem Schreibzugriff, siehe watchWrites(). Darf nie werfen und nichts aufhalten. */
+function onDataChanged(changes) {
+  for (const c of changes) {
+    const type = c.store === 'meta' && (c.type || String(c.key ?? '').split(':')[0]);
+    if (type && SHARED_TYPES.has(type)) otherWindowTypes.add(type);
+  }
+  if (changes.some((c) => c.store === 'meta' && c.key !== DATA_LINE_KEY)) updateDataMemoSoon();
+  noteCopyChanges(changes);
+  // Gebündelt: ein Import schreibt in vielen kleinen Schritten.
+  if (otherWindowTypes.size && !otherWindowTimer) {
+    otherWindowTimer = setTimeout(() => {
+      otherWindowTimer = null;
+      tellOtherWindows({ type: 'data', types: [...otherWindowTypes] });
+      otherWindowTypes = new Set();
+    }, 500);
+  }
+}
 
 /* ==========================================================================
    AUDIO — Wiedergabe über ein natives <audio>-Element
@@ -5619,6 +6658,7 @@ try {
 // unterscheidet sie vom echten Mac.
 const isIOSDevice = /iPad|iPhone|iPod/.test(navigator.userAgent)
   || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+$('#import-howto-ios').hidden = !isIOSDevice;
 
 // Die Hilfe „Hören im Hintergrund“ beschreibt nur Android-Einstellungen.
 $('#btn-bg-help-toggle').hidden = isIOSDevice;
@@ -5656,7 +6696,11 @@ const isWebKitBrowser = isIOSDevice || isDesktopSafari;
 const AUDIO_MIME = {
   mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac',
   wav: 'audio/wav', ogg: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
-  webm: 'audio/webm',
+  webm: 'audio/webm', oga: 'audio/ogg',
+  // Container mit AAC, die Handys unter anderen Namen ablegen. Mit diesem Typ
+  // spielen sie überall, wo M4A spielt; „video/…“ lehnt mancher Browser ab.
+  qta: 'audio/mp4', mp4: 'audio/mp4', mov: 'audio/mp4', '3gp': 'audio/mp4', '3ga': 'audio/mp4',
+  caf: 'audio/x-caf', amr: 'audio/amr',
 };
 function mimeForTrack(track) {
   const ext = (track.fileName || '').split('.').pop()?.toLowerCase();
@@ -5955,6 +6999,49 @@ const Audio = {
 // vorheriger Import-Versuch verlängert) fälschlich als Aussetzer gelten.
 let lastPosLog = { wall: performance.now(), pos: 0 };
 
+let loopJumpTimer = null;
+
+/** Rücksprung an den Anfang des A-B-Loops. */
+function loopJump(el) {
+  clearTimeout(loopJumpTimer); loopJumpTimer = null;
+  el.currentTime = Audio.loop.start;
+  Audio.position = Audio.loop.start;
+  updateRecTakePosition();
+  Audio.onPosition?.(Audio.loop.start);
+  // Der Rücksprung läuft nicht über audioSeek() — dieselbe Diskontinuität
+  // explizit auslösen, sonst bleibt der alte Überlappungspuffer des
+  // Zeitdehners gerade beim Loop am hörbarsten stehen.
+  hdApplyTransition('loop', { discontinuous: true });
+  Audio.onLoopWrap?.();
+}
+
+/** Wartezeit (ms) bis zum Loop-Ende, oder null, wenn bis dahin noch Zeit für
+ *  ein weiteres `timeupdate` ist. */
+function loopJumpDelay(position, end, rate) {
+  const ms = ((end - position) / (rate || 1)) * 1000;
+  return ms > 600 ? null : Math.max(0, ms);
+}
+
+/** Plant den Rücksprung genau aufs Loop-Ende, sobald es nah ist. */
+function planLoopJump(el) {
+  clearTimeout(loopJumpTimer); loopJumpTimer = null;
+  const loop = Audio.loop;
+  if (!loop || !Audio.playing || el.paused || el.seeking) return;
+  // Reicht der Loop bis ans Songende, knapp davor springen: am Ende stünde das Element.
+  // Der HD-Zeitdehner gibt den Ton verzögert aus, sonst fehlte das Ende des Loops.
+  const lag = hdEngaged() ? Audio.hdLatency * Audio.rate : 0;
+  const end = Math.min(loop.end + lag, (el.duration || Infinity) - 0.03);
+  const delay = loopJumpDelay(el.currentTime, end, Audio.rate);
+  if (delay === null) return;
+  loopJumpTimer = setTimeout(() => {
+    loopJumpTimer = null;
+    // Zwischendurch pausiert, gesprungen oder ein anderer Loop: nichts tun.
+    if (el !== Audio.el || Audio.loop !== loop || !Audio.playing || el.paused || el.seeking || trackLoad) return;
+    if (el.currentTime >= end - 0.005) loopJump(el);
+    else if (el.currentTime >= loop.start) planLoopJump(el);
+  }, delay);
+}
+
 /**
  * Baut das <audio>-Element, den AudioContext und die Kanal-Matrix auf und
  * verdrahtet sie. Ausgelagert aus audioInit(), damit rebuildAudioGraph()
@@ -5985,22 +7072,15 @@ async function setupAudioGraph() {
   el.addEventListener('timeupdate', () => {
     const s = el.currentTime;
 
-    // A-B-Loop: der Rücksprung ist hier bestenfalls auf ein paar hundert
-    // Millisekunden genau — `timeupdate` liefert keine sample-genaue
-    // Position mehr, wie es der frühere Worklet-Ansatz konnte.
+    // A-B-Loop: `timeupdate` meldet sich nur etwa alle 250 ms. Kurz vor dem
+    // Ende übernimmt deshalb ein Timer (planLoopJump); hier greift es, wenn der
+    // zu spät kommt, etwa im gedrosselten Hintergrund.
     Audio.loopFromEnd = !!Audio.loop && s >= Audio.loop.end && el.ended;
     if (Audio.loop && s >= Audio.loop.end) {
-      el.currentTime = Audio.loop.start;
-      Audio.position = Audio.loop.start;
-      updateRecTakePosition();
-      Audio.onPosition?.(Audio.loop.start);
-      // Der Rücksprung läuft nicht über audioSeek() — dieselbe Diskontinuität
-      // explizit auslösen, sonst bleibt der alte Überlappungspuffer des
-      // Zeitdehners gerade beim Loop am hörbarsten stehen.
-      hdApplyTransition('loop', { discontinuous: true });
-      Audio.onLoopWrap?.();
+      loopJump(el);
       return;
     }
+    planLoopJump(el);
 
     // Grenzen einer REC-Vorschau mit Trim-Auswahl (siehe previewRecordingBlob()):
     // anders als beim A-B-Loop kein Rücksprung mitten in der Wiedergabe,
@@ -6101,14 +7181,21 @@ async function setupAudioGraph() {
     // Das Songende meldet sich auch als „pause" — nach einem Loop-Rücksprung
     // steht `ended` dann schon wieder auf false.
     if (!Audio.playing || el.ended || Audio.loopFromEnd) return;
-    dlog('audio:interrupted', { ctxState: Audio.ctx?.state, visibility: document.visibilityState });
-    Audio.playing = false;
-    setPlayIcon(false);
-    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
-    updateHdLoadVisibility();
-    audioNoteIdle('interrupted');
-    updateWakeLock();
-    banner(t('msg.playbackInterrupted'));
+    noteAudioInterrupted();
+  });
+
+  // Nach einer Ansage oder einem kurzen Anruf startet das System das Element
+  // selbst wieder. Dann zieht die App nach: Knopf, Sperrbildschirm, und der
+  // Leerlauf-Timer darf den Ton nicht mitten im Lied anhalten. Eigene Starts
+  // laufen über audioPlay() (audioPlayPending bzw. schon Audio.playing).
+  el.addEventListener('playing', () => {
+    if (el !== Audio.el || !audioResumedByItself(el)) return;
+    dlog('audio:resumed', { ctxState: Audio.ctx?.state, visibility: document.visibilityState });
+    audioPlay().then(() => {
+      setPlayIcon(Audio.playing);
+      if (Audio.playing) { interruptedNotice?.(); interruptedNotice = null; }
+      if (audioPreview) { updateRecPreviewButton(); updateRecTakePosition(); renderRecordingList(); syncBackingPlayState(); }
+    });
   });
 
   el.addEventListener('error', () => dlog('audio:error', { code: el.error?.code }));
@@ -6267,7 +7354,7 @@ async function rebuildAudioGraph(reason) {
     const savedBlobUrl = Audio.blobUrl;
     const savedPosition = Audio.position;
 
-    audioPause();
+    audioPause({ keepWish: true });
 
     const oldEl = Audio.el;
     const oldCtx = Audio.ctx;
@@ -6339,7 +7426,8 @@ async function rebuildAudioGraph(reason) {
     }
 
     await hdApplyTransition('rebuild');
-    if (wasPlaying) await audioPlay();
+    // Lädt gerade eine Spur, startet deren Ende die Wiedergabe.
+    if (wasPlaying && !trackLoad) await audioPlay();
     // Der frische Kontext startet je nach Browser sofort im Zustand „running" —
     // ohne Wiedergabe gleich wieder in den Leerlauf schicken.
     if (!Audio.playing) audioNoteIdle('rebuild');
@@ -6441,11 +7529,30 @@ async function repairSuspectAudioGraph(reason) {
  * `el.paused` bleibt davon unberührt: das Element denkt, es spiele, nur kommt
  * kein Ton mehr durch die Matrix.
  */
-// Nur ein Start-/Resume-Vorgang gleichzeitig: audioPlay() und diese Funktion
-// dürfen nicht beide gleichzeitig an ctx.resume() ziehen — der zweite Aufruf
-// hängt sich an denselben, schon laufenden Versuch an, statt einen eigenen
-// zu starten (Stufe 3 in SLOWPLAY-HD-FIX-PLAN.md).
-let audioStartMutex = null;
+/** Spielt das Element, ohne dass die App es gestartet hat? */
+function audioResumedByItself(el) {
+  return !el.paused && !el.ended && !Audio.playing && !audioPlayPending && !trackLoad && !audioRebuildInFlight;
+}
+
+let interruptedNotice = null; // schließt den Hinweis, sobald es von selbst weitergeht
+
+/** Das System hat die Wiedergabe angehalten: Anzeige und Zustand nachziehen. */
+function noteAudioInterrupted() {
+  dlog('audio:interrupted', { ctxState: Audio.ctx?.state, visibility: document.visibilityState });
+  Audio.playing = false;
+  if (trackLoad) trackLoad.play = false;
+  setPlayIcon(false);
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+  updateHdLoadVisibility();
+  audioNoteIdle('interrupted');
+  updateWakeLock();
+  interruptedNotice?.();
+  interruptedNotice = banner(t('msg.playbackInterrupted'));
+}
+
+// ctx.resume() bleibt offen, solange das Gerät nicht starten darf (etwa im
+// Anruf). Danach gilt der Versuch als gescheitert, statt für immer zu warten.
+const AUDIO_RESUME_TIMEOUT_MS = 2500;
 
 /**
  * Lässt Audio.ctx anlaufen, falls nötig, und liefert erst zurück, wenn
@@ -6456,20 +7563,16 @@ async function audioResumeContext() {
   const ctx = Audio.ctx;
   if (!ctx) return true;
   if (ctx.state === 'running') return true;
-  if (!audioStartMutex) {
-    audioStartMutex = (async () => {
-      try {
-        await ctx.resume();
-      } catch (err) {
-        dlog('audio:ctxresume:fail', { name: err?.name });
-      }
-    })();
-  }
-  const job = audioStartMutex;
+  // Jeder Aufruf versucht es selbst: ein neuer Tipp darf nicht an einem alten,
+  // hängenden Versuch kleben.
+  let timer = null;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, AUDIO_RESUME_TIMEOUT_MS); });
   try {
-    await job;
+    await Promise.race([ctx.resume(), timeout]);
+  } catch (err) {
+    dlog('audio:ctxresume:fail', { name: err?.name });
   } finally {
-    if (audioStartMutex === job) audioStartMutex = null;
+    clearTimeout(timer);
   }
   return ctx === Audio.ctx && ctx.state === 'running';
 }
@@ -6486,13 +7589,8 @@ async function onAudioContextStateChange() {
   if (ctx !== Audio.ctx || !Audio.playing) return;
 
   if (!ok) {
-    dlog('audio:interrupted', { ctxState: ctx.state, visibility: document.visibilityState });
-    Audio.playing = false;
-    setPlayIcon(false);
-    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
-    audioNoteIdle('interrupted');
-    updateWakeLock();
-    banner(t('msg.playbackInterrupted'));
+    noteAudioInterrupted();
+    Audio.el?.pause(); // sonst liefe der Song stumm weiter
   }
 }
 
@@ -6500,6 +7598,51 @@ async function onAudioContextStateChange() {
 // schneller zweiter Stimmwechsel mit `el.src` und den Listenern des ersten
 // kollidieren, bevor dessen `loadedmetadata` eingetroffen ist.
 let audioLoadMutex = null;
+
+/* Was nach dem Laden gelten soll. Solange eine Spur lädt, steht das Element
+   noch auf der alten Spur; Tippen auf Play, Pause oder die Zeitleiste ändert
+   deshalb nur diesen Vermerk, und erst das Ende des Ladens führt ihn aus.
+   { play, pos, count, swapped, done } oder null. Überlappende Ladevorgänge
+   teilen sich einen Vermerk (count), ausgeführt wird er vom letzten. */
+let trackLoad = null;
+
+function beginTrackLoad(play) {
+  if (trackLoad) { trackLoad.count++; return trackLoad; }
+  let finish;
+  const done = new Promise((resolve) => { finish = resolve; });
+  trackLoad = { play, pos: null, count: 1, swapped: false, done, finish };
+  return trackLoad;
+}
+
+/** Ein Ladevorgang ist durch; der letzte stellt Position und Wiedergabe her. */
+async function endTrackLoad(load) {
+  // Nicht mehr der gültige Vermerk, wenn ein REC den Song vertritt (takeTrackLoad).
+  if (load !== trackLoad || --load.count > 0) return;
+  trackLoad = null;
+  try {
+    if (!playerSong || audioPreview) return;
+    if (load.swapped && load.pos !== null) updateSeekUI(audioSeek(load.pos));
+    if (load.play && !Audio.playing) await audioPlayFromControls();
+  } finally {
+    if (!trackLoad) setPlayIcon(Audio.playing);
+    if (!Audio.playing) audioNoteIdle('loaded');
+    load.finish();
+  }
+}
+
+/** Beendet den Vermerk ohne ihn auszuführen und liefert den Wunsch „spielen". */
+function takeTrackLoad() {
+  const load = trackLoad;
+  if (!load) return false;
+  trackLoad = null;
+  load.finish();
+  return load.play;
+}
+
+/** Läuft die Wiedergabe, oder soll sie nach dem Laden laufen? */
+function audioWanted() {
+  return trackLoad ? trackLoad.play : Audio.playing;
+}
 
 // Bumped: analysis now decodes/measures at min(sourceSampleRate, 32 kHz)
 // instead of the source's own rate (see NORMALIZATION_ANALYSIS_SAMPLE_RATE)
@@ -7144,6 +8287,7 @@ async function commitTrackMutation(fileKey, mutate) {
   return withDb((db) => new Promise((resolve, reject) => {
     const t = db.transaction('meta', 'readwrite');
     const store = t.objectStore('meta');
+    const written = watchWrites([store]);
     const idx = store.index('type');
     let outcome = null;
     const req = idx.getAll(IDBKeyRange.only('song'));
@@ -7157,9 +8301,8 @@ async function commitTrackMutation(fileKey, mutate) {
       }
     };
     req.onerror = () => reject(req.error);
-    t.oncomplete = () => resolve(outcome);
-    t.onerror = () => reject(t.error);
-    t.onabort = () => reject(t.error || new Error('Transaktion abgebrochen'));
+    t.oncomplete = () => { written(); resolve(outcome); };
+    rejectWithCause(t, reject);
   })).then((outcome) => { if (outcome) dropSongCache(); return outcome; });
 }
 
@@ -8038,8 +9181,9 @@ async function analyzeNormalizationBuffer(buffer, interrupted = () => false) {
 }
 
 /** Lädt eine Spur in das Element. Läuft schon dieselbe, ist nichts zu tun. */
-async function audioLoadTrack(track) {
-  if (audioLoadMutex) await audioLoadMutex.catch(() => {});
+async function audioLoadTrack(track, stillWanted = () => true) {
+  while (audioLoadMutex) await audioLoadMutex.catch(() => {});
+  if (!stillWanted()) return; // beim Warten schon überholt
   if (Audio.currentKey === track.fileKey) return;
 
   const job = audioLoadTrackNow(track);
@@ -8094,7 +9238,12 @@ async function audioLoadTrackNow(track) {
     // Audio.playing noch auf true vorfindet und fälschlich als „von außen
     // unterbrochen" gilt (siehe der pause-Listener in audioInit()) — derselbe
     // Kniff wie in previewRecordingBlob()/audioReset().
-    if (Audio.playing) audioPause();
+    if (trackLoad) {
+      // Bis hierher lief die alte Spur weiter: an ihrem jetzigen Stand geht es weiter.
+      if (Audio.playing || trackLoad.pos === null) trackLoad.pos = audioLivePosition();
+      trackLoad.swapped = true;
+    }
+    if (Audio.playing) audioPause({ keepWish: true });
     try {
       await new Promise((resolve, reject) => {
         const onReady = () => { cleanup(); resolve(); };
@@ -8110,6 +9259,7 @@ async function audioLoadTrackNow(track) {
       });
     } catch (err) {
       URL.revokeObjectURL(url);
+      Audio.currentKey = null; // die alte Spur ist nicht mehr im Element
       throw err;
     }
 
@@ -8197,6 +9347,8 @@ async function rememberDuration(track, duration, sourceMetadata = null) {
  * sie danach mit „spielt" (LOG-4).
  */
 let audioPauseGeneration = 0;
+let audioStartCount = 0;      // der jüngste Startversuch meldet ein Scheitern
+let playFailedNotice = null;  // nur ein Hinweis, auch bei mehrfachem Tippen
 
 /**
  * Startet die Wiedergabe.
@@ -8206,6 +9358,20 @@ let audioPauseGeneration = 0;
  *   während es still blieb (LOG-3).
  */
 async function audioPlay() {
+  if (trackLoad) {
+    const load = trackLoad;
+    load.play = true;
+    setPlayIcon(true);
+    // Safari erlaubt den späteren Start nur, wenn das Element schon in der
+    // Nutzergeste einmal gestartet wurde. Sofort wieder angehalten, also stumm.
+    if (Audio.el && !Audio.playing) {
+      Audio.el.play().catch(() => {});
+      Audio.el.pause();
+      audioResumeContext();
+    }
+    await load.done;
+    return Audio.playing;
+  }
   // Läuft der Start noch (el.play() + Context-Resume), darf kein Leerlauf-
   // Suspend dazwischenfunken. Der Aufruf unten bleibt synchron — el.play()
   // ist weiter der erste await (Safari-Geste).
@@ -8246,11 +9412,15 @@ async function audioPlayStart() {
   // zeigt die App „spielt", während noch kein Ton kommt, und ein frühes
   // statechange fände Audio.playing noch auf false vor und würde verworfen
   // (Befund 7 in SLOWPLAY-HD-FIX-PLAN.md).
+  const start = ++audioStartCount;
   const ctxOk = await audioResumeContext();
   if (!ctxOk) {
+    if (start !== audioStartCount) return false; // ein neuerer Tipp versucht es noch
     dlog('audio:play:fail', { name: 'ctx-not-running' });
     Audio.el.pause();
-    bannerError(t('msg.playbackStartFailed'), 'AUDIO-PLAY', new Error('Der AudioContext lief nicht an.'));
+    audioNoteIdle('play-failed');
+    playFailedNotice?.();
+    playFailedNotice = bannerError(t('msg.playbackStartFailed'), 'AUDIO-PLAY', new Error('Der AudioContext lief nicht an.'));
     return false;
   }
 
@@ -8263,6 +9433,7 @@ async function audioPlayStart() {
   }
 
   Audio.playing = true;
+  playFailedNotice?.(); playFailedNotice = null;
   // Nach einer Freigabe der Mediensteuerung (siehe mediaSessionRelease) alles
   // wieder anmelden, bevor der Zustand „playing" gesetzt wird.
   if (mediaSessionReleased) updateMediaSession();
@@ -8291,8 +9462,9 @@ async function audioPlayFromControls() {
   return audioPlay();
 }
 
-function audioPause() {
+function audioPause({ keepWish = false } = {}) {
   audioPauseGeneration++;
+  if (trackLoad && !keepWish) trackLoad.play = false;
   if (!Audio.ready) return;
   Audio.el.pause();
   Audio.playing = false;
@@ -8403,6 +9575,8 @@ function audioSeek(seconds) {
   // sonst stoppte der Sprung sofort an der Grenze, siehe timeupdate).
   const b = Audio.previewBound;
   if (b) s = Math.max(b.start, Math.min(s, Math.max(b.start, b.end - 0.15)));
+  // Während des Ladens ist die Länge kurz unbekannt; dann bleibt der Vermerk stehen.
+  if (trackLoad && Audio.duration > 0) trackLoad.pos = s;
   Audio.position = s;
   if (Audio.el) Audio.el.currentTime = s;
   lastPosLog = { wall: performance.now(), pos: s };
@@ -8967,7 +10141,7 @@ async function audioReset() {
   // audioLoadTrackNow bliebe für immer offen, der Mutex für immer belegt,
   // und jeder künftige Stimmwechsel würde auf ewig hängen.
   const resetToken = openPlayerToken;
-  if (audioLoadMutex) await audioLoadMutex.catch(() => {});
+  while (audioLoadMutex) await audioLoadMutex.catch(() => {});
   // Inzwischen wurde doch schon ein neuer Song geöffnet (schneller
   // Doppel-Tipp: schließen, sofort einen anderen Song öffnen) — dessen
   // gerade geladene Spur gehört nicht mehr uns, nichts mehr anfassen.
@@ -9049,9 +10223,12 @@ function splitLyricsHeader(raw) {
   return { artist: null, title: head || null, text: rest };
 }
 
-/** Text aus einem Blob lesen: UTF-8, bei ungültigen Bytes Windows-1252. */
+/** Text aus einem Blob lesen: UTF-8 oder UTF-16 (mit Kennung), sonst Windows-1252. */
 async function readTextBlob(blob) {
   const buf = await blob.arrayBuffer();
+  const [a, b] = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
+  if (a === 0xFF && b === 0xFE) return new TextDecoder('utf-16le').decode(buf);
+  if (a === 0xFE && b === 0xFF) return new TextDecoder('utf-16be').decode(buf);
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(buf);
   } catch {
@@ -9059,13 +10236,25 @@ async function readTextBlob(blob) {
   }
 }
 
+/** Liedtext aus einer Datei, wie er am Song liegt: immer im Liedtext-Format.
+ *  Eine .txt ist reiner Text und wird maskiert („5 * 3“ bleibt so stehen). */
+function lyricsFromFile(raw, fileName) {
+  const { artist, text } = splitLyricsHeader(raw);
+  const lyrics = mdTrimTrailingLines(text);
+  return { artist, lyrics: /\.md$/i.test(fileName) ? lyrics : escapeMarkdown(lyrics) };
+}
+
 /** Liefert die Nutzdaten eines Scan-Eintrags — aus dem ZIP oder direkt. */
-async function entryBlob(entry) {
-  if (entry.blob) return entry.blob;           // Ordner-Import
-  if (pick.source.kind === 'dropbox') {        // Dropbox-Abgleich: erst jetzt laden
-    return (await dropboxSyncFetch('file', entry.remotePath)).blob();
+async function entryBlob(entry, source) {
+  if (entry.blob) return entry.blob;           // Ordner-Import, lose Dateien
+  if (source.kind === 'dropbox') {             // Dropbox-Abgleich: erst jetzt laden
+    const blob = await (await dropboxSyncFetch('file', entry.remotePath)).blob();
+    // Andere Größe als in der Liste: unvollständig geladen oder inzwischen
+    // geändert. So oder so nicht unter falscher Angabe speichern.
+    if (blob.size !== entry.size) throw new DropboxSyncError('sizeChanged', t('sync.errSizeChanged'));
+    return blob;
   }
-  return zipExtract(pick.source.file, entry, pick.source.inflateBudget);  // ZIP-Import
+  return zipExtract(source.file, entry, source.inflateBudget);  // ZIP-Import
 }
 
 /* ==========================================================================
@@ -9126,9 +10315,7 @@ function looksLikeAudio(bytes) {
   if (bytesStartWith(bytes, 'OggS')) return true;                         // Ogg/Opus
   if (bytesStartWith(bytes, 'fLaC')) return true;                         // FLAC
   if (bytes.length >= 8 && bytesStartWith(bytes, 'ftyp', 4)) return true; // M4A/AAC (ISO-BMFF)
-  // EBML/WebM: kein Import-Format (AUDIO_RE kennt keine .webm-Endung), aber
-  // die App zeichnet RECs selbst als WebM auf (siehe recorderOptions) — eine
-  // Sicherung mit eingebetteten RECs muss diese beim Wiederherstellen erkennen.
+  // EBML/WebM: so zeichnet die App in Chrome/Android selbst auf.
   if (bytesStartWith(bytes, '\x1A\x45\xDF\xA3')) return true;
 
   if (bytes.length >= 2 && bytes[0] === 0xFF) {
@@ -9144,6 +10331,202 @@ function looksLikeAudio(bytes) {
     if ((b1 & 0xF6) === 0xF0) return true;
   }
   return false;
+}
+
+/* ---------- Was ist das für eine Datei? ----------------------------------
+   Eine Antwort für alle Eingänge: zuerst der Dateianfang, dann MIME-Typ und
+   Endung. Handys und Messenger benennen Dateien frei („Probe 12.12.2026“,
+   „.opus“, „.qta“) — eine Endungsliste je Eingang lehnte immer wieder
+   Aufnahmen ab, die das Gerät problemlos abspielt. */
+
+const FILE_HEAD_BYTES = 4096;   // Signatur, Textprobe und Kopf einer Paketdatei
+const IMAGE_EXT_RE = /\.(jpe?g|png|gif|webp|heic|heif|bmp|tiff?)$/i;
+const DOCUMENT_EXT_RE = /\.(docx?|odt|pages|rtf|xlsx?|ods|numbers|pptx?|odp|key|epub)$/i;
+const ARCHIVE_EXT_RE = /\.(rar|7z|tar|t?gz)$/i;
+const VIDEO_EXT_RE = /\.(mp4|mov|m4v|3gp)$/i;
+
+/** Endung ohne Punkt, klein — '' ohne Endung. */
+function fileExt(name) {
+  return /\.([^./\s]+)$/.exec(String(name || ''))?.[1].toLowerCase() || '';
+}
+
+/** Aufnahmename ohne seine Audio-Endung; „Probe 12.12.2026“ bleibt ganz. */
+function stripAudioExt(name) {
+  return fileExt(name) in AUDIO_MIME ? String(name).replace(/\.[^.]+$/, '') : String(name || '');
+}
+
+/** Dateiname mit brauchbarer Audio-Endung: aus ihr folgt überall der MIME-Typ. */
+function withAudioExt(name, ext) {
+  return fileExt(name) in AUDIO_MIME ? String(name) : `${name}.${ext}`;
+}
+
+/** Sieht der Dateianfang nach Text aus (keine Steuerzeichen)? */
+function looksLikeText(bytes) {
+  if (!bytes.length) return false;
+  if ((bytes[0] === 0xFF && bytes[1] === 0xFE) || (bytes[0] === 0xFE && bytes[1] === 0xFF)) return true; // UTF-16
+  return bytes.every((b) => b >= 0x20 || (b >= 0x09 && b <= 0x0D));
+}
+
+/** Erkennt den Inhalt am Dateianfang → `{ kind, ext }`, unbekannt → null. */
+function sniffFile(bytes) {
+  const at = (ascii, offset = 0) => bytesStartWith(bytes, ascii, offset);
+  if (!bytes.length) return { kind: 'empty', ext: '' };
+  // Vor der MP3-Prüfung: die UTF-16-Kennung FF FE sieht aus wie deren Anfang.
+  if (looksLikeText(bytes) && !at('RIFF') && !at('#!AMR') && !at('%PDF-') && !at('{\\rtf')) {
+    return { kind: 'text', ext: 'txt' };
+  }
+  if (at('PK\x03\x04') || at('PK\x05\x06') || at('PK\x07\x08')) return { kind: 'zip', ext: 'zip' };
+  if (at('Rar!') || at('7z\xBC\xAF') || at('\x1F\x8B')) return { kind: 'archive', ext: '' };
+  if (looksLikePdf(bytes)) return { kind: 'pdf', ext: 'pdf' };
+  if (at('{\\rtf') || at('\xD0\xCF\x11\xE0')) return { kind: 'document', ext: '' };
+  if (at('\xFF\xD8\xFF') || at('\x89PNG') || at('GIF8') || at('II*\x00') || at('MM\x00*')
+      || (at('RIFF') && at('WEBP', 8))) return { kind: 'image', ext: '' };
+  if (at('ftyp', 4)) {
+    const brand = String.fromCharCode(...bytes.subarray(8, 12)).toLowerCase();
+    if (/^(hei[cxmsf]|hev[cx]|mif1|msf1|avi[fs])$/.test(brand)) return { kind: 'image', ext: '' };
+    return { kind: 'audio', ext: brand === 'qt  ' ? 'mov' : brand.startsWith('3g') ? '3gp' : 'm4a' };
+  }
+  // Ältere QuickTime-Dateien beginnen ohne „ftyp“.
+  if (['moov', 'mdat', 'wide'].some((type) => at(type, 4))) return { kind: 'audio', ext: 'mov' };
+  if (at('caff')) return { kind: 'audio', ext: 'caf' };
+  if (at('#!AMR')) return { kind: 'audio', ext: 'amr' };
+  if (!looksLikeAudio(bytes)) return null;
+  const ext = at('RIFF') ? 'wav' : at('OggS') ? 'ogg' : at('fLaC') ? 'flac' : at('\x1A\x45\xDF\xA3') ? 'webm'
+    : bytes[0] === 0xFF && (bytes[1] & 0xF6) === 0xF0 ? 'aac' : 'mp3';
+  return { kind: 'audio', ext };
+}
+
+/** Welche Paketdatei der App? 'song' | 'recChain' | 'backup', sonst ''. */
+function packageKind(headText) {
+  if (!headText.includes(`"${BACKUP_FORMAT}"`)) return '';
+  return /"package"\s*:\s*"(song|recChain)"/.exec(headText)?.[1] || 'backup';
+}
+
+/**
+ * Art einer Datei aus Dateianfang, Name und MIME-Typ. Rein, ohne Datenbank.
+ * `kind`: audio | zip | json | pdf | text | image | document | archive |
+ * empty | unknown; bei audio dazu `ext` (für Name und MIME-Typ) und `video`,
+ * bei json `pkg` (siehe packageKind).
+ */
+function detectFile(bytes, { name = '', type = '' } = {}) {
+  const ext = fileExt(name);
+  const mime = String(type || '').toLowerCase().split(';')[0].trim();
+  const found = sniffFile(bytes);
+  const audio = (fallback) => ({
+    kind: 'audio', ext: ext in AUDIO_MIME ? ext : fallback, video: VIDEO_EXT_RE.test(name) || mime.startsWith('video/'),
+  });
+  if (found?.kind === 'text' || !found) {
+    const start = new TextDecoder().decode(bytes);
+    if (ext === 'json' || (found && /^\s*\{/.test(start) && packageKind(start))) return { kind: 'json', pkg: packageKind(start) };
+    if (ext === 'zip') return { kind: 'zip' };   // beschädigt: der ZIP-Leser sagt, was fehlt
+  }
+  if (found?.kind === 'zip' && DOCUMENT_EXT_RE.test(name)) return { kind: 'document' };
+  if (found?.kind === 'audio') return audio(found.ext);
+  if (found) return { kind: found.kind };
+  // Unbekannter Anfang: Name und Typ entscheiden; ob eine angebliche Aufnahme
+  // spielt, zeigt danach die Abspielprobe.
+  if (ext in AUDIO_MIME) return audio(ext);
+  if (IMAGE_EXT_RE.test(name) || mime.startsWith('image/')) return { kind: 'image' };
+  if (DOCUMENT_EXT_RE.test(name)) return { kind: 'document' };
+  if (ARCHIVE_EXT_RE.test(name)) return { kind: 'archive' };
+  if (mime.startsWith('audio/')) {
+    const guess = audioExtForMime(mime);   // Unbekanntes wird dort „webm“
+    return audio(guess === 'webm' && !mime.includes('webm') ? 'mp3' : guess);
+  }
+  return { kind: 'unknown' };
+}
+
+/** detectFile() für eine gewählte Datei; `unreadable`, wenn das Lesen scheitert
+ *  (z. B. eine Cloud-Datei ohne Internet). */
+async function identifyFile(file) {
+  try {
+    return detectFile(await readBlobHead(file, FILE_HEAD_BYTES), file);
+  } catch (err) {
+    console.warn('[import] Datei nicht lesbar', err);
+    return { kind: 'unreadable' };
+  }
+}
+
+const PLAY_PROBE_TIMEOUT_MS = 8000;
+
+/** Kann dieses Gerät die Aufnahme abspielen? 'ok' | 'error' | 'unknown'.
+ *  Nur ein klares Nein des Browsers zählt als Fehler — bleibt die Antwort
+ *  aus, soll keine brauchbare Datei daran scheitern. */
+function probePlayable(blob) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('audio');
+    const finish = (result) => {
+      clearTimeout(timer);
+      a.onloadedmetadata = null;
+      a.onerror = null;
+      a.removeAttribute('src');
+      a.load();
+      URL.revokeObjectURL(url);
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish('unknown'), PLAY_PROBE_TIMEOUT_MS);
+    a.preload = 'metadata';
+    a.muted = true;
+    a.onloadedmetadata = () => finish('ok');
+    a.onerror = () => finish(a.error?.code >= 3 ? 'error' : 'unknown');
+    a.src = url;
+    a.load();
+  });
+}
+
+/** Warum spielt die Aufnahme hier nicht — Endung von `import.reject.*`. */
+function unplayableReason({ ext, codec }, ios = isIOSDevice) {
+  if (codec === 'alac') return 'alac';
+  if (ext === 'qta') return 'qta';
+  if (ios && ['ogg', 'oga', 'opus', 'webm'].includes(ext)) return 'oldIos';
+  return 'unplayable';
+}
+
+/** Abspielprobe samt Grund: null, wenn nichts dagegen spricht. */
+async function whyUnplayable(blob, ext) {
+  const typed = new Blob([blob], { type: AUDIO_MIME[ext] || blob.type });
+  if (await probePlayable(typed) !== 'error') return null;
+  const meta = await inspectNormalizationMetadata(blob).catch(() => null);
+  return unplayableReason({ ext, codec: meta?.codec });
+}
+
+/** Meldungen zu nicht angenommenen Dateien (`[{ name, reason }]`), je Grund eine. */
+function rejectedFileTexts(rejected) {
+  const byReason = new Map();
+  for (const { name, reason } of rejected) {
+    if (!byReason.has(reason)) byReason.set(reason, []);
+    byReason.get(reason).push(name);
+  }
+  return [...byReason].map(([reason, names]) => t(`import.reject.${reason}`)
+    .replace('{files}', fileNamesPreview(names)).replace('{limit}', fmtBytes(IMPORT_MAX_VIDEO_BYTES)));
+}
+
+function showRejectedFiles(rejected) {
+  for (const text of rejectedFileTexts(rejected)) banner(text, { kind: 'error' });
+}
+
+/**
+ * Sortiert eine Dateiauswahl für beide Importknöpfe. Bei Aufnahmen gehört die
+ * Abspielprobe dazu: eine stumme Datei fiele sonst erst beim Üben auf.
+ * → `{ zips, json, audio, rejected }` (Einträge `{ file, … }`).
+ */
+async function sortImportFiles(files) {
+  const out = { zips: [], json: [], audio: [], rejected: [] };
+  for (const file of files) {
+    if (isJunkPath(file.name)) continue;
+    const info = await identifyFile(file);
+    if (info.kind === 'zip') out.zips.push({ file });
+    else if (info.kind === 'json') out.json.push({ file, pkg: info.pkg });
+    else if (info.kind !== 'audio') out.rejected.push({ name: file.name, reason: info.kind });
+    else if (info.video && file.size > IMPORT_MAX_VIDEO_BYTES) out.rejected.push({ name: file.name, reason: 'videoTooBig' });
+    else {
+      const reason = await whyUnplayable(file, info.ext);
+      if (reason) out.rejected.push({ name: file.name, reason });
+      else out.audio.push({ file, ext: info.ext, name: withAudioExt(file.name, info.ext) });
+    }
+  }
+  return out;
 }
 
 /**
@@ -9170,57 +10553,85 @@ function findExistingTrack(existingSong, track) {
   if (!existingSong) return null;
   const tracks = existingSong.tracks || [];
   if (track.voice === 'OTHER') {
-    return tracks.find((x) => x.voice === 'OTHER' && x.fileName === track.fileName) || null;
+    return tracks.find((x) => x.voice === 'OTHER' && sameFileName(x.fileName, track.fileName)) || null;
   }
   return tracks.find((x) => x.voice === track.voice) || null;
 }
 
 /**
- * Zwei Dateien für dieselbe Stimme (siehe scanFiles, `dupOf`): Liegt in der
- * Bibliothek schon die *zweite* als diese Stimme, tauschen die beiden Rollen.
- * Sonst hielte der erste Abgleich nach dem Update die gespeicherte Spur für
- * ersetzt und schlüge die andere Datei an ihrer Stelle vor.
+ * Liegt eine Datei unter demselben Namen schon als andere Stimme in der
+ * Bibliothek, behält sie diese. Das betrifft zwei Dateien für dieselbe Stimme
+ * (siehe scanFiles, `dupOf`) und Spuren, deren Stimme eine frühere Fassung
+ * anders las. Sonst gälte die gespeicherte Spur als ersetzt, und die Datei
+ * läge danach doppelt da.
  */
-function preferStoredDuplicate(song) {
+function keepStoredVoices(song) {
   if (!song.existing) return;
-  for (const dup of song.tracks.filter((tr) => tr.dupOf)) {
-    const stored = (song.existing.tracks || []).find((x) => x.voice === dup.dupOf);
-    const primary = song.tracks.find((tr) => tr.voice === dup.dupOf);
-    if (!stored || !primary || stored.fileName !== dup.fileName || stored.fileName === primary.fileName) continue;
-    primary.voice = 'OTHER';
-    primary.dupOf = dup.dupOf;
-    primary.label = otherLabel(primary.fileName, song.title);
-    dup.voice = dup.dupOf;
-    dup.label = VOICE_LABEL[dup.voice];
-    delete dup.dupOf;
+  const stored = song.existing.tracks || [];
+  const relabel = (track, voice) => {
+    track.voice = voice;
+    track.label = voice === 'OTHER' ? otherLabel(track.fileName, song.title) : VOICE_LABEL[voice];
+    delete track.dupOf;
+  };
+  const claimed = new Set();   // gespeicherte Spuren, die schon eine Datei haben
+  const fixed = new Set();
+  const claim = (track, match) => {
+    const hit = stored.find((x) => !claimed.has(x) && match(x) && sameFileName(x.fileName, track.fileName));
+    if (!hit) return;
+    claimed.add(hit);
+    fixed.add(track);
+    if (hit.voice !== track.voice) relabel(track, hit.voice);
+  };
+  for (const track of song.tracks) claim(track, (x) => x.voice === track.voice);
+  for (const track of song.tracks) if (!fixed.has(track)) claim(track, () => true);
+  const taken = new Set([...fixed].map((tr) => tr.voice));
+  for (const track of song.tracks) {
+    if (fixed.has(track) || track.voice === 'OTHER' || !taken.has(track.voice)) continue;
+    const { voice } = track;
+    relabel(track, 'OTHER');
+    track.dupOf = voice;
   }
   song.tracks.sort((a, b) => VOICE_ORDER.indexOf(a.voice) - VOICE_ORDER.indexOf(b.voice));
 }
 
+/** Meinen zwei Dateinamen dieselbe Spur („Lied SOP.m4a“ und „Lied Sopran.mp3“)?
+ *  „Sopran 1“ und „Sopran 2“ sind verschieden. */
+function sameRecordingName(a, b) {
+  const read = (name) => {
+    const { voice, rest } = detectVoice(name, '');
+    const tail = tokenizeName(name).join(' ').slice(rest.length);
+    return [voice || '', rest, /\d/.exec(tail)?.[0] || ''].join('|');
+  };
+  return read(String(a || '')) === read(String(b || ''));
+}
+
 /**
  * Status einer Datei gegenüber dem gespeicherten Gegenstück: über den
- * Dropbox-Hash, wenn beide einen haben (Dropbox-Abgleich), sonst wie bisher
- * über die Größe.
+ * Dropbox-Hash, wenn beide einen haben, sonst über die Größe und — kommt die
+ * Datei aus einer ZIP — über deren Prüfsumme. Eine korrigierte MP3 mit fester
+ * Bitrate ist oft auf das Byte so groß wie die alte.
  */
 function remoteFileStatus(stored, entry, size) {
   if (!stored) return 'new';
   if (stored.remoteVersion && entry?.remoteVersion) {
     return stored.remoteVersion === entry.remoteVersion ? 'same' : 'changed';
   }
-  return stored.size === size ? 'same' : 'changed';
+  if (stored.size !== size) return 'changed';
+  if (Number.isInteger(stored.crc32) && Number.isInteger(entry?.crc32) && stored.crc32 !== entry.crc32) return 'changed';
+  return 'same';
 }
 
 /**
- * Nur beim Dropbox-Abgleich: Noten und Liedtext eines vorhandenen Songs, die
- * neu oder geändert sind, als eigene Zeilen der Auswahlmaske (`song.extras`).
- * Unveränderte schreibt runImport() dann nicht noch einmal. Ein Liedtext ohne
- * gespeicherte Version (Song kam per ZIP) gilt als 'unknown': nicht gemeldet,
- * aber mitgeschrieben, wenn der Song ohnehin importiert wird.
+ * Noten und Liedtext eines vorhandenen Songs, die neu oder geändert sind, als
+ * eigene Zeilen der Auswahlmaske (`song.extras`). Unveränderte schreibt
+ * runImport() dann nicht noch einmal. Ein Liedtext, dessen Stand sich nicht
+ * vergleichen lässt, gilt als 'unknown': nicht gemeldet, aber mitgeschrieben,
+ * wenn der Song ohnehin importiert wird.
  */
-function markDropboxExtras(song) {
+function markExtras(song) {
   song.extras = [];
   for (const pdf of song.pdfEntries) {
-    const stored = song.existing ? (song.existing.scores || []).find((sc) => sc.fileName === pdf.name && !sc.own) : null;
+    const stored = song.existing ? (song.existing.scores || []).find((sc) => sameFileName(sc.fileName, pdf.name) && !sc.own) : null;
     pdf.status = song.existing ? remoteFileStatus(stored, pdf, pdf.size) : 'new';
     if (song.existing && pdf.status !== 'same') {
       song.extras.push({ kind: 'score', entry: pdf, status: pdf.status, size: pdf.size, checked: false });
@@ -9228,19 +10639,61 @@ function markDropboxExtras(song) {
   }
   const lyrics = song.lyricsEntry;
   if (lyrics) {
-    if (!song.existing) lyrics.status = 'new';
-    else if (!song.existing.lyricsRemoteVersion || !lyrics.remoteVersion) lyrics.status = song.existing.lyrics ? 'unknown' : 'new';
-    else lyrics.status = song.existing.lyricsRemoteVersion === lyrics.remoteVersion ? 'same' : 'changed';
-    if (song.existing && (lyrics.status === 'new' || lyrics.status === 'changed')) {
+    const ex = song.existing;
+    if (!ex || !ex.lyrics) lyrics.status = 'new';
+    else if (ex.lyricsRemoteVersion && lyrics.remoteVersion) lyrics.status = ex.lyricsRemoteVersion === lyrics.remoteVersion ? 'same' : 'changed';
+    else if (typeof lyrics.content === 'string') lyrics.status = lyrics.content === ex.lyrics ? 'same' : 'changed';
+    else lyrics.status = 'unknown';
+    if (ex && (lyrics.status === 'new' || lyrics.status === 'changed')) {
       song.extras.push({ kind: 'lyrics', entry: lyrics, status: lyrics.status, size: lyrics.size, checked: false });
     }
   }
 }
 
-/** Vergleicht das Scan-Ergebnis mit der Bibliothek und setzt je Spur den Status. */
-async function analyzeAgainstLibrary(songs, { source = null } = {}) {
+/** Vorhandener Song zu einem gescannten: erst der heutige, dann frühere Titel. */
+function findStoredSong(byNorm, song) {
+  return [song.normTitle, ...(song.formerNorms || [])].map((n) => byNorm.get(n)).find(Boolean) || null;
+}
+
+/**
+ * Songs nach Titel, umbenannte auch unter ihren früheren. Führt die Quelle
+ * (`scanned`) daneben schon den heutigen Titel, sind es zwei Songs.
+ */
+function songsByTitle(songs, scanned = new Set()) {
+  const byNorm = new Map(songs.map((s) => [s.normTitle, s]));
+  for (const s of songs) {
+    if (scanned.has(s.normTitle)) continue;
+    for (const alias of s.aliases || []) if (!byNorm.has(alias)) byNorm.set(alias, s);
+  }
+  return byNorm;
+}
+
+/** Für findVoiceFolders(): Liegt unter diesem Titel ein Song mit einer dieser Dateien? */
+function knownSongLookup(library) {
+  const byNorm = songsByTitle(library);
+  return (norm, names) => {
+    const tracks = byNorm.get(norm)?.tracks || [];
+    return names.some((name) => tracks.some((tr) => sameFileName(tr.fileName, name)));
+  };
+}
+
+/** Ordner nur mit Noten/Text (siehe scanFiles) zählen, wenn es den Song schon gibt. */
+function addExtrasForStored({ songs, extrasOnly }, library) {
+  const scanned = new Set(songs.map((s) => s.normTitle));
+  const byNorm = songsByTitle(library, new Set([...scanned, ...extrasOnly.map((s) => s.normTitle)]));
+  for (const song of extrasOnly) {
+    if (!findStoredSong(byNorm, song) || scanned.has(song.normTitle)) continue;
+    scanned.add(song.normTitle);
+    songs.push(song);
+  }
+  songs.sort((a, b) => collator.compare(a.title, b.title));
+}
+
+/** Vergleicht das Scan-Ergebnis mit der Bibliothek und setzt je Spur den Status.
+ *  `source`: die Quelle wie in openPicker(); ihre `kind` steuert Einzelheiten. */
+async function analyzeAgainstLibrary(songs, source = {}) {
   const existing = await DB.metaByType('song');
-  const byNorm = new Map(existing.map((s) => [s.normTitle, s]));
+  const byNorm = songsByTitle(existing, new Set(songs.map((s) => s.normTitle)));
 
   // Zusätzlich nach Kerntitel gruppieren: „Blaue Augen neu" ist ein anderer
   // Song als „Blaue Augen", aber der Nutzer soll sehen, dass eine ähnliche
@@ -9253,27 +10706,80 @@ async function analyzeAgainstLibrary(songs, { source = null } = {}) {
     byCore.get(core).push(s);
   }
 
-  const ignored = new Set(source === 'dropbox' ? settings.dropboxIgnoredSongs || [] : []);
+  const ignored = new Set(source.kind === 'dropbox' ? settings.dropboxIgnoredSongs || [] : []);
 
   for (const song of songs) {
-    song.existing = byNorm.get(song.normTitle) || null;
+    song.existing = findStoredSong(byNorm, song);
     song.similar = song.existing
       ? null
       : (byCore.get(song.core) || []).find((s) => s.normTitle !== song.normTitle) || null;
-    preferStoredDuplicate(song);
-    for (const track of song.tracks) {
-      const found = findExistingTrack(song.existing, track);
-      track.existingTrack = found;
-      track.status = remoteFileStatus(found, track.entry, track.size);
+    keepStoredVoices(song);
+    if (source.kind === 'files') {
+      keepOtherRecordings(song);
+      await addChecksums(song);
     }
-    if (source === 'dropbox') {
+    for (const track of song.tracks) setTrackStatus(song, track);
+    if (source.kind === 'dropbox') {
       // Von Hand gelöscht: weiter wählbar, aber nicht vorausgewählt und
       // beim Start nicht gemeldet (siehe rememberDeletedForSync).
-      song.ignored = !song.existing && ignored.has(song.normTitle);
-      markDropboxExtras(song);
+      song.ignored = !song.existing && [song.normTitle, ...(song.formerNorms || [])].some((n) => ignored.has(n));
+    } else if (song.existing?.lyrics && song.lyricsEntry && song.lyricsEntry.size <= LYRICS_MAX_BYTES) {
+      // Liegt schon auf dem Gerät und ist klein: gleich mit dem Bestand vergleichen.
+      try {
+        const raw = await readTextBlob(await entryBlob(song.lyricsEntry, source));
+        song.lyricsEntry.content = lyricsFromFile(raw, song.lyricsEntry.name).lyrics;
+      } catch { /* bleibt 'unknown'; der Import nennt den Fehler */ }
     }
+    markExtras(song);
   }
   return songs;
+}
+
+/** Lose Dateien haben keine Prüfsumme wie in einer ZIP: berechnen, wo die Größe
+ *  allein „unverändert“ hieße (siehe remoteFileStatus). */
+async function addChecksums(song) {
+  for (const stored of song.existing?.tracks || []) {
+    const sameSize = song.tracks.filter((tr) => tr.size === stored.size);
+    if (!sameSize.length) continue;
+    try {
+      if (!Number.isInteger(stored.crc32)) stored.crc32 = await crc32OfBlob(recordBlob(await DB.fileGet(stored.fileKey)));
+      for (const track of sameSize) track.entry.crc32 ??= await crc32OfBlob(track.entry.blob);
+    } catch (err) { console.warn('[import] Prüfsumme', err); }
+  }
+}
+
+function setTrackStatus(song, track) {
+  track.existingTrack = findExistingTrack(song.existing, track);
+  track.status = remoteFileStatus(track.existingTrack, track.entry, track.size);
+}
+
+/**
+ * Lose Dateien: Eine anders benannte Aufnahme („Neue Aufnahme 12“) kommt als
+ * weitere Spur dazu, statt die vorhandene Stimme zu ersetzen. Wer ersetzen
+ * will, wählt in der Maske die Stimme (setTrackVoice).
+ */
+function keepOtherRecordings(song) {
+  for (const track of song.tracks) {
+    const stored = findExistingTrack(song.existing, track);
+    if (!stored || track.voice === 'OTHER' || sameRecordingName(stored.fileName, track.fileName)) continue;
+    track.kept = trackName(stored);
+    track.voice = 'OTHER';
+    track.label = otherLabel(track.fileName, song.title);
+  }
+}
+
+/** Stimme einer losen Datei von Hand setzen; wer sie bisher hatte, wird „Sonstige“. */
+function setTrackVoice(song, track, voice) {
+  for (const other of song.tracks) {
+    if (other === track || voice === 'OTHER' || other.voice !== voice) continue;
+    other.voice = 'OTHER';
+    other.label = otherLabel(other.fileName, song.title);
+    setTrackStatus(song, other);
+  }
+  track.voice = voice;
+  track.label = voice === 'OTHER' ? otherLabel(track.fileName, song.title) : VOICE_LABEL[voice];
+  setTrackStatus(song, track);
+  track.checked = track.status !== 'same';
 }
 
 /**
@@ -9302,7 +10808,7 @@ function applyPreset(preset) {
       continue;
     }
     // Neue bzw. geänderte Noten und Liedtexte eines vorhandenen Songs
-    // (Dropbox-Abgleich) liegen schon auf dem Gerät — wie geänderte Spuren
+    // liegen schon auf dem Gerät — wie geänderte Spuren
     // immer zum Aktualisieren vorgeschlagen.
     for (const x of song.extras || []) x.checked = true;
     // Von Hand gelöschter Song (Dropbox-Abgleich): bleibt wählbar, kommt aber
@@ -9313,7 +10819,8 @@ function applyPreset(preset) {
     }
     for (const track of song.tracks) {
       let inScope;
-      if (preset === 'all') inScope = true;
+      // Ohne eigene Stimme und ohne Gesamtspur bliebe der Song leer.
+      if (preset === 'all' || (!settings.myVoices.length && !song.existing && !song.tracks.some((x) => x.voice === 'FULL'))) inScope = true;
       else if (preset === 'full') inScope = track.voice === 'FULL';
       else inScope = track.voice === 'FULL' || settings.myVoices.includes(track.voice);
 
@@ -9474,7 +10981,9 @@ function renderSheetSong(song) {
   {
     const box = el('div', { class: 'pick-song' });
 
-    // Spuren und — nur beim Dropbox-Abgleich — Noten/Liedtext-Zeilen.
+    // Lose Dateien: die Stimme ist oft geraten, deshalb hier wählbar.
+    const pickVoice = pick.source.kind === 'files';
+    // Spuren und neue oder geänderte Noten/Liedtexte.
     const items = [...song.tracks, ...(song.extras || [])];
     const songBox = el('input', { type: 'checkbox' });
     songBox.checked = items.some((t) => t.checked);
@@ -9482,7 +10991,7 @@ function renderSheetSong(song) {
       : items.some((t) => !t.checked) && items.some((t) => t.checked);
     songBox.setAttribute('aria-label', t('import.allTracksAria').replace('{song}', song.title));
 
-    const tracksHost = el('div', { class: 'pick-tracks', hidden: true });
+    const tracksHost = el('div', { class: 'pick-tracks', hidden: !pickVoice });
 
     const refreshSongBox = () => {
       const on  = items.filter((t) => t.checked).length;
@@ -9513,9 +11022,23 @@ function renderSheetSong(song) {
       const row = el('label', { class: 'pick-track' }, cb, info,
         el('span', { class: 'size', text: fmtBytes(track.size) }));
       tracksHost.append(row);
+      if (pickVoice) {
+        const select = el('select', { class: 'pick-voice', 'aria-label': t('import.voiceAria').replace('{file}', track.fileName) },
+          VOICE_ORDER.map((v) => el('option', { value: v, text: voiceName(v) })));
+        select.value = track.voice;
+        select.addEventListener('change', () => {
+          setTrackVoice(song, track, select.value);
+          const index = song.tracks.indexOf(track);
+          renderSheetList();
+          updateSheetSummary();
+          $$('.pick-voice', sheetBody)[index]?.focus();
+        });
+        tracksHost.append(el('label', { class: 'pick-voice-row' },
+          el('span', { class: 'small muted', text: t('rec.voiceLabel') }), select));
+      }
     }
 
-    // --- Noten und Liedtext (nur Dropbox-Abgleich, siehe markDropboxExtras)
+    // --- Noten und Liedtext (siehe markExtras)
     for (const extra of song.extras || []) {
       const name = extra.kind === 'score'
         ? `${t('import.extraScore')}: ${extra.entry.name}`
@@ -9553,8 +11076,7 @@ function renderSheetSong(song) {
     if (song.pdfEntries.length) extras.push(t('import.extraScore'));
 
     const meta = [
-      tPlural(song.tracks.length, 'count.trackOne', 'count.trackMany'),
-      fmtBytes(totalBytes),
+      ...(song.tracks.length ? [tPlural(song.tracks.length, 'count.trackOne', 'count.trackMany'), fmtBytes(totalBytes)] : []),
       ...(song.collections.length ? [song.collections.join(', ')] : []),
       ...extras,
     ].join(' · ');
@@ -9608,7 +11130,7 @@ function renderSheetSong(song) {
     const toggle = el('button', {
       class: 'disclose',
       type: 'button',
-      'aria-expanded': 'false',
+      'aria-expanded': pickVoice ? 'true' : 'false',
       'aria-label': t('import.showTracksAria').replace('{song}', song.title),
     }, iconChevron());
 
@@ -9624,7 +11146,37 @@ function renderSheetSong(song) {
   }
 }
 
+/** Zustand des laufenden Imports, null sonst. `cancelled` beendet ihn nach
+ *  der aktuellen Datei, mit Bericht über das Geschriebene. */
+let importRun = null;
+
+/** ✕, Esc und Zurück: schließen — oder, während geschrieben wird, abbrechen. */
+async function leaveSheet() {
+  const run = importRun;
+  if (!run) { closeSheet(); return; }
+  if (run.cancelled || run.asking) return;
+  run.asking = true;
+  const ok = await confirmDialog({
+    title: t('import.cancelTitle'),
+    text: t('import.cancelText'),
+    okLabel: t('import.cancelOk'),
+    cancelLabel: t('import.cancelKeep'),
+  });
+  run.asking = false;
+  if (ok && importRun === run) {
+    run.cancelled = true;
+    sheetPlan.textContent = t('import.cancelling');
+  }
+}
+
+/** Während des Schreibens steht die Auswahl fest. */
+function lockSheet(locked) {
+  sheetBody.inert = locked;
+  $('#sheet-presets').inert = locked;
+}
+
 function closeSheet() {
+  lockSheet(false);
   sheet.hidden = true;
   closeModal(sheet);
   pick = null;
@@ -9633,7 +11185,8 @@ function closeSheet() {
 }
 
 /** Öffnet die Auswahlmaske für ein analysiertes Ergebnis. */
-async function openPicker({ songs, notes, skipped, source, foundFiles, foundBytes }) {
+async function openPicker({ songs, notes, skipped, source }) {
+  const found = songs.flatMap((s) => [...s.tracks, ...(s.extras || [])]);
   const groups = groupDuplicates(songs);
   const chosenVersion = new Map();
   for (const g of groups) {
@@ -9654,7 +11207,7 @@ async function openPicker({ songs, notes, skipped, source, foundFiles, foundByte
 
   sheetFound.textContent =
     t('import.foundSummary').replace('{songs}', tPlural(songs.length, 'common.songOne', 'common.songMany'))
-    .replace('{files}', tPlural(foundFiles, 'common.fileOne', 'common.fileMany')).replace('{size}', fmtBytes(foundBytes));
+    .replace('{files}', tPlural(found.length, 'common.fileOne', 'common.fileMany')).replace('{size}', fmtBytes(found.reduce((n, x) => n + (x.size || 0), 0)));
 
   // Ohne eigene Stimme ergibt „Meine Stimmen" keinen Sinn.
   if (!settings.myVoices.length && pick.preset === 'mine') pick.preset = 'full';
@@ -9667,7 +11220,7 @@ async function openPicker({ songs, notes, skipped, source, foundFiles, foundByte
   renderSheetList();
   updateSheetSummary();
   sheet.hidden = false;
-  openModal(sheet, { onEscape: () => closeSheet() });
+  openModal(sheet, { onEscape: () => leaveSheet() });
   sheetBody.scrollTop = 0;
 }
 
@@ -9779,6 +11332,7 @@ const LARGE_IMPORT_BYTES = 1024 * 1024 * 1024;
 const IMPORT_MAX_ENTRIES     = 20000;             // ein Chorarchiv liegt bei einigen hundert
 const IMPORT_MAX_ENTRY_BYTES = 512 * 1024 * 1024; // je Datei, unkomprimiert
 const LYRICS_MAX_BYTES = 1024 * 1024; // Liedtext-Datei im Archiv (echte Texte haben wenige KB)
+const IMPORT_MAX_VIDEO_BYTES = 200 * 1024 * 1024; // Probenvideo: gebraucht wird nur der Ton
 const IMPORT_MAX_TOTAL_BYTES = 16 * 1024 * 1024 * 1024; // über alle Dateien
 const IMPORT_MAX_PATH_LENGTH = 512;               // Zeichen je Pfad/Dateiname
 const IMPORT_MAX_SONGS  = 5000;  // Obergrenze für runImport(), unabhängig von der Quelle (ZIP/Ordner)
@@ -9814,6 +11368,36 @@ function zipFailureText(err) {
   return t(`zip.${kind}`).replace('{size}', fmtBytes(size)).replace('{limit}', fmtBytes(limit));
 }
 
+/**
+ * Scan mit Blick in die Bibliothek (siehe scanFiles). `former`: frühere Titel
+ * zu `title`; `ask`: bei losen Aufnahmen mehrerer Lieder nachfragen.
+ */
+async function scanForImport(files, title, { former = [], ask = false } = {}) {
+  const library = await DB.metaByType('song');
+  const known = knownSongLookup(library);
+  let splitFolder = null;
+  const loose = ask ? looseSongTitles(files, title) : null;
+  // Liegt der Ordner schon als ein Song auf dem Gerät, bleibt er einer.
+  if (loose && ![loose.base, ...former].some((norm) => known(norm, loose.names))) {
+    const split = await confirmDialog({
+      title: t('import.splitTitle'),
+      text: t('import.splitText').replace('{n}', String(loose.titles.length)).replace('{titles}', fileNamesPreview(loose.titles)),
+      okLabel: t('import.splitOk'),
+      cancelLabel: t('import.splitOne'),
+    });
+    if (split) splitFolder = loose.folder;
+  }
+  const scan = scanFiles(files, title, { former, splitFolder, known });
+  addExtrasForStored(scan, library);
+  return scan;
+}
+
+/** Endungen der Dateien, aus denen kein Song wurde — für die Meldung dazu. */
+function foundExtsText(files) {
+  const exts = [...new Set(files.map((f) => fileExt(f.path)).filter(Boolean))].sort();
+  return exts.length ? ` ${t('import.foundExts').replace('{exts}', fileNamesPreview(exts.map((x) => `.${x}`), 6))}` : '';
+}
+
 async function startZipImport(file) {
   dlog('import:zip:begin', { bytes: file.size });
   const bigWithoutWakeLock = file.size > LARGE_IMPORT_BYTES && !('wakeLock' in navigator);
@@ -9841,21 +11425,19 @@ async function startZipImport(file) {
       else skipped.push({ path: e.path, reason: t('import.skipUnknownCompression') });
     }
 
-    const zipTitle = cleanFolderTitle(file.name.replace(/\.zip$/i, ''));
-    const { songs, notes } = scanFiles(usable, zipTitle);
+    const { title, former } = zipSongTitle(file.name);
     close();
+    const { songs, notes } = await scanForImport(usable, title, { former, ask: true });
 
     if (!songs.length) {
-      banner(t('import.noSongsInZip'), { kind: 'error' });
+      banner(t('import.noSongsInZip') + foundExtsText(usable), { kind: 'error' });
       return;
     }
 
     await ensureMyVoice();
-    await analyzeAgainstLibrary(songs);
-
-    const foundFiles = songs.reduce((n, s) => n + s.tracks.length, 0);
-    const foundBytes = songs.reduce((n, s) => n + s.tracks.reduce((m, t) => m + t.size, 0), 0);
-    await openPicker({ songs, notes, skipped, source: { kind: 'zip', file, inflateBudget: { used: 0 } }, foundFiles, foundBytes });
+    const source = { kind: 'zip', file, inflateBudget: { used: 0 } };
+    await analyzeAgainstLibrary(songs, source);
+    await openPicker({ songs, notes, skipped, source });
   } catch (err) {
     close();
     bannerError(zipFailureText(err), 'IMPORT-ZIP', err);
@@ -9940,20 +11522,17 @@ async function startFolderImport(fileList) {
 
     // Der oberste Ordner des Auswahldialogs entspricht dem ZIP-Wurzelnamen.
     const rootName = (fileList[0]?.webkitRelativePath || '').split('/')[0] || 'Import';
-    const { songs, notes } = scanFiles(items, cleanFolderTitle(rootName));
     close();
+    const { songs, notes } = await scanForImport(items, cleanFolderTitle(rootName), { ask: true });
 
     if (!songs.length) {
-      banner(t('import.noSongsInFolder'), { kind: 'error' });
+      banner(t('import.noSongsInFolder') + foundExtsText(items), { kind: 'error' });
       return;
     }
 
     await ensureMyVoice();
-    await analyzeAgainstLibrary(songs);
-
-    const foundFiles = songs.reduce((n, s) => n + s.tracks.length, 0);
-    const foundBytes = songs.reduce((n, s) => n + s.tracks.reduce((m, t) => m + t.size, 0), 0);
-    await openPicker({ songs, notes, skipped: [], source: { kind: 'folder' }, foundFiles, foundBytes });
+    await analyzeAgainstLibrary(songs, { kind: 'folder' });
+    await openPicker({ songs, notes, skipped: [], source: { kind: 'folder' } });
   } catch (err) {
     close();
     bannerError(t('import.folderReadFailed'), 'IMPORT-FOLDER', err);
@@ -9961,28 +11540,6 @@ async function startFolderImport(fileList) {
 }
 
 /* ---------- „Dateien auswählen": ZIP, Song-Pakete oder lose Audiodateien ---------- */
-
-const ZIP_FILE_RE = /\.zip$/i;
-const JSON_FILE_RE = /\.json$/i;
-
-/**
- * Sortiert eine Auswahl aus „Dateien auswählen" nach Art — über die Endung,
- * ohne Endung über den MIME-Typ. Reine Funktion (Objekte mit `name`/`type`).
- * → `{ zips, packages, audio, unknown }`, je in der Reihenfolge der Auswahl.
- */
-function classifyImportFiles(files) {
-  const out = { zips: [], packages: [], audio: [], unknown: [] };
-  for (const f of files) {
-    const name = String(f?.name || '');
-    const type = String(f?.type || '').toLowerCase();
-    const hasExt = /\.[^./]+$/.test(name);
-    if (ZIP_FILE_RE.test(name) || (!hasExt && /zip/.test(type))) out.zips.push(f);
-    else if (JSON_FILE_RE.test(name) || (!hasExt && type === 'application/json')) out.packages.push(f);
-    else if (AUDIO_RE.test(name) || (!hasExt && type.startsWith('audio/'))) out.audio.push(f);
-    else out.unknown.push(f);
-  }
-  return out;
-}
 
 /** Kurze Dateiliste für Meldungen: die ersten `max` Namen, dann „und N weitere". */
 function fileNamesPreview(names, max = 4) {
@@ -10034,24 +11591,30 @@ function suggestSongTitleFromFiles(fileNames) {
 }
 
 /**
- * „Dateien auswählen" in der Import-Ansicht: sortiert selbst. Genau eine ZIP
- * → ZIP-Import; .json → Song-Paket je Datei; Audiodateien → ein Song aus
- * losen Dateien. ZIP zusammen mit anderem (oder mehrere ZIPs) wird nicht
- * geraten, sondern abgelehnt; Unbekanntes wird genannt und übersprungen.
+ * „Dateien auswählen" in der Import-Ansicht: sortiert selbst nach dem Inhalt
+ * (sortImportFiles). Genau eine ZIP → ZIP-Import; .json → das passende
+ * Einspielen; Audiodateien → ein Song aus losen Dateien. ZIP zusammen mit
+ * anderem (oder mehrere ZIPs) wird nicht geraten, sondern abgelehnt; alles
+ * andere wird mit Grund genannt.
  */
 async function startFilesImport(files) {
-  const { zips, packages, audio, unknown } = classifyImportFiles(files);
-  dlog('import:files', { zips: zips.length, packages: packages.length, audio: audio.length, unknown: unknown.length });
+  const { zips, json, audio, rejected } = await sortImportFiles(files);
+  dlog('import:files', { zips: zips.length, packages: json.length, audio: audio.length, unknown: rejected.length });
   if (zips.length > 1) { banner(t('import.multipleZips'), { kind: 'error' }); return; }
-  if (zips.length && (packages.length || audio.length)) { banner(t('import.zipNotAlone'), { kind: 'error' }); return; }
-  if (unknown.length) {
-    const usable = zips.length + packages.length + audio.length;
-    banner(t('import.unknownFiles').replace('{files}', fileNamesPreview(unknown.map((f) => f.name))),
-      usable ? { kind: 'info', timeout: 12000 } : { kind: 'error' });
-  }
-  if (zips.length) { await startZipImport(zips[0]); return; }
-  for (const file of packages) await importSongPackage(file);
+  if (zips.length && (json.length || audio.length)) { banner(t('import.zipNotAlone'), { kind: 'error' }); return; }
+  showRejectedFiles(rejected);
+  if (zips.length) { await startZipImport(zips[0].file); return; }
+  for (const { file, pkg } of json) await importPackageFile(file, pkg, importSongPackage);
   if (audio.length) await startLooseAudioImport(audio);
+}
+
+/** Paketdatei an die passende Stelle geben, egal über welchen Knopf sie kam.
+ *  Jede davon fragt selbst nach, bevor sie etwas schreibt. */
+async function importPackageFile(file, pkg, fallback) {
+  if (pkg === 'backup') await restoreBackupFile(file);
+  else if (pkg === 'recChain') await importRecChainPackage(file);
+  else if (pkg === 'song') await importSongPackage(file);
+  else await fallback(file);
 }
 
 /**
@@ -10061,31 +11624,34 @@ async function startFilesImport(files) {
  * scanFiles() — wie bei einem ZIP mit losen Dateien. So kann auch ein „/" im
  * Titel keinen Sammelordner vortäuschen. Gibt es den Song schon (auch als
  * Platzhalter), ergänzt bzw. ersetzt die Auswahlmaske wie gewohnt.
+ * @param {Array<{ file: File, name: string }>} audio  aus sortImportFiles()
  */
-async function startLooseAudioImport(files) {
-  files = files.filter((f) => !isJunkPath(f.name));
-  if (!files.length) { banner(t('import.noSongsInFiles'), { kind: 'error' }); return; }
-  const names = files.map((f) => f.name);
-  const title = await promptDialog({
+async function startLooseAudioImport(audio) {
+  const names = audio.map((a) => a.name);
+  const entered = await promptDialog({
     title: t('import.looseTitle'),
     text: t('import.looseText').replace('{files}', fileNamesPreview(names)),
     value: suggestSongTitleFromFiles(names),
     placeholder: t('songs.titlePlaceholder'),
     okLabel: t('common.next'),
   });
-  if (!title || !title.trim()) return;
-  const items = files.map((f) => ({ path: f.name, size: f.size, blob: f }));
+  const title = entered?.trim().replace(/\s+/g, ' ');
+  if (!title) return;
+  // Inhalt und Abspielbarkeit sind geprüft (sortImportFiles).
+  const items = audio.map(({ file, name }) => ({ path: name.replace(/\//g, ' '), size: file.size, blob: file, audio: true }));
   const selectionError = validateImportSelection(items);
   if (selectionError) { banner(selectionError, { kind: 'error' }); return; }
   dlog('import:loose:begin', { files: items.length });
   try {
-    const { songs, notes } = scanFiles(items, title.trim().replace(/\s+/g, ' '));
+    const { songs, notes } = scanFiles(items, title);
     if (!songs.length) { banner(t('import.noSongsInFiles'), { kind: 'error' }); return; }
     await ensureMyVoice();
-    await analyzeAgainstLibrary(songs);
-    const foundFiles = songs.reduce((n, s) => n + s.tracks.length, 0);
-    const foundBytes = songs.reduce((n, s) => n + s.tracks.reduce((m, tr) => m + tr.size, 0), 0);
-    await openPicker({ songs, notes, skipped: [], source: { kind: 'files' }, foundFiles, foundBytes });
+    const source = { kind: 'files' };
+    await analyzeAgainstLibrary(songs, source);
+    for (const track of songs.flatMap((s) => s.tracks)) {
+      if (track.kept) notes.push(t('import.noteKept').replace('{file}', track.fileName).replaceAll('{voice}', track.kept));
+    }
+    await openPicker({ songs, notes, skipped: [], source });
   } catch (err) {
     bannerError(t('import.folderReadFailed'), 'IMPORT-FILES', err);
   }
@@ -10122,7 +11688,7 @@ const IMPORT_BATCH_FILES = 24;
  * Abbruch mitten im Import kann so keine Dateien zurücklassen, auf die kein
  * Song mehr zeigt (die hätte danach niemand je wieder gefunden oder gelöscht).
  */
-async function flushImportBatch(batch) {
+async function flushImportBatch(batch, report) {
   if (!batch.files.length && !batch.songs.size && !batch.obsolete.length) return;
   const files = batch.files;
   const songs = [...batch.songs];
@@ -10145,6 +11711,11 @@ async function flushImportBatch(batch) {
     if (err && typeof err === 'object') err.importFlush = true;
     throw err;
   }
+  // Gezählt wird erst, was wirklich in der Datenbank steht.
+  for (const song of songs) report.written.set(song.key, song.normTitle);
+  for (const item of batch.items) report.done.add(item);
+  report.tracksAdded += batch.added;
+  report.tracksReplaced += batch.replaced;
   // Erst nach erfolgreichem Commit leeren: schlägt tx() fehl (nicht nur bei
   // vollem Speicher — z.B. auch AbortError/UnknownError einer wackligen
   // Verbindung), greift runImport()s Rettungsversuch „flushImportBatch(batch)
@@ -10152,21 +11723,34 @@ async function flushImportBatch(batch) {
   batch.files = [];
   batch.songs = new Set();
   batch.obsolete = [];
-  batch.bytes = 0;
+  batch.items = [];
+  batch.bytes = batch.added = batch.replaced = 0;
   dlog('import:batch:flush', { files: files.length, bytes, ms: Math.round(performance.now() - start) });
   dropSongCache();
+}
+
+/** Was nach einem Import noch aussteht — für die Zahl am Abgleich-Knopf. */
+function remainingSongs(songs, done) {
+  return songs.map((song) => {
+    if (![...song.tracks, ...(song.extras || [])].some((x) => done.has(x))) return song;
+    const open = (list) => (list || []).filter((x) => !done.has(x));
+    return { ...song, existing: song.existing || {}, tracks: open(song.tracks), extras: open(song.extras) };
+  });
 }
 
 /**
  * Schreibt die Auswahl in die Datenbank.
  *
- * Bricht der Vorgang ab (z.B. Speicher voll), bleibt alles bereits
+ * Bricht der Vorgang ab (z.B. Speicher voll oder ✕), bleibt alles bereits
  * Geschriebene erhalten und bleibt in sich stimmig.
  */
 async function runImport() {
+  if (importRun || !pick) return;
+  // Eigene Verweise: `pick` gehört der Maske, der Import läuft über sie hinaus.
+  const { songs: scannedSongs, source, skipped: scanSkipped, notes: scanNotes } = pick;
   // Ein Song zählt auch dann als gewählt, wenn nur seine Noten oder sein
-  // Liedtext angehakt sind (Dropbox-Abgleich, siehe markDropboxExtras).
-  const chosenSongs = pick.songs.filter((s) => s.tracks.some((t) => t.checked) || (s.extras || []).some((x) => x.checked));
+  // Liedtext angehakt sind (siehe markExtras).
+  const chosenSongs = scannedSongs.filter((s) => s.tracks.some((t) => t.checked) || (s.extras || []).some((x) => x.checked));
   const chosenTracks = chosenSongs.flatMap((s) => s.tracks.filter((t) => t.checked));
   const totalFiles = chosenTracks.length;
   const totalBytes = chosenTracks.reduce((n, t) => n + (t.size || 0), 0) || 1;
@@ -10182,6 +11766,9 @@ async function runImport() {
     return;
   }
   normalizationImportActive = true;
+  const run = { cancelled: false, asking: false };
+  importRun = run;
+  lockSheet(true);
 
   sheetImport.disabled = true;
   sheetProgress.hidden = false;
@@ -10203,13 +11790,34 @@ async function runImport() {
 
   const report = {
     songsImported: 0, tracksAdded: 0, tracksReplaced: 0,
-    unchanged: 0, failed: [], notes: pick.notes.slice(),
-    quotaHit: false, at: new Date(),
+    unchanged: selectionStats().unchanged, failed: [], notes: scanNotes.slice(),
+    quotaHit: false, cancelled: false, at: new Date(),
+    written: new Map(),   // Schlüssel → normTitle der geschriebenen Songs
+    done: new Set(),      // geschriebene Spuren, Noten und Texte der Auswahl
   };
-  for (const s of pick.skipped) report.failed.push(`${s.path} (${s.reason})`);
+  for (const s of scanSkipped) report.failed.push(`${s.path} (${s.reason})`);
 
-  const existingLoops = await DB.metaByType('loop');
-  const batch = { files: [], songs: new Set(), obsolete: [], bytes: 0 };
+  const existingLoops = await DB.metaByType('loop').catch(() => []);
+  const batch = { files: [], songs: new Set(), obsolete: [], items: [], bytes: 0, added: 0, replaced: 0 };
+  const flush = () => flushImportBatch(batch, report);
+  const flushIfFull = async () => {
+    if (batch.bytes >= IMPORT_BATCH_BYTES || batch.files.length >= IMPORT_BATCH_FILES) await flush();
+  };
+
+  // Abspielprobe: je Format und Codec einmal, solange alles spielt. Lose
+  // Dateien sind schon geprüft (sortImportFiles).
+  const unplayable = [];
+  const playsHere = new Set();
+  const checkPlayable = async (blob, fileName) => {
+    const ext = fileExt(fileName);
+    const mp4 = AUDIO_MIME[ext] === 'audio/mp4';
+    const codec = mp4 ? (await inspectNormalizationMetadata(blob).catch(() => null))?.codec || '' : '';
+    if (playsHere.has(`${ext}|${codec}`)) return true;
+    const reason = await whyUnplayable(blob, ext);
+    if (reason) { unplayable.push({ name: fileName, reason }); return false; }
+    playsHere.add(`${ext}|${codec}`);
+    return true;
+  };
   let done = 0;
   let doneBytes = 0;
   const startedAt = Date.now();
@@ -10230,14 +11838,14 @@ async function runImport() {
     }
     sheetSummary.textContent = t('import.sheetProgress')
       .replace('{done}', done).replace('{total}', totalFiles).replace('{rest}', rest);
-    sheetPlan.textContent = label || '';
+    sheetPlan.textContent = run.cancelled ? t('import.cancelling') : label || '';
   };
   showProgress('');
 
   // Die Lage der Nutzdaten im Archiv vorab und nebenläufig klären, damit das
   // Auspacken später nicht bei jeder Datei einzeln darauf wartet.
-  if (pick.source.kind === 'zip') {
-    await zipPrefetchStarts(pick.source.file, chosenTracks.map((t) => t.entry))
+  if (source.kind === 'zip') {
+    await zipPrefetchStarts(source.file, chosenTracks.map((t) => t.entry))
       .catch(() => { /* Fehler tauchen beim Auspacken wieder auf */ });
   }
 
@@ -10245,25 +11853,36 @@ async function runImport() {
   // ähnlich betitelten Songs sollen erst umgehängt werden, wenn der Import
   // wirklich fertig geschrieben ist (siehe attachSimilarSongData unten).
   const attachRequests = [];
-  // Für die Merkliste gelöschter Songs (Dropbox-Abgleich): wer einen Song
-  // wieder importiert, will ihn zurück.
-  const importedNormTitles = [];
 
   try {
     for (const scan of chosenSongs) {
+      if (run.cancelled) break;
       // Den vorhandenen Song frisch lesen statt den Stand vom Öffnen der
       // Auswahlmaske zu nehmen: zwischenzeitliche Änderungen (Normalisierung,
       // Dauer, Umbenennen/Löschen in einem anderen Tab) würden sonst mit dem
       // alten Schnappschuss überschrieben (LOG-11). Wurde der Song inzwischen
       // gelöscht, wird er — wie gewählt — neu angelegt.
-      const existing = scan.existing
-        ? await DB.metaGet(scan.existing.key).catch(() => scan.existing)
-        : null;
+      // Auch ohne Fund vom Öffnen der Maske nachsehen: ein zweites Fenster kann
+      // denselben Song inzwischen angelegt haben. Schlägt das Lesen fehl, wird
+      // nichts geschrieben — sonst ersetzte ein leerer Song den vorhandenen.
+      // Was noch nicht geschrieben ist, geht vor: Zwei Ordner können über einen
+      // früheren Titel zum selben Song gehören.
+      const current = async (key) => [...batch.songs].filter((s) => s.key === key).pop() || await DB.metaGet(key);
+      let existing;
+      let newId;
+      try {
+        existing = (scan.existing && await current(scan.existing.key)) || null;
+        if (!existing) ({ id: newId, song: existing } = await songSlot(scan.normTitle, current));
+      } catch (err) {
+        console.error('[import] Song lesen', err);
+        report.failed.push(t('import.failedUnreadable').replace('{file}', scan.title));
+        continue;
+      }
       // Vorhandenen Song erweitern statt einen zweiten anzulegen (4.6).
       const song = existing ? { ...existing, tracks: [...(existing.tracks || [])] } : {
-        key: `song:${hashId(scan.normTitle)}`,
+        key: `song:${newId}`,
         type: 'song',
-        id: hashId(scan.normTitle),
+        id: newId,
         title: scan.title,
         normTitle: scan.normTitle,
         collections: [],
@@ -10293,23 +11912,27 @@ async function runImport() {
 
       for (const track of scan.tracks) {
         if (!track.checked) continue;
+        if (run.cancelled) break;
         showProgress(track.fileName);
         try {
-          const blob = await entryBlob(track.entry);
+          const blob = await entryBlob(track.entry, source);
           // Endung und Ordnerposition sagen nichts über den tatsächlichen
           // Inhalt — eine beliebig umbenannte Datei soll nicht ungeprüft an
           // den Browser-Audio-Decoder weitergereicht werden (Signaturprüfung,
           // siehe validateImportedMediaBlob()). Die Datei wird übersprungen,
           // der restliche Import läuft weiter, genau wie bei jedem anderen
           // Lesefehler hier.
-          if (!(await validateImportedMediaBlob(blob, 'audio'))) {
+          if (!track.entry.audio && !(await validateImportedMediaBlob(blob, 'audio'))) {
             report.failed.push(t('import.failedNotAudio').replace('{file}', track.fileName));
+          } else if (!track.entry.audio && !(await checkPlayable(blob, track.fileName))) {
+            report.failed.push(t('import.failedUnplayable').replace('{file}', track.fileName));
           } else {
             const fileKey = newFileKey();
             batch.files.push(await fileRecord(fileKey, blob, track.fileName));
             songGotContent = true;
             batch.bytes += blob.size;
             batch.songs.add(song);
+            batch.items.push(track);
 
             const record = {
               voice: track.voice,
@@ -10326,6 +11949,7 @@ async function runImport() {
               record.remotePath = track.entry.remotePath;
               record.remoteVersion = track.entry.remoteVersion;
             }
+            if (Number.isInteger(track.entry.crc32)) record.crc32 = track.entry.crc32;
 
             // Gegen die laufend mitgeführte Arbeitskopie prüfen, nicht gegen
             // das unveränderliche scan.existing: enthält dieser Ordner zwei
@@ -10343,18 +11967,18 @@ async function runImport() {
               }
               const idx = song.tracks.findIndex((x) =>
                 track.voice === 'OTHER'
-                  ? x.voice === 'OTHER' && x.fileName === track.fileName
+                  ? x.voice === 'OTHER' && sameFileName(x.fileName, track.fileName)
                   : x.voice === track.voice);
               if (idx >= 0) song.tracks[idx] = record; else song.tracks.push(record);
-              report.tracksReplaced++;
+              batch.replaced++;
             } else {
               song.tracks.push(record);
-              report.tracksAdded++;
+              batch.added++;
             }
 
             if (batch.bytes >= IMPORT_BATCH_BYTES || batch.files.length >= IMPORT_BATCH_FILES) {
               song.tracks.sort((a, b) => VOICE_ORDER.indexOf(a.voice) - VOICE_ORDER.indexOf(b.voice));
-              await flushImportBatch(batch);
+              await flush();
             }
           }
         } catch (err) {
@@ -10368,11 +11992,12 @@ async function runImport() {
         showProgress(track.fileName);
       }
 
-      // Dropbox-Abgleich: Noten und Liedtext eines vorhandenen Songs nur, wenn
-      // sie neu/geändert und angehakt sind; unveränderte nicht neu schreiben.
-      // ZIP/Ordner (ohne `status`) wie bisher immer.
-      const extraWanted = (entry) => !scan.existing || !entry.status || entry.status === 'unknown'
-        || (scan.extras || []).some((x) => x.entry === entry && x.checked);
+      // Abgebrochen: Angefangenes behalten, aber nichts Neues mehr lesen.
+      // Noten und Liedtext eines vorhandenen Songs nur, wenn sie neu/geändert
+      // und angehakt sind; unveränderte nicht neu schreiben.
+      const extraWanted = (entry) => !run.cancelled && (!scan.existing || entry.status === 'unknown'
+        || (scan.extras || []).some((x) => x.entry === entry && x.checked));
+      const extraItem = (entry) => (scan.extras || []).find((x) => x.entry === entry) || entry;
 
       // Liedtext: ein neuer im Archiv ersetzt den alten (Texte werden nachgepflegt).
       if (scan.lyricsEntry && !extraWanted(scan.lyricsEntry)) {
@@ -10384,13 +12009,13 @@ async function runImport() {
         report.failed.push(t('import.failedTextTooLarge').replace('{file}', scan.lyricsEntry.name));
       } else if (scan.lyricsEntry) {
         try {
-          const raw = await readTextBlob(await entryBlob(scan.lyricsEntry));
-          const { artist, text } = splitLyricsHeader(raw);
-          // Gespeichert wird immer im Liedtext-Format: eine .txt ist reiner
-          // Text und wird maskiert („5 * 3“, „1. Strophe“ bleiben so stehen).
-          const lyrics = mdTrimTrailingLines(text);
-          song.lyrics = /\.md$/i.test(scan.lyricsEntry.name) ? lyrics : escapeMarkdown(lyrics);
+          const blob = await entryBlob(scan.lyricsEntry, source);
+          // Umbenannte PDF- oder Word-Dateien ergäben Zeichensalat.
+          if (blob.size && sniffFile(await readBlobHead(blob, FILE_HEAD_BYTES))?.kind !== 'text') throw new Error('kein Text');
+          const { artist, lyrics } = lyricsFromFile(await readTextBlob(blob), scan.lyricsEntry.name);
+          song.lyrics = lyrics;
           songGotContent = true;
+          batch.items.push(extraItem(scan.lyricsEntry));
           if (artist) song.artist = artist;
           if (scan.lyricsEntry.remoteVersion) song.lyricsRemoteVersion = scan.lyricsEntry.remoteVersion;
           else delete song.lyricsRemoteVersion;
@@ -10404,7 +12029,7 @@ async function runImport() {
       for (const pdf of scan.pdfEntries) {
         if (!extraWanted(pdf)) continue;
         try {
-          const blob = await entryBlob(pdf);
+          const blob = await entryBlob(pdf, source);
           // Dieselbe Signaturprüfung wie bei Audiodateien, hier gegen die
           // PDF-Kennung — bevor die Datei später als „application/pdf" in
           // ein iframe/einen neuen Tab wandert (siehe loadScorePreviews()).
@@ -10416,7 +12041,7 @@ async function runImport() {
             // werden. Ein Lesefehler lässt damit das alte Notenblatt intakt.
             const fileRec = await fileRecord(fileKey, blob, pdf.name);
             // Eigene PDFs (own) ersetzt ein Import nie, auch bei gleichem Namen.
-            const existing = song.scores.find((sc) => sc.fileName === pdf.name && !sc.own);
+            const existing = song.scores.find((sc) => sameFileName(sc.fileName, pdf.name) && !sc.own);
             let score = existing;
             if (existing) {
               batch.obsolete.push(existing.fileKey);
@@ -10428,13 +12053,14 @@ async function runImport() {
             }
             if (pdf.remoteVersion) score.remoteVersion = pdf.remoteVersion;
             else delete score.remoteVersion;
+            if (Number.isInteger(pdf.crc32)) score.crc32 = pdf.crc32;
+            else delete score.crc32;
             batch.files.push(fileRec);
             songGotContent = true;
             batch.bytes += blob.size;
             batch.songs.add(song);
-            if (batch.bytes >= IMPORT_BATCH_BYTES || batch.files.length >= IMPORT_BATCH_FILES) {
-              await flushImportBatch(batch);
-            }
+            batch.items.push(extraItem(pdf));
+            await flushIfFull();
           }
         } catch (err) {
           if (err && (err.name === 'QuotaExceededError' || err.importFlush)) throw err;
@@ -10459,43 +12085,39 @@ async function runImport() {
         if (scan.attachSimilar && scan.similar) {
           attachRequests.push({ fromId: scan.similar.id, toId: song.id, toTitle: song.title });
         }
-        if (batch.bytes >= IMPORT_BATCH_BYTES || batch.files.length >= IMPORT_BATCH_FILES) {
-          await flushImportBatch(batch);
-        }
-      }
-      if (songGotContent) {
-        report.songsImported++;
-        importedNormTitles.push(song.normTitle);
+        await flushIfFull();
       }
     }
-    await flushImportBatch(batch);
+    await flush();
+    report.cancelled = run.cancelled;
   } catch (err) {
     console.error('[import] abgebrochen', err);
-    dlog('import:run:abort', { name: err?.name, message: err?.message, songsImported: report.songsImported, done, doneBytes });
+    dlog('import:run:abort', { name: err?.name, message: err?.message, songs: report.written.size, done, doneBytes });
     // Safari meldet vollen Speicher teils nur als UnknownError — dann per
     // Schätzung gegenprüfen, damit der Bericht die richtige Ursache nennt.
-    let quotaLike = err && err.name === 'QuotaExceededError';
+    let quotaLike = isDiskFullError(err);
     if (!quotaLike && err?.importFlush && navigator.storage?.estimate) {
       const est = await navigator.storage.estimate().catch(() => null);
       if (est?.quota && est.usage / est.quota > 0.9) quotaLike = true;
     }
     if (quotaLike) {
       report.quotaHit = true;
-      report.quotaAt = report.songsImported;
       report.quotaTotal = chosenSongs.length;
     } else {
       report.failed.push(t('import.abortedEarly'));
     }
     // Was schon ausgepackt ist, soll nicht verloren gehen. Bei vollem Speicher
     // scheitert auch das — dann bleibt eben der Stand davor.
-    try { await flushImportBatch(batch); } catch (e) { console.warn('[import] Rest', e); }
+    try { await flush(); } catch (e) { console.warn('[import] Rest', e); }
   } finally {
     importLock?.release().catch(() => {});
     normalizationImportActive = false;
     startNormalizationWorker();
   }
 
-  report.unchanged = selectionStats().unchanged;
+  report.songsImported = report.written.size;
+  report.quotaAt = report.songsImported;
+  report.notes.push(...rejectedFileTexts(unplayable));
 
   // Loops und Notizen aus einer Sicherung, deren Song bisher fehlte,
   // verbinden sich jetzt.
@@ -10521,7 +12143,8 @@ async function runImport() {
   }
   if (attachRequests.length) {
     try {
-      report.similarAttached = await attachSimilarSongData(attachRequests);
+      const written = attachRequests.filter((a) => report.written.has(`song:${a.toId}`));
+      report.similarAttached = await attachSimilarSongData(written);
     } catch (err) {
       console.warn('[import] Daten von ähnlichem Song übernehmen', err);
     }
@@ -10530,11 +12153,21 @@ async function runImport() {
   // Zeitpunkt merken — aber nur, wenn wirklich etwas geschrieben wurde: ein
   // Abbruch ohne jede Änderung soll nicht als „Import" durchgehen.
   if (report.songsImported || report.tracksAdded || report.tracksReplaced) {
-    await saveSettings({ lastImportAt: new Date().toISOString() });
+    await saveSettings({ lastImportAt: new Date().toISOString() })
+      .catch((err) => console.warn('[import] Zeitpunkt merken', err));
   }
-  await forgetDeletedForSync(importedNormTitles);
-  if (pick.source.kind === 'dropbox') renderDropboxSyncBadge(0);
+  // Wer einen gelöschten Song wieder importiert, will ihn zurück.
+  await forgetDeletedForSync([
+    ...report.written.values(),
+    ...chosenSongs.filter((s) => s.tracks.some((tr) => report.done.has(tr))).flatMap((s) => s.formerNorms || []),
+  ]).catch((err) => console.warn('[import] Merkliste', err));
+  if (source.kind === 'dropbox') {
+    const rest = remainingSongs(scannedSongs, report.done);
+    renderDropboxSyncBadge(dropboxSyncNews(rest, { myVoices: settings.myVoices, ignored: settings.dropboxIgnoredSongs }).total);
+  }
 
+  importRun = null;
+  if (run.asking) closeDialog(false);   // „Import abbrechen?“ hat sich erledigt
   lastReport = report;
   closeSheet();
   renderImportReport();
@@ -10546,6 +12179,12 @@ async function runImport() {
       .replace('{at}', report.quotaAt).replace('{total}', report.quotaTotal), {
       kind: 'error',
       action: { label: t('import.storageAction'), onClick: () => showView('settings') },
+    });
+  } else if (report.cancelled) {
+    banner(t('import.cancelled').replace('{songs}', tPlural(report.songsImported, 'common.songOne', 'common.songMany')), {
+      kind: 'info',
+      timeout: 12000,
+      action: { label: t('import.reportAction'), onClick: () => showView('import') },
     });
   } else if (report.failed.length) {
     banner(t('import.doneSummary')
@@ -10622,6 +12261,26 @@ function openImportView() {
   renderImportReport();
   renderImportStats();
   enterSubview($('#import-view'), $('#import-back'));
+  warnSeparateStorage().catch((err) => console.warn('[import] Hinweis', err));
+}
+
+/**
+ * Auf dem iPhone hat die installierte App ihren eigenen Speicher. Wer vor dem
+ * Installieren importiert, findet dort später nichts davon. Einmal je Gerät.
+ */
+async function warnSeparateStorage() {
+  if (!isIOSDevice || isStandalone() || settings.separateStorageSeen || storageUnavailable) return;
+  const hasData = dataTotal(await dataCounts()) > 0;
+  await saveSettings({ separateStorageSeen: true });
+  const ok = await confirmDialog({
+    title: t('ios.separateTitle'),
+    text: `${t('ios.separateStorage')} ${t(hasData ? 'ios.separateMove' : 'ios.separateFirst')}`,
+    okLabel: t(hasData ? 'backup.backupNow' : 'ios.separateShow'),
+    cancelLabel: t('ios.separateStay'),
+  });
+  if (!ok) return;
+  if (hasData) await quickBackup();
+  else openOnboarding();
 }
 
 function closeImportView() {
@@ -11332,6 +12991,7 @@ function renderImportReport() {
     .replace('{tracks}', tPlural(r.tracksAdded, 'count.trackOne', 'count.trackMany')));
   if (r.tracksReplaced) lines.push(t('import.reportReplaced')
     .replace('{recordings}', tPlural(r.tracksReplaced, 'count.recordingOne', 'count.recordingMany')));
+  if (r.cancelled)     lines.push(t('import.reportCancelled'));
   if (r.unchanged)     lines.push(t('import.reportUnchanged')
     .replace('{files}', tPlural(r.unchanged, 'common.fileOne', 'common.fileMany')));
   if (r.quotaHit)      lines.push(t('import.reportQuota')
@@ -11384,8 +13044,11 @@ $('#folder-input').addEventListener('change', async (e) => {
   if (files.length) await startFolderImport(files);
 });
 
-$('#sheet-close').addEventListener('click', closeSheet);
-$('#sheet-import').addEventListener('click', () => runImport());
+$('#sheet-close').addEventListener('click', () => leaveSheet());
+$('#sheet-import').addEventListener('click', async () => {
+  await runImport();
+  await refreshOpenSong();
+});
 
 $('#sheet-presets').addEventListener('click', (e) => {
   const btn = e.target.closest('.preset');
@@ -11426,6 +13089,7 @@ let updateBannerClose = null;
 // Gemerkt für den manuellen "prüfen"-Knopf unter „Über die App" — sonst
 // bräuchte der eine zweite Registrierung oder ein erneutes .ready.
 let swRegistration = null;
+const UPDATE_CHECK_MS = 3 * 3600 * 1000;
 
 /** Läuft etwas, das ein Neuladen abbräche oder verlöre? */
 let restoreRunning = 0;
@@ -11513,6 +13177,15 @@ async function registerServiceWorker() {
         try { sessionStorage.setItem(COMPAT_UPDATE_FLAG, '1'); } catch { /* z.B. privater Modus */ }
         location.reload();
       });
+    });
+
+    // Auf dem Handy bleibt die App oft tagelang offen, der Browser sucht aber
+    // nur beim Laden nach Updates. Deshalb bei der Rückkehr nachsehen.
+    let lastCheck = Date.now();
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' || Date.now() - lastCheck < UPDATE_CHECK_MS) return;
+      lastCheck = Date.now();
+      reg.update().catch(() => { /* offline: beim nächsten Mal */ });
     });
 
     navigator.serviceWorker.addEventListener('message', (e) => {
@@ -11732,11 +13405,12 @@ let loadToken = 0;
  */
 async function selectTrack(track, userChoice = false) {
   if (!playerSong || track.broken) return;
+  const token = ++loadToken;
   // Eine laufende REC-Vorschau hat Audio.el gerade belegt — vor dem
   // Stimmwechsel erst normal weiterlaufen lassen, sonst würde audioLoadTrack()
   // gleich wieder wegwerfen, was previewRecordingBlob() sich fürs Zurück gemerkt hat.
   await endRecordingPreview();
-  const token = ++loadToken;
+  if (!playerSong || token !== loadToken) return;
 
   playerVoice = track.fileKey;
   if (userChoice && track.voice !== 'OTHER' && settings.lastVoice !== track.voice) {
@@ -11744,35 +13418,25 @@ async function selectTrack(track, userChoice = false) {
   }
   renderVoiceSelect();
 
-  if (Audio.currentKey === track.fileKey) {
+  if (Audio.currentKey === track.fileKey && !audioLoadMutex) {
     renderVoiceSelect();
     updateMediaSession();
     return;
   }
 
-  const pos = Audio.position;
-  const wasPlaying = Audio.playing;
-
+  const load = beginTrackLoad(Audio.playing);
   try {
-    await audioLoadTrack(track);
+    await audioLoadTrack(track, () => !!playerSong && token === loadToken);
   } catch (err) {
     // Inzwischen wurde eine andere Stimme oder ein anderer Song gewählt, oder
     // der Player wurde ganz geschlossen — dann gehört der Fehler nicht mehr
     // zur aktuellen Auswahl.
     if (playerSong && token === loadToken) markBroken(track, err);
-    return;
+  } finally {
+    await endTrackLoad(load);
   }
-  // playerSong: der Player kann während des Ladens geschlossen worden sein
-  // (closePlayer setzt es auf null, ohne loadToken anzufassen) — dann darf
-  // hier nicht plötzlich wieder Ton losgehen.
   if (!playerSong || token !== loadToken) return;
 
-  audioSeek(pos);
-  if (wasPlaying) await audioPlay();
-
-  // Beim Songwechsel stellt openPlayer() das Symbol auf „Abspielen", der neue
-  // Song läuft aber gleich weiter.
-  setPlayIcon(Audio.playing);
   renderVoiceSelect();
   updateMediaSession();
 }
@@ -11825,13 +13489,28 @@ function showBrokenNotice(track) {
  * Keine Stimme lässt sich mehr abspielen — dann sind die Dateien hinter den
  * Datensätzen verschwunden. Ein zweiter Import allein hilft nicht: dort gelten
  * gleich große Dateien als „bereits vorhanden" und werden übersprungen. Also
- * erst den Song entfernen (Loops, Notizen und Playlisten bleiben), danach
+ * neu laden, und nur wenn das nicht hilft, den Song entfernen (Loops, Notizen und Playlisten bleiben), danach
  * direkt zum Import.
  */
 async function repairBrokenSong(song) {
-  await deleteSong(song);
-  if (!(await DB.metaGet(song.key).catch(() => null))) showView('import');
+  const now = await readSongNow(song);
+  if (now === undefined) return;
+  if (!now) { await openPlayer(song.id); return; }
+  // Erst nachsehen, ob es überhaupt noch stimmt: Der Song kann inzwischen neu
+  // importiert sein, oder das Lesen klappt beim zweiten Mal.
+  const known = new Set(song.tracks.map((tr) => tr.fileKey));
+  const replaced = now.tracks.some((tr) => !known.has(tr.fileKey));
+  const readable = !replaced && repairTried !== song.key
+    && (await Promise.all(now.tracks.map((tr) => DB.fileGet(tr.fileKey).then((r) => !!(r?.data?.byteLength || r?.blob?.size), () => true)))).some(Boolean);
+  if (replaced || readable) {
+    repairTried = song.key;
+    await openPlayer(song.id);
+    return;
+  }
+  await deleteSong(now);
+  if (await readSongNow(now) === null) showView('import');
 }
+let repairTried = null;
 
 /**
  * Sichtbarer Ausschnitt der Suchleiste: normal die ganze Aufnahme; bei einem
@@ -11863,6 +13542,7 @@ function updateSeekUI(seconds) {
 }
 
 function setPlayIcon(playing) {
+  if (trackLoad) playing = trackLoad.play; // zeigt, was nach dem Laden gilt
   updateMiniPlayerPlayState(playing);
   // Bei einem Platzhalter-Song hält setPlayerFootUnavailable() das
   // Verbotssymbol — kein anderer Aufrufer (Mediensitzung, REC-Vorschau,
@@ -12023,8 +13703,9 @@ async function tryPlaySongFromRecording(song, token) {
     // lief es kurz an und wurde danach wieder pausiert — auf dem iPhone, wo
     // der AudioContext-Start Hunderte Millisekunden dauert, war es dabei
     // hörbar und lief teils weiter, während der Knopf „Pause" zeigte.
-    const autoplay = pendingAutoPlay;
-    pendingAutoPlay = false;
+    //
+    // Ab hier übernimmt die Vorschau das Laden (sie wartet sonst auf den Vermerk).
+    const autoplay = takeTrackLoad();
     await previewRecordingBlob(blob, { savedId: best.id, anchor: best.anchor, asSong: true }, recordingTrimRange(best), { autoplay });
   } catch (err) {
     bannerError(t('msg.recordingPlayFailed'), 'REC-PLAY', err);
@@ -12034,8 +13715,17 @@ async function tryPlaySongFromRecording(song, token) {
 }
 
 async function openPlayer(songId) {
-  if (recHost === 'player') recStartGeneration++;
   const token = ++openPlayerToken;
+  const hold = { load: null };
+  try {
+    await openPlayerSong(songId, token, hold);
+  } finally {
+    if (hold.load) await endTrackLoad(hold.load);
+  }
+}
+
+async function openPlayerSong(songId, token, hold) {
+  if (recHost === 'player') recStartGeneration++;
   // Während der neue Datensatz noch aus IndexedDB kommt, gehört playerSong
   // weiterhin zum vorigen Titel. Das Menü kurz sperren, statt eine Suche mit
   // diesem veralteten Zustand zuzulassen.
@@ -12052,6 +13742,20 @@ async function openPlayer(songId) {
     showView('songs');
     return;
   }
+
+  // Der bisherige Song hält sofort an, sonst spielte er unter dem neuen Titel
+  // weiter, bis dieser geladen ist. Lief er, läuft gleich der neue; ein Song,
+  // der nur einen REC hat, startet nur auf ausdrücklichen Wunsch. Was mit der
+  // Aufnahme zusammen gestartet wurde, endet auch mit ihr.
+  const wasPlaying = Audio.playing;
+  const carryOn = audioWanted() && !!preferredTrack(song)
+    && !(recHost === 'player' && recMediaRecorder?.__recSession?.stopSong);
+  hold.load = beginTrackLoad(false);
+  trackLoad.play = pendingAutoPlay || carryOn;
+  trackLoad.pos = 0;
+  pendingAutoPlay = false;
+  loadToken++; // ein noch ladender Stimmwechsel gehört zum alten Song
+  if (wasPlaying) audioPause({ keepWish: true });
 
   // Der Player ist ein dauerhafter Reiter — ein Songwechsel läuft nie über
   // closePlayer(), sondern direkt über einen erneuten openPlayer()-Aufruf.
@@ -12144,7 +13848,7 @@ async function openPlayer(songId) {
   // unhörbar. Vor dem Laden der neuen Spur, sonst kämen sich Neuaufbau und
   // Ladevorgang um dasselbe Element in die Quere — und nur bei stehender
   // Wiedergabe, sonst spielte der Neuaufbau kurz den alten Titel weiter.
-  if (!Audio.playing) await repairSuspectAudioGraph('song-change');
+  if (!wasPlaying) await repairSuspectAudioGraph('song-change');
   if (token !== openPlayerToken) return;
   // Erst jetzt steht der AudioContext; renderSlowMode() hängt daran, ob der
   // Zeitdehner schon versucht wurde (siehe hdInitBlocked).
@@ -12224,31 +13928,22 @@ async function openPlayer(songId) {
     } else {
       banner(t('msg.noRecordingForSong'), { kind: 'error' });
     }
-    // Die Absicht „gleich losspielen" galt dem übersprungenen Song, nicht
-    // dem übernächsten Handgriff — sonst startet der nächste von Hand
-    // geöffnete Song ungefragt von selbst.
-    pendingAutoPlay = false;
     return;
   }
 
   $('#player-foot').hidden = false;
   await selectTrack(first);
   if (token !== openPlayerToken) return;
+  // Nicht ladbar: Play darf nicht die Spur des vorigen Songs starten.
+  if (first.broken && !song.tracks.some((tr) => tr.fileKey === Audio.currentKey)) Audio.currentKey = null;
 
   // Setlisten-Programm: Stimme/Tempo des aktuellen Schritts gelten für jeden
   // Song neu, weil jeder Song eigene Spuren hat (siehe 5.2 der Anweisung).
   if (routine?.scope === 'setlist' && playQueue && routine.targetId === playQueue.id) {
-    // Abwarten: das gleich folgende pendingAutoPlay darf erst loslaufen, wenn
-    // die Stimme dieses Schritts wirklich geladen ist (siehe routineApplyStep).
+    // Abwarten: gestartet wird erst, wenn die Stimme dieses Schritts wirklich
+    // geladen ist (siehe routineApplyStep).
     await routineApplyStep();
     if (token !== openPlayerToken) return;
-  }
-
-  // Beim automatischen Weiterschalten in einer Playlist gleich losspielen.
-  if (pendingAutoPlay) {
-    pendingAutoPlay = false;
-    await audioPlay();
-    setPlayIcon(Audio.playing);
   }
 
   showReplacedNotice(song);
@@ -12256,6 +13951,65 @@ async function openPlayer(songId) {
   updateMediaSession();
   // Der angetippte Listeneintrag ist jetzt ausgeblendet — Fokus auf den Titel.
   restoreLostFocus($('#player-title'));
+}
+
+/**
+ * Gleicht den offenen Song mit der Datenbank ab — nach einem Import, nach dem
+ * Löschen einer Stimme oder wenn ein anderes Fenster ihn geändert hat. Ohne das
+ * zeigte der Player auf Dateien, die es nicht mehr gibt. Der Datensatz wird
+ * sofort ersetzt, der Ton erst, wenn gerade nichts läuft (reloadOpenTrack).
+ */
+async function refreshOpenSong(types = null) {
+  const song = playerSong;
+  if (!song) return;
+  let now;
+  try { now = await DB.metaGet(song.key); } catch (err) { console.warn('[player] Song nachladen', err); return; }
+  if (playerSong !== song || !now) return;
+  const before = song.tracks || [];
+  const current = before.find((tr) => tr.fileKey === playerVoice);
+  for (const tr of now.tracks || []) {
+    if (before.some((x) => x.broken && x.fileKey === tr.fileKey)) tr.broken = true;
+  }
+  const scoreKeys = (s) => (s.scores || []).map((x) => x.fileKey).join();
+  const newScores = scoreKeys(song) !== scoreKeys(now);
+  // Dasselbe Objekt behalten: laufende Abläufe erkennen den Song daran wieder.
+  for (const k of Object.keys(song)) if (!(k in now)) delete song[k];
+  Object.assign(song, now);
+  if (!song.tracks.some((tr) => tr.broken)) resetBrokenNotice();
+  if (current && !song.tracks.some((tr) => tr.fileKey === playerVoice)) {
+    const next = song.tracks.find((tr) => tr.voice === current.voice && tr.fileName === current.fileName)
+      || song.tracks.find((tr) => tr.voice === current.voice) || preferredTrack(song);
+    playerVoice = next?.fileKey || null;
+  }
+  renderVoiceSelect();
+  if (newScores) renderPlayerExtras();
+  const has = (...names) => !types || names.some((n) => types.includes(n));
+  await Promise.all([
+    has('loop') && loadSongLoops(), has('recording', 'recChain') && loadSongRecordings(),
+    has('note') && loadSongNote(), has('lyricsNote', 'song') && loadSongLyricsNote(),
+  ]);
+  await reloadOpenTrack();
+}
+
+let reloadTrackTimer = null;
+const RELOAD_TRACK_RETRY_MS = 3000;
+
+async function reloadOpenTrack() {
+  clearTimeout(reloadTrackTimer);
+  const song = playerSong;
+  if (!song) return;
+  const hadTrack = Audio.currentSourceKind === 'track' && !!Audio.currentKey;
+  const track = song.tracks.find((tr) => tr.fileKey === playerVoice) || preferredTrack(song);
+  if (hadTrack ? Audio.currentKey === track?.fileKey : !track || Audio.loading.size) return;
+  if (Audio.playing || trackLoad || audioPreview || recorderBusy() || Audio.loading.size) {
+    reloadTrackTimer = setTimeout(() => {
+      if (playerSong === song) reloadOpenTrack().catch((err) => console.warn('[player] nachladen', err));
+    }, RELOAD_TRACK_RETRY_MS);
+    return;
+  }
+  // Der bisherige Platzhalter hat jetzt Stimmen (oder keine mehr): neu aufbauen.
+  if (!hadTrack || !track) { await openPlayer(song.id); return; }
+  await selectTrack(track);
 }
 
 /**
@@ -12280,7 +14034,9 @@ function showPlaceholderHint() {
   box.append(
     el('div', { style: 'display:flex; align-items:flex-start; gap:10px' },
       el('p', { class: 'grow', style: 'margin:0', text: t('player.placeholderHint') }),
-      closeBtn));
+      closeBtn),
+    el('button', { class: 'btn', type: 'button', style: 'margin-top:10px', text: t('player.repair'),
+      onclick: () => showView('import') }));
   box.hidden = false;
 }
 
@@ -12312,7 +14068,17 @@ function showReplacedNotice(song) {
         onclick: async () => {
           box.hidden = true;
           delete song.replacedNotice;
-          await DB.metaPut(song);
+          // Nur den Hinweis entfernen, nicht den ganzen Song zurückschreiben:
+          // er kann seit dem Öffnen neue Stimmen haben oder gelöscht sein.
+          await tx('meta', 'readwrite', (meta) => {
+            meta.get(song.key).onsuccess = (e) => {
+              const now = e.target.result;
+              if (!now?.replacedNotice) return;
+              delete now.replacedNotice;
+              meta.put(now);
+            };
+          }).catch((err) => logAppError('SONG-NOTICE', err));
+          dropSongCache();
         },
       }));
     box.hidden = false;
@@ -12436,7 +14202,7 @@ async function renderQueue() {
       'aria-label': unplayable ? `${songLabel(song)} — ${t('songs.placeholderBadge')}` : null,
       onclick: song ? () => {
         playQueue.index = index;
-        pendingAutoPlay = Audio.playing;
+        pendingAutoPlay = audioWanted();
         navigate(`#song/${item.id}`, { replace: true });
       } : null,
     }, song ? songLabel(song) : item.title);
@@ -12481,7 +14247,7 @@ function removeFromQueue(index) {
     // Der laufende Titel ist weg — zum jetzt an seiner Stelle stehenden
     // (verfügbaren) Titel weiterschalten, so wie „Nächstes Lied" es tut.
     playQueue.index = index - 1;
-    playlistStep(1, Audio.playing);
+    playlistStep(1, audioWanted());
   } else {
     if (index < playQueue.index) playQueue.index -= 1;
     renderQueue();
@@ -12628,7 +14394,7 @@ function closePlayer() {
 /* ---------- Bedienelemente ---------------------------------------------- */
 
 $('#btn-play').addEventListener('click', async () => {
-  if (Audio.playing) {
+  if (audioWanted()) {
     audioPause();
     setPlayIcon(false);
     // Von Hand pausiert: die Wiedergabe steht, ein fälliger Neuaufbau (siehe
@@ -12637,7 +14403,7 @@ $('#btn-play').addEventListener('click', async () => {
     // 05.09. war das genau der Fall: markiert, aber nie eingelöst. Nicht
     // abgewartet, das Symbol soll sofort umspringen; audioPlayFromControls()
     // wartet von sich aus, falls gleich wieder gestartet wird.
-    repairSuspectAudioGraph('pause').catch((err) => dlog('audio:repair', { name: err?.name }));
+    if (!trackLoad) repairSuspectAudioGraph('pause').catch((err) => dlog('audio:repair', { name: err?.name }));
   } else {
     await audioPlayFromControls();
     setPlayIcon(Audio.playing);
@@ -12651,19 +14417,22 @@ $('#btn-play').addEventListener('click', async () => {
   if (audioPreview) { updateRecPreviewButton(); updateRecTakePosition(); renderRecordingList(); syncBackingPlayState(); }
 });
 
-$('#btn-restart').addEventListener('click', () => {
+/** „Zurück", im Player wie auf dem Sperrbildschirm. */
+function playerBack() {
   // Während einer REC-Vorschau gilt „Zurück" dem REC selbst —
   // ein Sprung zum vorherigen Song wäre hier nur verwirrend.
-  if (audioPreview) { updateSeekUI(audioSeek(0)); return; }
+  // Vertritt der REC den Song, zählt er wie einer.
+  if (audioPreview && !audioPreview.tag?.asSong) { updateSeekUI(audioSeek(0)); return; }
   // Wie bei echten Musik-Playern: ist man schon (fast) am Anfang, springt
   // „Zurück" zum vorherigen Titel statt stur bei 0 stehen zu bleiben.
-  if (Audio.position < 2) {
-    if (playQueue) { playlistStep(-1, Audio.playing); return; }
-    goToPreviousLibrarySong(Audio.playing);
+  if (Audio.position - seekWindow().base < 2) {
+    if (playQueue) { playlistStep(-1, audioWanted()); return; }
+    goToPreviousLibrarySong(audioWanted());
     return;
   }
   updateSeekUI(audioSeek(0));
-});
+}
+$('#btn-restart').addEventListener('click', playerBack);
 
 /**
  * Nächster Song der Bibliothek in alphabetischer Reihenfolge — so lässt
@@ -12728,8 +14497,8 @@ $('#btn-next').addEventListener('click', async () => {
   // Anders als „Zurück" hat „Weiter" keine REC-eigene Bedeutung — läuft
   // gerade eine Vorschau, erst sauber beenden statt sie hängen zu lassen.
   if (audioPreview) await endRecordingPreview();
-  if (playQueue) { playlistStep(1, Audio.playing); return; }
-  goToNextLibrarySong(Audio.playing);
+  if (playQueue) { playlistStep(1, audioWanted()); return; }
+  goToNextLibrarySong(audioWanted());
 });
 $('#btn-back10').addEventListener('click', () => updateSeekUI(audioSeek(Audio.position - 10)));
 
@@ -13005,13 +14774,18 @@ function activateLoop() {
   updateLoopUI();
 }
 
+/** Genaue Stelle für A und B; während des Ladens die, an der es weitergeht. */
+function songPositionNow() {
+  return trackLoad?.pos ?? audioLivePosition();
+}
+
 $('#btn-loop-a').addEventListener('click', async () => {
   // Audio.position gehört sonst dem gerade angehörten REC, nicht dem Song.
   await endRecordingPreview();
   // Lief ein gespeicherter Loop, beginnt hier ein neuer spontaner — dessen
   // Ende darf nicht vom gespeicherten übrig bleiben.
   if (activeLoopId !== null) { loopB = null; loopOn = false; }
-  loopA = Audio.position;
+  loopA = songPositionNow();
   if (loopB !== null && loopB <= loopA) loopB = null;
   activeLoopId = null;
   updateLoopUI();
@@ -13022,7 +14796,7 @@ $('#btn-loop-a').addEventListener('click', async () => {
 $('#btn-loop-b').addEventListener('click', async () => {
   await endRecordingPreview();
   if (activeLoopId !== null) { loopA = null; loopOn = false; }
-  loopB = Audio.position;
+  loopB = songPositionNow();
   if (loopA !== null && loopA >= loopB) loopA = null;
   activeLoopId = null;
   renderLoopList();
@@ -13480,6 +15254,10 @@ function recConstraints() {
    die aber nicht jeder Browser herausgibt (Safari meist nicht). */
 const REC_HEADSET_LABEL_RE = /bluetooth|airpods|air pods|beats|buds|headset|hands[\s-]?free|freisprech|\bhfp\b|\bbt\b/i;
 const REC_BUILTIN_LABEL_RE = /built[\s-]?in|internal|eingebaut|integriert|microphone array|mikrofonarray|wbudowan/i;
+// Handys nennen ihr eigenes Mikrofon anders: „iPhone Mikrofon", bei Chrome
+// unter Android „Speakerphone". „Headset earpiece" steht dort immer dabei.
+const REC_PHONE_MIC_RE = /(iphone|ipad).*mi[ck]ro|mi[ck]ro.*(iphone|ipad)|^speakerphone$/i;
+const REC_NO_HEADSET_RE = /earpiece|wired|usb/i;
 
 function isLikelyHeadsetInput(label) {
   return REC_HEADSET_LABEL_RE.test(String(label || ''));
@@ -13507,14 +15285,17 @@ function recInputQuality({ label = '', sampleRate = 0 } = {}) {
  * gerade auf Bluetooth zeigende Systemvorgabe.
  */
 function pickBuiltInMicId(devices) {
-  const ids = new Set();
-  for (const device of devices || []) {
-    if (device.kind !== 'audioinput') continue;
-    if (!device.deviceId || device.deviceId === 'default' || device.deviceId === 'communications') continue;
-    if (!REC_BUILTIN_LABEL_RE.test(String(device.label || ''))) continue;
-    ids.add(device.deviceId);
-  }
-  return ids.size === 1 ? [...ids][0] : null;
+  const inputs = (devices || []).filter((d) => d.kind === 'audioinput'
+    && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications');
+  const only = (list) => { const ids = new Set(list.map((d) => d.deviceId)); return ids.size === 1 ? [...ids][0] : null; };
+  const builtIn = inputs.filter((d) => REC_BUILTIN_LABEL_RE.test(String(d.label || '')));
+  if (builtIn.length) return only(builtIn);
+  // Handymikrofon nur ausdrücklich wählen, wenn es etwas zu umgehen gibt: ein
+  // weiterer Eingang ist da, der ein Bluetooth-Kopfhörer sein kann.
+  const phone = inputs.filter((d) => REC_PHONE_MIC_RE.test(String(d.label || '').trim()));
+  const others = inputs.filter((d) => !phone.includes(d));
+  if (others.some((d) => /macbook|imac/i.test(String(d.label || '')))) return null; // iPhone als Mikrofon eines Mac
+  return others.some((d) => d.label && !REC_NO_HEADSET_RE.test(d.label)) ? only(phone) : null;
 }
 
 function recordingAudioConstraints(deviceId = null) {
@@ -13982,7 +15763,7 @@ async function storeTake(take, fileRec, recording) {
     // Der Entwurf belegt noch einmal denselben Platz. Einmal neu versuchen und
     // ihn in derselben Transaktion löschen: Scheitert auch das, bleibt er
     // erhalten und wird beim nächsten Start angeboten.
-    if (!take.draft || !/quota/i.test(`${err?.name} ${err?.message}`)) throw err;
+    if (!take.draft || !isDiskFullError(err)) throw err;
     const { id } = take.draft;
     await tx(['files', 'meta'], 'readwrite', (files, meta) => {
       meta.delete(recDraftRange(id)); meta.delete(`recDraft:${id}`);
@@ -14110,9 +15891,11 @@ async function startRecording({ withSong = false } = {}) {
     // fehlendes Mikrofon braucht eine ganz andere Abhilfe (U10). Technische
     // Details nur ins Fehlerprotokoll, nicht in den Hinweis.
     logAppError('REC-MIC', err);
-    banner(t(micErrorKey(err)), { kind: 'error' });
+    micNotice?.();
+    micNotice = banner(t(micErrorKey(err)), { kind: 'error' });
     return;
   }
+  micNotice?.(); micNotice = null;
   updateRecInputWarning(recStream);
 
   recMimeType = pickRecMimeType();
@@ -14166,7 +15949,7 @@ async function startRecording({ withSong = false } = {}) {
   if (withSong) {
     const recorder = recMediaRecorder;
     recStarting = true;
-    const playing = Audio.playing || await audioPlay();
+    const playing = (Audio.playing && !trackLoad) || await audioPlay();
     recStarting = false;
     setPlayIcon(Audio.playing);
     if (!playing || !stillCurrent() || recMediaRecorder !== recorder) {
@@ -14203,6 +15986,18 @@ async function startRecording({ withSong = false } = {}) {
   updateWakeLock();
 }
 
+/** Wo man das Mikrofon nachträglich erlaubt, hängt vom Gerät ab: die
+ *  installierte App hat keine Adresszeile, das iPhone regelt es zentral. */
+function micDeniedKey({ ios, android, installed }) {
+  if (ios) return 'msg.micDeniedIos';
+  return android && installed ? 'msg.micDeniedAndroid' : 'msg.micDenied';
+}
+
+// Für den Tuner und die Übungen im iframe (gleiche Herkunft).
+window.chorMicDeniedText = () => t(micErrorKey({ name: 'NotAllowedError' }));
+
+let micNotice = null; // nur ein Mikrofon-Hinweis, auch bei mehrfachem Tippen
+
 /** Passender Hinweistext zu einem getUserMedia-Fehler. */
 function micErrorKey(err) {
   switch (err?.name) {
@@ -14216,7 +16011,7 @@ function micErrorKey(err) {
     case 'TypeError':
       return 'msg.micUnsupported';
     default:
-      return 'msg.micDenied';
+      return micDeniedKey({ ios: isIOSDevice, android: IS_ANDROID, installed: isStandaloneApp() });
   }
 }
 
@@ -15124,6 +16919,7 @@ async function onTakeSaveClick() {
       renderPendingTake();
     }
     banner(t('rec.saved'), { kind: 'ok' });
+    renewAutoBackupPermission();
     if (savingHost === 'recorder') {
       if (recorderOpen && recHost === 'recorder') history.back();
       if (playerSong?.id === song.id) await loadSongRecordings();
@@ -15202,12 +16998,23 @@ async function previewRecordingBlob(blob, tag, range, { autoplay = true } = {}) 
     catch (err) { bannerError(t('msg.recPrepareFailed'), 'AUDIO-INIT', err); return; }
   }
 
+  // Lädt noch die Spur des Songs, erst fertig werden lassen — sonst landete sie
+  // hinterher über dem REC im selben Element. Ihr Startwunsch gilt fürs Zurück.
+  let songWanted = false;
+  const openedSong = openPlayerToken;
+  while (trackLoad) {
+    songWanted = trackLoad.play;
+    trackLoad.play = false;
+    await trackLoad.done;
+    if (openedSong !== openPlayerToken) return; // inzwischen ein anderer Song
+  }
+
   // Läuft schon eine Vorschau, gilt weiter der allererste Rücksprungpunkt —
   // sonst würde ein zweiter angehörter REC den echten Song überschreiben.
   const prior = audioPreview;
   const returnTrack = prior ? prior.returnTrack : (playerVoice ? trackByVoiceKey(playerVoice) : null);
   const returnPos = prior ? prior.returnPos : audioLivePosition();
-  const returnPlaying = prior ? prior.returnPlaying : Audio.playing;
+  const returnPlaying = prior ? prior.returnPlaying : (Audio.playing || songWanted);
   const returnFootHidden = prior ? prior.returnFootHidden : $('#player-foot').hidden;
   const returnFootUnavailable = prior ? prior.returnFootUnavailable : $('#player-foot').classList.contains('player-foot--unavailable');
 
@@ -15575,6 +17382,14 @@ $('#rec-backing-volume').addEventListener('input', async (e) => {
   setBackingVolume(settings.recBackingVolume);
 });
 
+/** Ein REC von einem anderen Handy kann ein Format haben, das hier fehlt. */
+function recPlayFailureText(recording) {
+  const mime = recording.mimeType || '';
+  const can = mime && document.createElement('audio').canPlayType(mime);
+  return mime && !can
+    ? t('msg.recFormatUnplayable').replace('{ext}', audioExtForMime(mime).toUpperCase()) : t('msg.recPlayFailed');
+}
+
 async function toggleSavedRecordingPreview(recording) {
   if (audioPreview?.tag?.savedId === recording.id) {
     if (Audio.playing) { audioPause(); setPlayIcon(false); } else { await audioPlay(); setPlayIcon(Audio.playing); }
@@ -15589,7 +17404,7 @@ async function toggleSavedRecordingPreview(recording) {
     if (!rec) throw new Error('Der REC fehlt in der Datenbank.');
     await previewRecordingBlob(recordBlob(rec, recording.mimeType), { savedId: recording.id, anchor: recording.anchor }, recordingTrimRange(recording));
   } catch (err) {
-    bannerError(t('msg.recPlayFailed'), 'REC-PLAY', err);
+    bannerError(recPlayFailureText(recording), 'REC-PLAY', err);
   }
   renderRecordingList();
   updateRecPreviewButton();
@@ -15623,7 +17438,7 @@ async function playRecChainFrom(chain, recordingId) {
     await startSavedRecording(start);
   } catch (err) {
     recChainPlay = null;
-    bannerError(t('msg.recPlayFailed'), 'REC-PLAY', err);
+    bannerError(recPlayFailureText(start), 'REC-PLAY', err);
   }
   renderRecordingList();
   updateRecPreviewButton();
@@ -16234,11 +18049,7 @@ async function exportRecording(recording, anchorBtn) {
       const fileName = `${recFileBaseName({
         songTitle: playerSong?.title || recording.songTitle || '', voice: recording.voice, name: recording.name,
       })}.${ext}`;
-      if (action === 'share') {
-        try { await navigator.share({ files: [new File([sourceBlob], fileName, { type: mime })], title: 'REC', text: fileName }); return; }
-        catch (err) { if (err?.name === 'AbortError') return; }
-      }
-      downloadBlob(sourceBlob, fileName);
+      await deliverFile(new File([sourceBlob], fileName, { type: mime }), { share: action === 'share', title: 'REC' });
       return;
     }
 
@@ -16264,14 +18075,7 @@ async function exportRecording(recording, anchorBtn) {
 
     progress.close();
 
-    // Die Ziel-App zeigt `text` als vorbereitete Nachricht neben dem Anhang
-    // (z.B. Signal) — welche App im Teilen-Dialog erscheint, entscheidet
-    // aber das Betriebssystem, nicht die Auswahl oben.
-    if (action === 'share') {
-      try { await navigator.share({ files: [file], title: 'REC', text: fileName }); return; }
-      catch (err) { if (err?.name === 'AbortError') return; }
-    }
-    downloadBlob(new Blob([tagged], { type: 'audio/mpeg' }), fileName);
+    await deliverFile(file, { share: action === 'share', title: 'REC' });
   } catch (err) {
     progress.close();
     bannerError(t('msg.recExportFailed'), 'REC-EXPORT', err);
@@ -16287,7 +18091,7 @@ async function exportRecording(recording, anchorBtn) {
  * metaWithAudioParts()), nie einen String über alle Audiodaten.
  */
 async function buildRecChainPackageParts(chain, members, onProgress, missing = []) {
-  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"recChain","recordings":[`];
+  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"dataVersion":${DATA_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"recChain","recordings":[`];
   let first = true, done = 0, used = 0;
   const ids = [];
   for (const r of members) {
@@ -16331,11 +18135,7 @@ async function exportRecChain(chain, anchorBtn) {
   try {
     const parts = await buildRecChainPackageParts(chain, members, (fraction) => progress.update(fraction));
     progress.close();
-    if (action === 'share') {
-      try { await navigator.share({ files: [new File(parts, fileName, { type: 'application/json' })], title: chain.name, text: fileName }); return; }
-      catch (err) { if (err?.name === 'AbortError') return; }
-    }
-    downloadBlob(new Blob(parts, { type: 'application/json' }), fileName);
+    await deliverFile(new File(parts, fileName, { type: 'application/json' }), { share: action === 'share', title: chain.name });
   } catch (err) {
     progress.close();
     bannerError(t('rec.chain.exportFailed'), 'REC-PAKET-EXPORT', err);
@@ -16350,19 +18150,6 @@ async function exportRecChain(chain, anchorBtn) {
    Dateien (WAV, Apple Lossless) bekommen vor dem Speichern das Angebot, sie
    als MP3 zu verkleinern. */
 
-/** Endungen, die „Aufnahmen importieren" als einzelne Aufnahme annimmt (dazu .json-REC-Pakete). */
-// WebM: das Aufnahmeformat der App in Chrome/Android. Zu lange RECs gehen beim
-// Export im Originalformat raus (siehe exportRecording) und müssen zurückkommen.
-const REC_IMPORT_EXTS = ['mp3', 'm4a', 'aac', 'wav', 'webm'];
-const REC_IMPORT_EXT_RE = /\.(mp3|m4a|aac|wav|webm)$/i;
-// Für Dateien ohne Endung (manche Teilen-Ziele liefern nur einen MIME-Typ).
-const REC_IMPORT_MIME_EXT = {
-  'audio/mpeg': 'mp3', 'audio/mp3': 'mp3',
-  'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/m4a': 'm4a',
-  'audio/aac': 'aac', 'audio/x-aac': 'aac',
-  'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/vnd.wave': 'wav',
-  'audio/webm': 'webm',
-};
 /** Komprimieren wird angeboten ab: Datei größer als 10 MB _und_ mehr als 200 kbit/s. */
 const REC_COMPRESS_MIN_BYTES = 10 * 1024 * 1024;
 const REC_COMPRESS_MIN_KBPS = 200;
@@ -16389,18 +18176,8 @@ function audioExtForMime(mime) {
   if (m.includes('wav')) return 'wav';
   if (m.includes('aac')) return 'aac';
   if (m.includes('flac')) return 'flac';
+  if (m.includes('caf')) return 'caf';
   return 'webm';
-}
-
-/** Endung einer Datei für „Aufnahmen importieren" (mp3/m4a/aac/wav) — null, wenn sie nicht dazugehört. Reine Funktion. */
-function recImportExt(file) {
-  const m = /\.([^./]+)$/.exec(String(file?.name || ''));
-  if (m) {
-    const ext = m[1].toLowerCase();
-    return REC_IMPORT_EXTS.includes(ext) ? ext : null;
-  }
-  const type = String(file?.type || '').toLowerCase().split(';')[0].trim();
-  return REC_IMPORT_MIME_EXT[type] || null;
 }
 
 /** Geschätzte Größe als MP3 mit `kbps` (Dauer × Datenrate). */
@@ -16458,7 +18235,7 @@ function parseRecExportName(base) {
  */
 function bestSongMatchForFiles(names, songs) {
   const hay = names
-    .map((n) => normalizeTitle(String(n || '').replace(REC_IMPORT_EXT_RE, '')))
+    .map((n) => normalizeTitle(stripAudioExt(n)))
     .filter(Boolean)
     .map((n) => ` ${n} `);
   let best = null, bestScore = 0;
@@ -16561,18 +18338,14 @@ async function alacDecodable(blob, durationSec, channels) {
 
 /**
  * Prüft eine Datei für „Aufnahmen importieren", ohne sie ganz zu lesen:
- * Signatur, ID3-Tags (eigener REC-Export?), Codec, Kanäle, Dauer.
- * → `{ kind: 'audio', … }`, `{ kind: 'notAudio' }` oder `{ kind: 'alac' }`
- * (Apple Lossless, das dieses Gerät nicht dekodieren kann).
+ * ID3-Tags (eigener REC-Export?), Codec, Kanäle, Dauer. Dass es Ton ist und
+ * hier spielt, hat sortImportFiles() schon geklärt.
+ * → `{ kind: 'audio', … }` oder `{ kind: 'alac' }` (Apple Lossless, das
+ * dieses Gerät nicht dekodieren kann).
  */
 async function inspectRecImportFile(file, ext) {
   const head = new Uint8Array(await file.slice(0, REC_IMPORT_HEAD_BYTES).arrayBuffer());
-  // Signaturprüfung vor allem anderen: eine beliebig umbenannte Datei mit
-  // passender Endung soll nicht als Audiodatei gespeichert werden, nur weil
-  // ihr Dateiname oder ein ID3-Tag wie ein REC-Export aussieht.
-  if (!looksLikeAudio(head.subarray(0, MEDIA_SNIFF_BYTES))) return { kind: 'notAudio' };
-
-  const base = file.name.replace(REC_IMPORT_EXT_RE, '');
+  const base = stripAudioExt(file.name);
   const tags = readId3Tags(head) || {};
   const fromName = parseRecExportName(base);
   let own = null;
@@ -16592,7 +18365,7 @@ async function inspectRecImportFile(file, ext) {
   const wavLayout = bytesStartWith(head, 'RIFF') ? await readWavLayout(file).catch(() => null) : null;
   const meta = wavLayout ? null : await inspectNormalizationMetadata(file).catch(() => null);
   const channels = wavLayout?.fmt.channels || meta?.channelCount || 0;
-  let durationSec = await probeAudioDuration(file);
+  let durationSec = await probeAudioDuration(new Blob([file], { type: AUDIO_MIME[ext] || file.type }));
   if (!(durationSec > 0) && wavLayout?.fmt.byteRate > 0) durationSec = wavLayout.dataSize / wavLayout.fmt.byteRate;
 
   const alac = meta?.codec === 'alac';
@@ -16890,34 +18663,34 @@ async function storeImportedRecording(item, song, report) {
 
 /**
  * „Aufnahmen importieren": REC-Pakete (.json) über den Sicherungs-Import,
- * MP3/M4A/AAC/WAV als einzelne Aufnahmen — eigene Exporte automatisch beim
+ * alles, was das Gerät als Ton abspielt, als einzelne Aufnahme — eigene Exporte beim
  * Song (fehlt er, als Platzhalter), alle übrigen nach einer gemeinsamen
  * Songwahl. Dateien laufen nacheinander durch; am Ende ein Ergebnisbanner
- * und eigene Meldungen für nicht unterstützte Formate, Apple Lossless und
- * nicht komprimierbare Aufnahmen.
+ * und eigene Meldungen für abgelehnte Dateien (showRejectedFiles) und nicht
+ * komprimierbare Aufnahmen. Was zu Songs gehört, geht an den Song-Import.
  */
 async function importRecordingFiles(allFiles) {
-  const packages = allFiles.filter((f) => JSON_FILE_RE.test(f.name) || (!/\.[^./]+$/.test(f.name) && f.type === 'application/json'));
-  for (const file of packages) await importRecChainPackage(file);
+  const { zips, json, audio, rejected } = await sortImportFiles(allFiles);
+  dlog('rec:import', { packages: json.length, audio: audio.length, unsupported: rejected.length, zips: zips.length });
+  if (zips.length) {
+    const ok = await confirmDialog({
+      title: t('import.zipHereTitle'),
+      text: t('import.zipHereText').replace('{files}', fileNamesPreview(zips.map((z) => z.file.name))),
+      okLabel: t('import.importBtn'),
+    });
+    if (ok) await startFilesImport(zips.map((z) => z.file));
+  }
+  for (const { file, pkg } of json) await importPackageFile(file, pkg, importRecChainPackage);
 
   const report = {
     linked: 0, skipped: 0, failed: 0, compressed: 0, songIds: new Set(),
-    unsupported: [], alac: [], tooLong: [], compressFailed: [], saveFailed: [],
+    tooLong: [], compressFailed: [], saveFailed: [],
   };
-  const audio = [];
-  for (const file of allFiles) {
-    if (packages.includes(file)) continue;
-    const ext = recImportExt(file);
-    if (ext) audio.push({ file, ext }); else report.unsupported.push(file.name);
-  }
-  dlog('rec:import', { packages: packages.length, audio: audio.length, unsupported: report.unsupported.length });
-
   const items = [];
   for (const { file, ext } of audio) {
     try {
       const item = await inspectRecImportFile(file, ext);
-      if (item.kind === 'notAudio') { report.failed++; continue; }
-      if (item.kind === 'alac') { report.alac.push(file.name); continue; }
+      if (item.kind === 'alac') { rejected.push({ name: file.name, reason: 'alac' }); continue; }
       items.push(item);
     } catch (err) {
       report.failed++;
@@ -16961,8 +18734,7 @@ async function importRecordingFiles(allFiles) {
   const listBanner = (names, key) => {
     if (names.length) banner(t(key).replace('{files}', fileNamesPreview(names)), { kind: 'error' });
   };
-  listBanner(report.unsupported, 'rec.unsupportedFormat');
-  listBanner(report.alac, 'rec.alacUnsupported');
+  showRejectedFiles(rejected);
   if (report.tooLong.length) banner(t('rec.compressTooLong').replace('{files}', fileNamesPreview(report.tooLong)), { kind: 'info', timeout: 12000 });
   listBanner(report.compressFailed, 'rec.compressFailed');
   listBanner(report.saveFailed, 'rec.importSaveFailed');
@@ -17794,11 +19566,11 @@ function canonicalMarkdown(text) {
    Eine Komponente für beide Arten (`lyricsNote`/`note`). Bearbeitet wird
    WYSIWYG in einem contenteditable; gespeichert wird erst mit ✓ — es gibt
    kein Autospeichern mehr. Als Absturzschutz liegt während der Bearbeitung
-   ein Entwurf im Meta-Datensatz `editorDraft` (ohne `type`: so sammeln ihn
+   ein Entwurf je Song und Art unter `editorDraft:<Art>:<Song>` (ohne `type`: so sammeln ihn
    weder Sicherung noch Song-Paket noch Export ein, die alle über
    metaByType() lesen). Escape und die Zurück-Geste laufen wie ✕. */
 
-const EDITOR_DRAFT_KEY = 'editorDraft';
+const EDITOR_DRAFT_KEY = 'editorDraft'; // allein: der eine Entwurf älterer Fassungen
 const EDITOR_DRAFT_DELAY = 1000;
 
 const mdEditorLayer = $('#md-editor');
@@ -17829,14 +19601,57 @@ function mdEditorUpdateToolbar() {
   }
 }
 
-/** Liefert den Entwurf, falls er zu dieser Art und diesem Song gehört. */
-async function readEditorDraft(kind, song) {
-  const draft = await DB.metaGet(EDITOR_DRAFT_KEY).catch(() => null);
-  return draft && draft.kind === kind && draft.songId === song.id && typeof draft.text === 'string' ? draft : null;
+async function allEditorDrafts() {
+  let drafts = [];
+  await tx('meta', 'readonly', (meta) => {
+    meta.getAll(IDBKeyRange.bound(EDITOR_DRAFT_KEY, `${EDITOR_DRAFT_KEY}:\uffff`)).onsuccess = (e) => { drafts = e.target.result; };
+  });
+  return drafts.filter((d) => typeof d.text === 'string')
+    .sort((x, y) => String(y.updatedAt || '').localeCompare(String(x.updatedAt || '')));
 }
 
-function deleteEditorDraft() {
-  return DB.metaDelete(EDITOR_DRAFT_KEY).catch((err) => console.warn('[editor] Entwurf löschen', err));
+/** Gehört der Entwurf zu diesem Song? Nach dem Umbenennen zählt der frühere Titel. */
+function isDraftOf(draft, song) {
+  return draft.songId === song.id || findSongByTitle([song], draft.songTitle || '') === song;
+}
+
+/** Liefert den jüngsten Entwurf zu dieser Art und diesem Song. */
+async function readEditorDraft(kind, song) {
+  const drafts = await allEditorDrafts().catch(() => []);
+  return drafts.find((d) => d.kind === kind && isDraftOf(d, song)) || null;
+}
+
+function editorDraftKey(kind, song) {
+  return `${EDITOR_DRAFT_KEY}:${kind}:${song.id}`;
+}
+
+function deleteEditorDraft(kind, song) {
+  return allEditorDrafts()
+    .then((drafts) => Promise.all(drafts.filter((d) => d.kind === kind && isDraftOf(d, song)).map((d) => DB.metaDelete(d.key))))
+    .catch((err) => console.warn('[editor] Entwurf löschen', err));
+}
+
+/** Beim Start: an einen ungespeicherten Text erinnern, sonst fände ihn nur, wer genau ihn wieder öffnet. */
+async function hintEditorDrafts() {
+  const drafts = await allEditorDrafts();
+  if (!drafts.length) return;
+  const [songs, notes, lyrics] = await Promise.all(['song', 'note', 'lyricsNote'].map((type) => DB.metaByType(type)));
+  for (const draft of drafts) {
+    const song = songs.find((s) => isDraftOf(draft, s));
+    if (!song || (draft.kind !== 'note' && draft.kind !== 'lyricsNote')) continue;
+    const stored = (draft.kind === 'note' ? notes : lyrics).find((n) => n.songId === song.id)?.text || '';
+    if (draft.text === canonicalMarkdown(stored)) continue;
+    banner(t(draft.kind === 'note' ? 'editor.draftNote' : 'editor.draftLyrics').replace('{song}', song.title), {
+      timeout: 0,
+      action: { label: t('editor.draftOpen'), onClick: async () => {
+        await openPlayer(song.id);
+        if (playerSong?.id !== song.id) return;
+        setPlayerTab(draft.kind === 'note' ? 'notes' : 'lyrics');
+        if (draft.kind === 'note') editPlayerNote(); else await editPlayerLyrics();
+      } },
+    });
+    return; // einer genügt, der nächste kommt beim nächsten Start
+  }
 }
 
 /** Entwurf sofort schreiben (bzw. wegräumen, wenn nichts geändert ist). */
@@ -17847,12 +19662,12 @@ function writeEditorDraft() {
   if (!session) return;
   const text = mdEditorText();
   if (text === session.baseline) {
-    if (session.draftStored) { session.draftStored = false; deleteEditorDraft(); }
+    if (session.draftStored) { session.draftStored = false; deleteEditorDraft(session.kind, session.song); }
     return;
   }
   session.draftStored = true;
   DB.metaPut({
-    key: EDITOR_DRAFT_KEY, kind: session.kind, songId: session.song.id, songTitle: session.song.title,
+    key: editorDraftKey(session.kind, session.song), kind: session.kind, songId: session.song.id, songTitle: session.song.title,
     text, baseText: session.stored, updatedAt: new Date().toISOString(),
   }).catch((err) => console.warn('[editor] Entwurf sichern', err));
 }
@@ -17890,7 +19705,7 @@ async function openMarkdownEditor({ kind, song, stored, text = null, ignoreDraft
         okLabel: t('editor.restoreOk'), cancelLabel: t('editor.restoreDiscard'),
       });
       if (restore) { startText = draft.text; fromDraft = true; }
-      else await deleteEditorDraft();
+      else await deleteEditorDraft(kind, song);
     }
   }
   if (mdEditorSession) return;
@@ -17940,7 +19755,7 @@ function closeMarkdownEditor({ fromPop = false } = {}) {
   clearTimeout(mdEditorDraftTimer);
   mdEditorDraftTimer = null;
   mdEditorSession = null;
-  if (session.draftStored) deleteEditorDraft();
+  if (session.draftStored) deleteEditorDraft(session.kind, session.song);
   if (mdEditorSelectionInside()) document.getSelection().removeAllRanges();
   mdEditorLayer.hidden = true;
   closeModal(mdEditorLayer);
@@ -17981,6 +19796,7 @@ async function saveMarkdownEditor() {
     session.saving = false;
   }
   if (mdEditorSession === session) closeMarkdownEditor();
+  renewAutoBackupPermission();
 }
 
 /** Zurück-Geste bei offenem Editor: wie ✕. → true, wenn sie hier behandelt wurde. */
@@ -18652,10 +20468,14 @@ async function addOwnScores(files) {
   if (!playerSong || !files.length) return;
   const songId = playerSong.id;
   const notPdf = [];
+  const photos = [];
   let added = 0;
   for (const file of files) {
     try {
-      if (!(await validateImportedMediaBlob(file, 'pdf'))) { notPdf.push(file.name); continue; }
+      if (!(await validateImportedMediaBlob(file, 'pdf'))) {
+        ((await identifyFile(file)).kind === 'image' ? photos : notPdf).push(file.name);
+        continue;
+      }
       // Frisch aus der Datenbank — ein Import kann den Song inzwischen geändert haben.
       const song = await DB.metaGet(`song:${songId}`);
       if (!song) return;
@@ -18676,6 +20496,7 @@ async function addOwnScores(files) {
     }
   }
   if (notPdf.length) banner(t('scores.notPdf').replace('{files}', fileNamesPreview(notPdf)), { kind: 'error' });
+  if (photos.length) banner(`${t('scores.photo').replace('{files}', fileNamesPreview(photos))} ${t('scores.photoTip')}`, { kind: 'error' });
   if (added) banner(tPlural(added, 'scores.addedOne', 'scores.addedMany'), { kind: 'ok' });
 }
 
@@ -19011,8 +20832,8 @@ const PRINTABLE_OLD_RULE = '='.repeat(40);
 /**
  * Baut aus den ausgewählten Einträgen gültiges, lesbares Markdown: Kennung,
  * Überschrift, Datum, dann je Song „## Titel“ und darunter der Text (der
- * ist schon im Liedtext-Format; eine eigene Zeile „## …“ kann er nicht
- * enthalten, der Serializer maskiert „#“ am Zeilenanfang).
+ * ist schon im Liedtext-Format). Der Editor maskiert „#“ am Zeilenanfang;
+ * bei älteren Texten geschieht das hier, sonst begänne dort ein neuer Song.
  */
 function printableToMarkdown(kind, heading, items) {
   const lines = [
@@ -19023,7 +20844,7 @@ function printableToMarkdown(kind, heading, items) {
     '',
   ];
   for (const item of items) {
-    lines.push(`## ${String(item.songTitle).replace(/\s+/g, ' ').trim()}`, '', String(item.text).trimEnd(), '');
+    lines.push(`## ${String(item.songTitle).replace(/\s+/g, ' ').trim()}`, '', String(item.text).trimEnd().replace(/^##(?=[ \t])/gm, '\\##'), '');
   }
   return lines.join('\n');
 }
@@ -19041,11 +20862,7 @@ async function exportPrintableFile(kind, heading, items) {
   const type = 'text/markdown;charset=utf-8';
   const file = new File([text], fileName, { type });
 
-  if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: heading }); return; }
-    catch (err) { if (err?.name === 'AbortError') return; }
-  }
-  downloadBlob(new Blob([text], { type }), fileName);
+  await deliverFile(file, { share: !!navigator.canShare?.({ files: [file] }), title: heading });
 }
 
 async function printFlow(kind, label, heading, readErrorCode) {
@@ -19077,20 +20894,24 @@ const PRINTABLE_IMPORT_MAX_ITEMS = 10000;
  * (printableToMarkdown) und das ältere Klartextformat mit „=====“-Linien
  * (dessen Texte sind reiner Text und werden deshalb maskiert). Exporte aus
  * älteren App-Versionen ohne maschinenlesbare Kopfzeile bleiben kompatibel.
+ * Steht ein Titel mehrfach da, kommen seine Texte untereinander. Unlesbare
+ * Einträge kosten nur sich selbst; ihre Titel landen in `skipped`.
  * → [{ songTitle, text }] im Liedtext-Format; wirft WRONG_KIND,
  * INVALID_FORMAT oder TOO_MANY_ITEMS.
  */
-function parsePrintableText(text, expectedKind) {
+function parsePrintableText(text, expectedKind, skipped = []) {
   const normalized = String(text).replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
   const lines = normalized.split('\n');
   const items = [];
-  const seenTitles = new Set();
+  const byTitle = new Map();
   const addItem = (songTitle, entryText) => {
-    if (!songTitle || !entryText.trim()) throw new Error('INVALID_FORMAT');
     const normalizedTitle = normalizeTitle(songTitle);
-    if (seenTitles.has(normalizedTitle)) throw new Error('INVALID_FORMAT');
-    seenTitles.add(normalizedTitle);
-    items.push({ songTitle, text: entryText });
+    if (!normalizedTitle || songTitle.length > BACKUP_MAX_TITLE_LEN || !entryText.trim()) { skipped.push(songTitle || '?'); return; }
+    const same = byTitle.get(normalizedTitle);
+    if (same) { same.text += `\n\n${entryText}`; return; }
+    const item = { songTitle, text: entryText };
+    byTitle.set(normalizedTitle, item);
+    items.push(item);
     if (items.length > PRINTABLE_IMPORT_MAX_ITEMS) throw new Error('TOO_MANY_ITEMS');
   };
 
@@ -19123,7 +20944,7 @@ function parsePrintableText(text, expectedKind) {
 
   for (let i = 0; i < lines.length;) {
     if (lines[i] !== PRINTABLE_OLD_RULE) { i++; continue; }
-    if (i + 2 >= lines.length || lines[i + 2] !== PRINTABLE_OLD_RULE) throw new Error('INVALID_FORMAT');
+    if (i + 2 >= lines.length || lines[i + 2] !== PRINTABLE_OLD_RULE) { skipped.push(lines[i + 1]?.trim() || '?'); i++; continue; }
     const songTitle = lines[i + 1].trim();
     i += 3;
     const content = [];
@@ -19136,11 +20957,15 @@ function parsePrintableText(text, expectedKind) {
 
 async function importPrintableFile(kind, file) {
   if (!file || file.size > PRINTABLE_IMPORT_MAX_BYTES) throw new Error('FILE_TOO_LARGE');
-  const items = parsePrintableText(await file.text(), kind);
+  if ((await identifyFile(file)).kind !== 'text') throw new Error('INVALID_FORMAT');
+  const skipped = [];
+  const items = parsePrintableText(await readTextBlob(file), kind, skipped);
+  const skippedText = skipped.length
+    ? ` ${t('settings.data.importSkipped').replace('{list}', skipped.slice(0, 5).map((x) => `„${x.slice(0, 60)}“`).join(', ') + (skipped.length > 5 ? ' …' : ''))}` : '';
   const label = kind === 'note' ? t('settings.data.importNotesLabel') : t('settings.data.importLyricsLabel');
   const ok = await confirmDialog({
     title: t('settings.data.importConfirmTitle'),
-    text: printableImportText('settings.data.importConfirmText', kind, items.length, label),
+    text: printableImportText('settings.data.importConfirmText', kind, items.length, label) + skippedText,
     okLabel: t('settings.data.importAction'),
   });
   if (!ok) return;
@@ -19199,7 +21024,9 @@ function wirePrintableImport(buttonId, inputId, kind, errorCode) {
       const message = err.message === 'WRONG_KIND'
         ? t('settings.data.importWrongKind')
         : t('settings.data.importInvalid');
-      bannerError(message, errorCode, err);
+      // Eine falsch gewählte Datei ist kein technischer Fehler: ohne Code melden.
+      if (['WRONG_KIND', 'INVALID_FORMAT'].includes(err.message)) banner(message, { kind: 'error' });
+      else bannerError(message, errorCode, err);
     }
   });
 }
@@ -19248,7 +21075,7 @@ function updateMediaSession() {
     ms.metadata = new MediaMetadata({
       title: playerSong.title,
       artist: voiceLabel || t('player.mediaArtistFallback'),
-      album: (playerSong.collections || [])[0] || 'BVG',
+      album: (playerSong.collections || [])[0] || '',
       artwork: [{ src: './icon-512.png', sizes: '512x512', type: 'image/png' }],
     });
   } catch { /* ältere Browser ohne MediaMetadata */ }
@@ -19264,16 +21091,13 @@ function updateMediaSession() {
   set('seekto', (d) => { if (d?.seekTime != null) updateSeekUI(audioSeek(d.seekTime)); });
   // Dieselbe Bedeutung wie die Knöpfe im Player: außerhalb einer Playlist
   // führt „weiter" durch die Bibliothek, statt gar nichts zu tun.
-  set('previoustrack', async () => {
-    if (audioPreview) await endRecordingPreview();
-    if (playQueue) playlistStep(-1);
-  });
+  set('previoustrack', playerBack);
   set('nexttrack', async () => {
     // Wie beim Knopf im Player: läuft eine REC-Vorschau, erst sauber
     // beenden statt sie beim Songwechsel hängen zu lassen.
     if (audioPreview) await endRecordingPreview();
     if (playQueue) playlistStep(1);
-    else goToNextLibrarySong(Audio.playing);
+    else goToNextLibrarySong(audioWanted());
   });
 
   updateMediaPosition();
@@ -19389,10 +21213,12 @@ function playlistToText(pl) {
   return [`# ${pl.name}`, ...pl.songTitles.map((title, i) => `${i + 1}. ${title}`)].join('\n') + '\n';
 }
 
-/** Ordnet einen Titel einem Song zu — über den normalisierten Titel (4.5). */
+/** Ordnet einen Titel einem Song zu — über den normalisierten Titel (4.5), sonst über einen früheren (siehe songAliases). */
 function findSongByTitle(songs, title) {
   const norm = normalizeTitle(title);
-  return songs.find((s) => s.normTitle === norm) || null;
+  if (!norm) return null;
+  return songs.find((s) => s.normTitle === norm)
+    || songs.find((s) => Array.isArray(s.aliases) && s.aliases.includes(norm)) || null;
 }
 
 async function savePlaylist(pl) {
@@ -19486,6 +21312,7 @@ $('#pl-input').addEventListener('change', async (e) => {
     return;
   }
   try {
+    if ((await identifyFile(file)).kind !== 'text') { banner(t('playlists.notText'), { kind: 'error' }); return; }
     const text = await readTextBlob(file);
     await createPlaylistFromText(text, file.name.replace(/\.txt$/i, ''));
   } catch (err) {
@@ -20820,15 +22647,34 @@ async function sharePlaylistFile(pl) {
   const fileName = `${String(pl.name ?? '').replace(/[\\/:*?"<>|]/g, '_')}.txt`;
   const file = new File([text], fileName, { type: 'text/plain' });
 
-  if (navigator.canShare?.({ files: [file] })) {
-    try {
-      await navigator.share({ files: [file], title: pl.name });
-      return;
-    } catch (err) {
-      if (err?.name === 'AbortError') return;
+  await deliverFile(file, { share: !!navigator.canShare?.({ files: [file] }), title: pl.name });
+}
+
+/**
+ * Gibt eine Datei weiter: `share` = Teilen-Menü des Handys, sonst Download.
+ * Bewusst ohne `text`: Manche Ziele nehmen dann nur den Text und lassen die
+ * Datei fallen; der Name steckt ohnehin in der Datei.
+ *
+ * Teilen erlaubt der Browser nur kurz nach einem Tipp. Hat das Umwandeln
+ * länger gedauert, fragt ein Dialog nach — der Tipp darauf erlaubt es wieder.
+ *
+ * @returns {Promise<'shared'|'saved'|'canceled'>}
+ */
+async function deliverFile(file, { share, title, quiet = false }) {
+  for (let ask = false; share; ask = true) {
+    if (ask && !await confirmDialog({
+      title: t('share.readyTitle'), text: t('share.readyText').replace('{file}', file.name),
+      okLabel: t('share.now'), cancelLabel: t('common.download'),
+    })) break;
+    try { await navigator.share({ files: [file], title }); return 'shared'; }
+    catch (err) {
+      if (err?.name === 'AbortError') return 'canceled';
+      if (ask || err?.name !== 'NotAllowedError') break;
     }
   }
-  downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), fileName);
+  downloadBlob(file, file.name);
+  if (!quiet) banner(t('share.saved').replace('{file}', file.name), { kind: 'ok', timeout: 6000 });
+  return 'saved';
 }
 
 function downloadBlob(blob, fileName) {
@@ -20927,11 +22773,11 @@ function playlistStep(delta, autoplay) {
   playQueue.index = i;
   if (playerSong && playerSong.id === playQueue.items[i].id) {
     updateSeekUI(audioSeek(0));
-    if (autoplay ?? Audio.playing) audioPlay().then(() => setPlayIcon(Audio.playing));
+    if (autoplay ?? audioWanted()) audioPlay().then(() => setPlayIcon(Audio.playing));
     renderQueue();
     return;
   }
-  pendingAutoPlay = autoplay ?? Audio.playing;
+  pendingAutoPlay = autoplay ?? audioWanted();
   navigate(`#song/${playQueue.items[i].id}`, { replace: true });
 }
 
@@ -21674,12 +23520,13 @@ async function buildBackupParts(opts, onProgress, { sink = null, dry = false, ex
     onProgress?.(doneBytes);
   };
 
-  await emit(`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(dry ? '' : (exportedAt || new Date().toISOString()))}`);
+  await emit(`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"dataVersion":${DATA_VERSION},"exportedAt":${JSON.stringify(dry ? '' : (exportedAt || new Date().toISOString()))}`);
   await emit(`,"songs":${JSON.stringify(songs
     .sort((a, b) => collator.compare(a.title, b.title))
     .map((s) => ({
       title: s.title, voices: s.tracks.map((t) => t.voice),
       artist: s.artist || null, lyrics: s.lyrics || null,
+      ...(s.aliases?.length ? { aliases: s.aliases } : {}),
     })))}`);
 
   if (opts.settings) {
@@ -21951,7 +23798,16 @@ $('#btn-backup-export').addEventListener('click', async () => {
   const result = await showBackupOptionsDialog();
   if (!result) return;
   const { estimatedBytes, ...opts } = result;
+  await createManualBackup(opts, estimatedBytes);
+});
 
+/** „Jetzt sichern“: ohne Rückfrage alles, was sich nicht neu importieren lässt. */
+async function quickBackup() {
+  const est = await backupSizeEstimate();
+  await createManualBackup({ ...AUTO_BACKUP_DEFAULT_SCOPE, recordings: est.recCount > 0 }, est.textBytes + est.recAudioBytes);
+}
+
+async function createManualBackup(opts, estimatedBytes) {
   const showProgress = estimatedBytes > BACKUP_PROGRESS_THRESHOLD;
   const progress = showProgress ? showBackupProgressDialog(estimatedBytes) : null;
   const heavy = opts.songAudio || opts.recordings;
@@ -21967,14 +23823,21 @@ $('#btn-backup-export').addEventListener('click', async () => {
     progress?.close();
     closeBanner?.();
 
-    let shared = false;
-    if (navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: t('backup.shareTitle') }); shared = true; }
-      catch (err) { if (err?.name === 'AbortError') return; }
+    const how = await deliverFile(file, { share: !!navigator.canShare?.({ files: [file] }), title: t('backup.shareTitle'), quiet: true });
+    if (how === 'canceled') return;
+    const at = new Date().toISOString();
+    if (how === 'saved') {
+      // Ob ein Download ankommt, erfährt die App nicht. Nur eine Sicherung, die
+      // es wirklich gibt, soll die Erinnerung stillen.
+      const arrived = await confirmDialog({
+        title: t('backup.arrivedTitle'),
+        text: t('backup.arrivedText').replace('{file}', fileName),
+        okLabel: t('backup.arrivedYes'), cancelLabel: t('backup.arrivedNo'),
+      });
+      if (!arrived) { banner(t('backup.arrivedHelp'), { timeout: 12000 }); return; }
     }
-    if (!shared) downloadBlob(new Blob(blobParts, { type: 'application/json' }), fileName);
 
-    await saveSettings({ lastBackupAt: new Date().toISOString() });
+    await saveSettings({ lastBackupAt: at });
     renderBackupAge();
     updateBackupReminder();
     const parts = [];
@@ -21991,7 +23854,7 @@ $('#btn-backup-export').addEventListener('click', async () => {
     closeBanner?.();
     bannerError(t('backup.createFailed'), 'BACKUP-EXPORT', err);
   }
-});
+}
 
 $('#btn-backup-import').addEventListener('click', () => {
   startBackupRestore().catch((err) => bannerError(t('backup.restoreIncomplete'), 'BACKUP-RESTORE', err));
@@ -22230,7 +24093,7 @@ async function autoBackupDirHandle() {
 
 function autoBackupErrorKind(err) {
   if (err?.name === 'NotFoundError') return 'notFound';
-  if (err?.name === 'QuotaExceededError') return 'quota';
+  if (isDiskFullError(err)) return 'quota';
   if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') return 'permission';
   return 'failed';
 }
@@ -22410,6 +24273,29 @@ async function autoBackupPass(reason) {
     if (outcome === 'written' || before !== `${autoBackup.needsPermission}|${autoBackup.lastError}`) {
       updateBackupReminder().catch(() => {});
     }
+  }
+}
+
+/**
+ * Gleich nach einem bewussten „Speichern“ die Ordner-Erlaubnis erneuern: Auf
+ * Android verfällt sie bei fast jedem App-Start, und fragen darf die App nur
+ * nach einem Fingertipp. Höchstens einmal je Sitzung, und nie im Weg.
+ */
+let autoBackupAsked = false;
+async function renewAutoBackupPermission() {
+  if (autoBackupAsked || !settings.autoBackupEnabled || !autoBackupSupported()) return;
+  try {
+    const dir = await autoBackupDirHandle();
+    if (!dir || await dir.queryPermission({ mode: 'readwrite' }) !== 'prompt') return;
+    if (navigator.userActivation && !navigator.userActivation.isActive) return;
+    autoBackupAsked = true;
+    if (await dir.requestPermission({ mode: 'readwrite' }) !== 'granted') return;
+    autoBackup.needsPermission = false;
+    renderAutoBackupUi();
+    updateBackupReminder();
+    await runAutoBackup('start');
+  } catch (err) {
+    console.warn('[auto-backup] Erlaubnis', err?.name);
   }
 }
 
@@ -22655,20 +24541,48 @@ async function startBackupRestore() {
  */
 async function startFirstRun() {
   try {
-    const [songs, recordings] = await Promise.all([DB.metaByType('song'), DB.metaByType('recording')]);
-    if (!songs.length && !recordings.length) {
-      const restore = await confirmDialog({
+    if (dataLoss) await offerDataLossRestore();
+    else if (!dataTotal(await dataCounts())) {
+      const choice = await choiceDialog({
         title: t('welcome.title'),
-        text: t('welcome.text'),
-        okLabel: t('welcome.restore'),
-        cancelLabel: t('welcome.fresh'),
+        text: `${t('welcome.text')}${isIOSDevice && isStandalone() ? ` ${t('welcome.textIos')}` : ''}`,
+        options: [
+          { value: 'fresh', label: t('welcome.fresh'), primary: true },
+          { value: 'restore', label: t('welcome.restore') },
+        ],
+        cancelLabel: null,
       });
-      if (restore) await startBackupRestore();
+      if (choice === 'restore') await startBackupRestore();
     }
   } catch (err) {
     logAppError('WILLKOMMEN', err);
   }
-  openOnboarding();
+  if (!settings.setupDoneAt) openOnboarding();
+}
+
+/** Der Browser hat die Daten gelöscht: sagen, was weg ist, und den Weg zurück anbieten. */
+async function offerDataLossRestore() {
+  const { memo, copy } = dataLoss;
+  const list = dataCountsText(memo);
+  const text = [
+    t('loss.text'),
+    list ? t('loss.before').replace('{list}', list) : '',
+    memo.backupAt ? t('loss.backup').replace('{date}', new Date(memo.backupAt).toLocaleDateString(currentLocale(), { dateStyle: 'medium' })) : '',
+    copy ? t('loss.copy').replace('{list}', dataCountsText(copy)) : '',
+    t('loss.songs'),
+  ].filter(Boolean).join(' ');
+  const choice = await choiceDialog({
+    title: t('loss.title'), text,
+    options: [
+      copy && { value: 'copy', label: t('copy.rescue'), primary: true },
+      { value: 'restore', label: t('welcome.restore'), primary: !copy },
+      { value: 'fresh', label: t('loss.fresh') },
+    ].filter(Boolean),
+    cancelLabel: t('common.later'),
+  });
+  // Danach lädt die App neu; bei einem Fehler bleibt alles, wie es ist.
+  if (choice === 'copy') { await rescueFromSafetyCopy(); return; }
+  if (choice === 'fresh' || (choice === 'restore' && await startBackupRestore())) await settleDataLoss();
 }
 
 function initAutoBackup() {
@@ -22752,7 +24666,7 @@ async function buildSongPackageParts(song, opts, onProgress) {
   const report = (rawSize) => { doneBytes += rawSize || 0; onProgress?.(audioTotal > 0 ? Math.min(1, doneBytes / audioTotal) : 1); };
 
   const counts = { loops: 0, notes: 0, lyricsNotes: 0, recordings: 0, tracks: 0, scores: 0, routines: 0 };
-  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"song"`];
+  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"dataVersion":${DATA_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"song"`];
   parts.push(`,"songs":${JSON.stringify([{
     title: song.title, voices: (song.tracks || []).map((tr) => tr.voice),
     artist: song.artist || null, lyrics: song.lyrics || null,
@@ -22832,12 +24746,7 @@ async function exportSong(song, anchorBtn) {
     const { parts } = await buildSongPackageParts(song, opts, (fraction) => progress.update(fraction));
     progress.close();
     const file = new File(parts, fileName, { type: 'application/json' });
-    if (action === 'share') {
-      try { await navigator.share({ files: [file], title: song.title, text: fileName }); return; }
-      catch (err) { if (err?.name === 'AbortError') return; }
-    }
-    downloadBlob(new Blob(parts, { type: 'application/json' }), fileName);
-    banner(t('song.export.done').replace('{song}', song.title).replace('{size}', fmtBytes(file.size)), { kind: 'ok' });
+    await deliverFile(file, { share: action === 'share', title: song.title });
   } catch (err) {
     progress.close();
     bannerError(t('song.export.failed'), 'SONG-EXPORT', err);
@@ -22983,7 +24892,7 @@ function sanitizeRecAnchor(anchor) {
  * kaputter Eintrag wird übersprungen, nicht die ganze Sicherung verworfen",
  * und das soll so bleiben (siehe AP-01-Notiz zu Alles-oder-nichts-Rollback).
  */
-function validateBackupSkeleton(data) {
+function validateBackupSkeleton(data, pkg = null) {
   if (!data || typeof data !== 'object') {
     throw new Error('Diese Sicherung hat kein gültiges Grundgerüst.');
   }
@@ -23001,8 +24910,19 @@ function validateBackupSkeleton(data) {
   checkArray('lyricsNotes', BACKUP_MAX_LYRICS_NOTES);
   checkArray('recordings', BACKUP_MAX_RECORDINGS);
   checkArray('recChains', BACKUP_MAX_REC_CHAINS);
-  checkArray('songAudio', BACKUP_MAX_SONGS);
+  // Die Rückfrage eines Song-Pakets nennt nur einen Song, also darf auch nur
+  // einer dazukommen.
+  checkArray('songs', pkg === 'song' ? 1 : BACKUP_MAX_SONGS);
+  checkArray('songAudio', pkg === 'song' ? 1 : BACKUP_MAX_SONGS);
+  checkArray('routines', BACKUP_MAX_SONGS + BACKUP_MAX_PLAYLISTS);
 
+}
+
+/** Frühere Titel aus einer Sicherung; keine, die hier schon ein Song trägt. */
+function backupAliases(raw, songs) {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((n) => typeof n === 'string' && n.length <= BACKUP_MAX_TITLE_LEN).map(normalizeTitle))]
+    .filter((n) => n && !songs.some((s) => s.normTitle === n || s.aliases?.includes(n))).slice(-SONG_MAX_ALIASES);
 }
 
 /**
@@ -23167,13 +25087,17 @@ async function restoreBackup(...args) {
 }
 
 async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = false } = {}) {
-  validateBackupSkeleton(data);
+  validateBackupSkeleton(data, pkg);
+  migrateBackup(data);
   const {
     resolveAudioBlob = async (v, mimeType) => base64ToBlob(v, mimeType),
     resolveAudioSize = async (v) => base64Size(v.length, v.slice(-2)),
   } = audio;
   const listOf = (v) => (Array.isArray(v) ? v.filter(isPlainObject) : []);
-  const songs = await DB.metaByType('song').catch(() => []);
+  // Ohne Auffangen: gälte „nicht lesbar" als „leer", ersetzten die Einträge der
+  // Datei vorhandene Songs samt Stimmen.
+  const songs = await DB.metaByType('song');
+  const songByKey = async (key) => songs.find((s) => s.key === key) || null;
   const songsInDb = new Set(songs.map((s) => s.key)); // Fehlt einer davon später, wurde er zwischendurch gelöscht.
   const loops = listOf(data.loops);
   const playlists = listOf(data.playlists);
@@ -23186,7 +25110,13 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   const songAudioWithTracks = songAudioIn.filter((x) => Array.isArray(x?.tracks) && x.tracks.length).length;
   const ownScoresIn = songAudioIn.reduce((n, x) => n + (Array.isArray(x?.scores) ? x.scores.filter((sc) => sc?.own === true).length : 0), 0);
   const songMetaIn = Array.isArray(data.songs) ? data.songs : [];
-  const matched = loops.filter((l) => findSongByTitle(songs, l.songTitle ?? '')).length;
+  const foundIn = [
+    [songMetaIn.length, 'common.songOne', 'common.songMany'], [recordingsIn.length, 'count.recOne', 'count.recMany'],
+    [loops.length, 'count.loopOne', 'count.loopMany'], [notes.length, 'count.noteOne', 'count.noteMany'],
+    [lyricsNotes.length, 'count.lyricsOne', 'count.lyricsMany'], [playlists.length, 'count.playlistOne', 'count.playlistMany'],
+    [ownScoresIn, 'backup.createdOwnScoresOne', 'backup.createdOwnScoresMany'],
+  ].filter(([n]) => n).map(([n, one, many]) => tPlural(n, one, many));
+  if (songAudioWithTracks) foundIn.push(t('backup.restoreConfirmAudio').replace('{songs}', tPlural(songAudioWithTracks, 'common.songOne', 'common.songMany')));
 
   // Nur noch Zusammenführen — „Alles ersetzen" ist als Datenverlust-Falle
   // entfernt: wer wirklich bei null anfangen will, löscht vorher von Hand
@@ -23213,15 +25143,14 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     okLabel: t('rec.chain.importOk'),
   } : {
     title: t('backup.restoreConfirmTitle'),
-    text: t('backup.restoreConfirmFound').replace('{loops}', tPlural(loops.length, 'count.loopOne', 'count.loopMany')).replace('{notes}', tPlural(notes.length, 'count.noteOne', 'count.noteMany'))
-        .replace('{lyrics}', tPlural(lyricsNotes.length, 'count.lyricsOne', 'count.lyricsMany'))
-        .replace('{playlists}', tPlural(playlists.length, 'count.playlistOne', 'count.playlistMany'))
-        .replace('{recs}', recordingsIn.length ? t('backup.restoreConfirmRecs').replace('{recs}', tPlural(recordingsIn.length, 'count.recOne', 'count.recMany')) : '')
-        .replace('{audio}', (songAudioWithTracks ? t('backup.restoreConfirmAudio').replace('{songs}', tPlural(songAudioWithTracks, 'common.songOne', 'common.songMany')) : '')
-          + (!songAudioWithTracks && ownScoresIn ? t('backup.restoreConfirmOwnScores').replace('{scores}', tPlural(ownScoresIn, 'backup.createdOwnScoresOne', 'backup.createdOwnScoresMany')) : ''))
-        + ' '
-        + t('backup.restoreConfirmMatched').replace('{matched}', matched).replace('{unmatched}', loops.length - matched)
-        + (isPlainObject(data.practice) ? ` ${t('backup.restoreConfirmPractice')}` : ''),
+    text: [
+      foundIn.length ? t('backup.restoreConfirmFound').replace('{list}', foundIn.join(', ')) : '',
+      // Ohne Ton in der Datei ist das der wichtigste Satz: Sonst wirkt das
+      // Gerät nach dem Einspielen kaputt.
+      songMetaIn.length && !songAudioWithTracks ? t('backup.restoreConfirmNoAudio') : '',
+      isPlainObject(data.practice) ? t('backup.restoreConfirmPractice') : '',
+      t('backup.restoreConfirmKeep'),
+    ].filter(Boolean).join(' '),
     okLabel: t('common.merge'),
   });
   if (!ok) return false;
@@ -23329,8 +25258,9 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       const existingSong = findSongByTitle(songs, title);
       // Der Datensatz entsteht nur im Speicher — das Schreiben übernimmt der
       // Batch, damit bei einem Abbruch kein leerer Song zurückbleibt.
+      const { id } = existingSong || await songSlot(normTitle, songByKey);
       const song = existingSong || {
-        key: `song:${hashId(normTitle)}`, type: 'song', id: hashId(normTitle),
+        key: `song:${id}`, type: 'song', id,
         title, normTitle,
         artist: typeof s.artist === 'string' ? s.artist : undefined,
         collections: [], tracks: [], scores: [],
@@ -23434,19 +25364,22 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
         const lyricsOk = typeof meta.lyrics === 'string' && meta.lyrics && meta.lyrics.length <= BACKUP_MAX_TEXT_LEN;
         let changed = false;
         if (!known.lyrics && lyricsOk) { known.lyrics = meta.lyrics; changed = true; }
-        if (!known.artist && typeof meta.artist === 'string' && meta.artist) { known.artist = meta.artist; changed = true; }
+        if (!known.artist && typeof meta.artist === 'string' && meta.artist && meta.artist.length <= BACKUP_MAX_TITLE_LEN) { known.artist = meta.artist; changed = true; }
         if (changed) { filledSongs.push(known); lyricsFilled++; }
         continue;
       }
       const title = meta.title.trim();
       const normTitle = normalizeTitle(title);
+      const { id } = await songSlot(normTitle, songByKey);
       const song = {
-        key: `song:${hashId(normTitle)}`, type: 'song', id: hashId(normTitle),
+        key: `song:${id}`, type: 'song', id,
         title, normTitle, collections: [], tracks: [], scores: [],
         lyrics: typeof meta.lyrics === 'string' && meta.lyrics.length <= BACKUP_MAX_TEXT_LEN ? meta.lyrics : null,
         importedAt: new Date().toISOString(),
       };
-      if (typeof meta.artist === 'string') song.artist = meta.artist;
+      if (typeof meta.artist === 'string' && meta.artist.length <= BACKUP_MAX_TITLE_LEN) song.artist = meta.artist;
+      const aliases = backupAliases(meta.aliases, songs);
+      if (aliases.length) song.aliases = aliases;
       if (song.lyrics) lyricsFilled++;
       metadataSongs.push(song);
       songs.push(song);
@@ -23501,7 +25434,8 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       songTitle: l.songTitle || '',      // bleibt erhalten, auch ohne Song
       name: l.name || 'Abschnitt',
       start: l.start, end: l.end,
-      createdAt: new Date().toISOString(),
+      // Zeitpunkt der Sicherung, nicht jetzt: der Loop ist ja gesichert.
+      createdAt: isoOrNow(data.exportedAt),
     });
     freshLoops++;
   }
@@ -23717,15 +25651,15 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   }
 
 
+  // Alles, was hier jetzt liegt, steht in der eingespielten Datei.
+  if (freshDevice && !pkg && !truncated && !Number.isNaN(Date.parse(data.exportedAt)) && !settings.lastBackupAt) {
+    await saveSettings({ lastBackupAt: data.exportedAt });
+  }
   await renderPlaylists();
   await renderSettings();
   if (truncated) banner(t('backup.restoreTruncated'), { kind: 'error', timeout: 0 });
-  if (playerSong) {
-    // Der offene Song kann Stimmen, Noten oder Liedtext bekommen haben.
-    const current = await DB.metaGet(playerSong.key).catch(() => null);
-    if (current) Object.assign(playerSong, { tracks: current.tracks, scores: current.scores, lyrics: current.lyrics });
-  }
-  if (playerSong) { await loadSongNote(); await loadSongLyricsNote(); }
+  // Der offene Song kann Stimmen, Noten oder Liedtext bekommen haben.
+  await refreshOpenSong();
   if (pkg === 'song') {
     // `relinked`: Loops, Notizen und RECs, die beim Löschen des Songs nur vom
     // Song gelöst wurden (detachSongLinks), hängen jetzt wieder an ihm — sie
@@ -23733,7 +25667,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     const parts = songPackageParts({
       lyrics: lyricsFilled > 0, loops: addedLoops, notes: addedNotes, lyricsNotes: addedLyricsNotes,
       recordings: addedRecordings, tracks: tracksRestored, scores: scoresRestored,
-    });
+    }) || (songsTouched.size && !relinked ? t('song.import.partsNone') : '');
     const message = parts
       ? t('song.import.done').replace('{song}', songTitleIn).replace('{parts}', parts)
         + (songsSkipped ? t('song.import.audioKept') : '') + (relinked ? t('song.import.relinked') : '')
@@ -23755,13 +25689,14 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   const nRecs = (n) => tPlural(n, 'count.recOne', 'count.recMany');
   const nSongs = (n) => tPlural(n, 'common.songOne', 'common.songMany');
   const nScores = (n) => tPlural(n, 'count.scoreOne', 'count.scoreMany');
-  banner(t('backup.restoreMain')
-      .replace('{loops}', nLoops(addedLoops))
-      .replace('{notes}', nNotes(addedNotes))
-      .replace('{playlists}', tPlural(addedPl, 'count.playlistOne', 'count.playlistMany'))
-    + (addedLyricsNotes ? t('backup.restoreLyrics').replace('{lyrics}', nLyrics(addedLyricsNotes)) : '')
-    + (addedRecordings ? t('backup.restoreRecs').replace('{recs}', nRecs(addedRecordings)) : '')
-    + (addedChains ? t('backup.restoreChains').replace('{chains}', tPlural(addedChains, 'rec.chain.countOne', 'rec.chain.countMany')) : '')
+  const addedList = [
+    [addedRecordings, nRecs], [addedLoops, nLoops], [addedNotes, nNotes], [addedLyricsNotes, nLyrics],
+    [addedPl, (n) => tPlural(n, 'count.playlistOne', 'count.playlistMany')],
+    [addedChains, (n) => tPlural(n, 'rec.chain.countOne', 'rec.chain.countMany')],
+  ].filter(([n]) => n).map(([n, text]) => text(n)).join(', ');
+  const needImport = songMetaIn.length > 0 && !songAudioWithTracks && songs.some((s) => !s.tracks?.length);
+  const nothingNew = !addedList && !songsTouched.size && !tracksRestored && !scoresRestored && !practiceRestored.tools && !practiceRestored.progress;
+  banner((addedList ? t('backup.restoreMain').replace('{list}', addedList) : nothingNew ? t('backup.restoreNothing') : '')
     + (songsTouched.size ? t('backup.restoreSongs').replace('{songs}', nSongs(songsTouched.size)) : '')
     + (tracksRestored ? t('backup.restoreTracks').replace('{tracks}', tPlural(tracksRestored, 'count.trackOne', 'count.trackMany')) : '')
     + (scoresRestored ? t('backup.restoreScores').replace('{scores}', nScores(scoresRestored)) : '')
@@ -23776,8 +25711,9 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     + (discardedRecordings ? t('backup.restoreDiscardedRecs').replace('{recs}', nRecs(discardedRecordings)) : '')
     + (discardedTracks ? t('backup.restoreDiscardedTracks')
         .replace('{tracks}', tPlural(discardedTracks, 'count.trackOne', 'count.trackMany')) : '')
-    + (discardedScores ? t('backup.restoreDiscardedScores').replace('{scores}', nScores(discardedScores)) : ''),
-    { kind: 'ok' });
+    + (discardedScores ? t('backup.restoreDiscardedScores').replace('{scores}', nScores(discardedScores)) : '')
+    + (needImport ? ` ${t('backup.restoreImportSongs')}` : ''),
+    { kind: 'ok', ...(needImport ? { timeout: 0, action: { label: t('player.repair'), onClick: () => showView('import') } } : {}) });
   return true;
 }
 
@@ -23903,6 +25839,20 @@ function backupReminderDue({ days, workCount, recCount }) {
 async function updateBackupReminder() {
   const box = $('#backup-reminder');
 
+  if (safetyCopy.status === 'frozen' && !safetyCopy.dismissed) {
+    box.textContent = '';
+    box.append(
+      el('p', { style: 'margin:0 0 10px', text: safetyCopyText() }),
+      el('div', { style: 'display:flex; flex-wrap:wrap; gap:8px' },
+        el('button', { class: 'btn', type: 'button', text: t('copy.rescue'), onclick: () => rescueFromSafetyCopy() }),
+        el('button', { class: 'btn', type: 'button', text: t('common.later'),
+          onclick: () => { safetyCopy.dismissed = true; updateBackupReminder(); } }),
+        el('button', { class: 'btn', type: 'button', text: t('copy.delete'),
+          onclick: () => askDeleteSafetyCopy().catch((err) => bannerError(t('copy.failed'), 'COPY', err)) })));
+    box.hidden = false;
+    return;
+  }
+
   // Hängt die automatische Sicherung (Erlaubnis fehlt, Ordner weg, Speicher
   // voll), sagt die Songs-Seite das — sonst wiegte sie sich in Sicherheit.
   const autoProblem = settings.autoBackupEnabled && autoBackupSupported()
@@ -23957,19 +25907,19 @@ async function updateBackupReminder() {
       text: days === null
         ? t('backup.reminderUnsaved').replace('{count}', tPlural(workCount, 'count.ownItemOne', 'count.ownItemMany'))
         : tPlural(days, 'backup.reminderDaysOne', 'backup.reminderDaysMany') }),
-    el('div', { style: 'display:flex; gap:8px' },
-      // Wo es geht, gleich die automatische Sicherung anbieten — dann kommt
-      // diese Erinnerung gar nicht erst wieder.
+    el('div', { style: 'display:flex; flex-wrap:wrap; gap:8px' },
+      el('button', { class: 'btn', type: 'button', text: t('backup.backupNow'),
+        onclick: () => {
+          box.hidden = true;
+          quickBackup().catch((err) => bannerError(t('backup.createFailed'), 'BACKUP-EXPORT', err));
+        } }),
       autoBackupSupported() && !settings.autoBackupEnabled
         ? el('button', { class: 'btn', type: 'button', text: t('autoBackup.setupTitle'),
           onclick: () => {
             box.hidden = true;
             setupAutoBackup().catch((err) => bannerError(t('autoBackup.failed'), 'AUTO-BACKUP', err));
           } })
-        : el('button', { class: 'btn', type: 'button', text: t('backup.backupNow'),
-          // Öffnet direkt den Sicherungs-Dialog — kein Umweg über die
-          // (zugeklappte) Einstellungs-Karte.
-          onclick: () => { box.hidden = true; $('#btn-backup-export').click(); } }),
+        : null,
       el('button', { class: 'btn', type: 'button', text: t('common.later'),
         onclick: () => { reminderDismissed = true; box.hidden = true; } })));
   box.hidden = false;
@@ -23979,9 +25929,10 @@ async function updateBackupReminder() {
    KOMPATIBILITÄTSHINWEIS — die App ist noch in Entwicklung; das Datenformat
    von Notizen/Liedtexten/Loops/RECs kann sich bis zur finalen Version noch
    ändern, sodass eine Übernahme beim Update nicht garantiert ist. Der
-   Hinweis erscheint bei der ersten Nutzung, nach einer Aktualisierung, die
+   Hinweis erscheint nach einer Aktualisierung, die
    das gespeicherte Datenformat ändert (DATA_VERSION, siehe unten), sowie nach
-   3, 7 und 30 Tagen — Tages-Schwellen je nur einmal
+   3, 7 und 30 Tagen — nicht gleich beim ersten Start, da gibt es noch nichts
+   zu verlieren — Tages-Schwellen je nur einmal
    (siehe settings.compatWarningsShown).
 
    Früher kam er nach JEDER Aktualisierung — bei mehreren Releases am Tag
@@ -24012,6 +25963,18 @@ const DATA_MIGRATIONS = {
   // 2: async () => { … },
 };
 
+/**
+ * Dasselbe für den Inhalt einer Sicherung, `(data) => void`, je Zielversion:
+ * Sie kann aus einer Fassung vor der Umstellung stammen. Zu jeder Umstellung
+ * oben, die ein gesichertes Feld betrifft, gehört hier eine.
+ */
+const BACKUP_MIGRATIONS = {};
+
+function migrateBackup(data) {
+  const from = Number.isInteger(data.dataVersion) ? data.dataVersion : 1;
+  for (let v = from + 1; v <= DATA_VERSION; v++) BACKUP_MIGRATIONS[v]?.(data);
+}
+
 /** @returns {Promise<boolean>} ob sich das Datenformat seit dem letzten Start geändert hat */
 async function runDataMigrations() {
   if (settingsLoadFailed) return false;
@@ -24029,6 +25992,14 @@ async function runDataMigrations() {
     dlog('data:newer-than-app', { seen, app: DATA_VERSION });
     return false;
   }
+  // Nur ein Fenster stellt um; ein zweites wartet und findet es dann erledigt vor.
+  if (navigator.locks?.request) return navigator.locks.request('chorapp-umstellung', () => migrateData());
+  return migrateData();
+}
+
+async function migrateData() {
+  const stored = await DB.metaGet(SETTINGS_KEY);
+  const seen = Number.isInteger(stored?.dataVersion) ? stored.dataVersion : DATA_VERSION;
   for (let v = seen + 1; v <= DATA_VERSION; v++) {
     const migrate = DATA_MIGRATIONS[v];
     if (migrate) {
@@ -24065,8 +26036,7 @@ function showCompatWarningDialog() {
 
 async function checkCompatWarning() {
   if (!settings.firstUseAt) {
-    await saveSettings({ firstUseAt: new Date().toISOString(), compatWarningsShown: [0] });
-    showCompatWarningDialog();
+    await saveSettings({ firstUseAt: new Date().toISOString(), compatWarningsShown: [] });
     return;
   }
 
@@ -24329,6 +26299,10 @@ function runSelfTests() {
     }
     try { parsePrintableText(md, 'note'); failed.push('Markdown-Export: falsche Art müsste abgelehnt werden'); }
     catch (err) { if (err.message !== 'WRONG_KIND') failed.push('Markdown-Export: falsche Art nicht eindeutig erkannt'); }
+    const skipped = [];
+    const messy = parsePrintableText(printableToMarkdown('note', 'N', [
+      { songTitle: 'A', text: 'eins\n## zwei' }, { songTitle: 'a', text: 'drei' }, { songTitle: 'Leer', text: ' ' }]), 'note', skipped);
+    if (JSON.stringify(messy) !== '[{"songTitle":"A","text":"eins\\n\\\\## zwei\\n\\ndrei"}]' || skipped.join() !== 'Leer') failed.push(`parsePrintableText: ${JSON.stringify(messy)} / ${skipped}`);
     const foreign = parsePrintableText('# Meine Notizen\n\nVorspann\n\n## Song X\nText *x*\n\n### Unterpunkt\n## Song Y\n\n- a\n', 'note');
     if (foreign.length !== 2 || foreign[0].text !== 'Text *x*\n\n### Unterpunkt' || foreign[1].text !== '- a') {
       failed.push('Fremde Markdown-Datei müsste nach „## Titel“ gelesen werden');
@@ -24547,10 +26521,10 @@ function runSelfTests() {
   // … liegt in der Bibliothek schon S2 als Sopran, tauschen die beiden.
   checks++;
   dupScan.existing = { tracks: [{ voice: 'SOP', fileName: 'Lied S2.mp3', size: 2 }] };
-  preferStoredDuplicate(dupScan);
+  keepStoredVoices(dupScan);
   if (dupScan.tracks.find((tr) => tr.voice === 'SOP')?.fileName !== 'Lied S2.mp3'
       || dupScan.tracks.find((tr) => tr.voice === 'OTHER')?.dupOf !== 'SOP') {
-    failed.push('preferStoredDuplicate: gespeicherte Datei müsste ihre Stimme behalten');
+    failed.push('keepStoredVoices: gespeicherte Datei müsste ihre Stimme behalten');
   }
 
   // Dropbox-Abgleich: Status über den Hash, ohne gespeicherten Hash über die Größe.
@@ -24623,14 +26597,14 @@ function runSelfTests() {
       pdfEntries: [{ name: 'a.pdf', size: 1, remoteVersion: 'p1' }, { name: 'b.pdf', size: 1, remoteVersion: 'pX' }, { name: 'c.pdf', size: 3, remoteVersion: 'p3' }],
       lyricsEntry: { name: 'Text.txt', size: 1, remoteVersion: 'l1' },
     };
-    markDropboxExtras(song);
+    markExtras(song);
     const got = song.extras.map((x) => `${x.entry.name}:${x.status}`).join(',');
     if (got !== 'b.pdf:changed,c.pdf:new' || song.lyricsEntry.status !== 'unknown') {
-      failed.push(`markDropboxExtras: ${got}, Liedtext ${song.lyricsEntry.status}`);
+      failed.push(`markExtras: ${got}, Liedtext ${song.lyricsEntry.status}`);
     }
     song.existing.lyricsRemoteVersion = 'l0';
-    markDropboxExtras(song);
-    if (!song.extras.some((x) => x.kind === 'lyrics' && x.status === 'changed')) failed.push('markDropboxExtras: geänderter Liedtext fehlt');
+    markExtras(song);
+    if (!song.extras.some((x) => x.kind === 'lyrics' && x.status === 'changed')) failed.push('markExtras: geänderter Liedtext fehlt');
   }
 
   // Was die Prüfung beim Start meldet.
@@ -24994,6 +26968,25 @@ function runSelfTests() {
     failed.push('ohne Alternative müsste pickBuiltInMicId beim Headset bleiben');
   }
   checks++;
+  // So nennen Handys ihr eigenes Mikrofon.
+  for (const [labels, want] of [
+    [['iPhone Mikrofon', 'AirPods Pro'], 'd0'], [['Soundcore', 'iPad-Mikrofon'], 'd1'], [['iPhone Microphone'], null],
+    [['Speakerphone', 'Headset earpiece', 'Bluetooth headset'], 'd0'], [['Speakerphone', 'Headset earpiece'], null],
+    [['MacBook Pro-Mikrofon', 'iPhone Mikrofon'], null], [['iPhone Mikrofon', 'USB Audio'], null],
+  ]) {
+    const got = pickBuiltInMicId(labels.map((label, i) => ({ kind: 'audioinput', deviceId: `d${i}`, label })));
+    if (got !== want) failed.push(`pickBuiltInMicId(${labels.join(', ')}): ${got} statt ${want}`);
+  }
+  for (const [env, want] of [
+    [{ ios: true, installed: true }, 'msg.micDeniedIos'], [{ ios: true }, 'msg.micDeniedIos'],
+    [{ android: true, installed: true }, 'msg.micDeniedAndroid'], [{ android: true }, 'msg.micDenied'], [{ installed: true }, 'msg.micDenied'],
+  ]) if (micDeniedKey(env) !== want) failed.push(`micDeniedKey(${JSON.stringify(env)}) ist nicht ${want}`);
+  if (Math.abs(loopJumpDelay(9.8, 10, .5) - 400) > 1) {
+    failed.push('loopJumpDelay(): rechnet das Tempo nicht ein');
+  }
+  if (loopJumpDelay(5, 10, 1) !== null || loopJumpDelay(10.1, 10, 1) !== 0) {
+    failed.push('loopJumpDelay(): plant zu früh oder in die Vergangenheit');
+  }
   if (pickBuiltInMicId(undefined) !== null) {
     failed.push('pickBuiltInMicId müsste eine fehlende Geräteliste verkraften');
   }
@@ -25256,6 +27249,62 @@ function runSelfTests() {
 
   checks++;
   {
+    const fehler = (name, message, cause) => ({ name, message, cause });
+    for (const e of [fehler('QuotaExceededError', ''), fehler('DataError', 'Failed to write blobs.'), fehler('UnknownError', 'IO error: x.log: FILE_ERROR_NO_SPACE'),
+      fehler('UnknownError', 'Encountered full disk while opening backing store'), fehler('Error', 'x', fehler('QuotaExceededError', ''))]) {
+      if (!isDiskFullError(e)) failed.push(`isDiskFullError: „${e.name} ${e.message}“ nicht erkannt`);
+    }
+    for (const e of [null, undefined, fehler('InvalidStateError', 'connection is closing'), fehler('AbortError', '')]) {
+      if (isDiskFullError(e)) failed.push(`isDiskFullError: „${e?.name}“ fälschlich als voller Speicher erkannt`);
+    }
+  }
+
+  checks++;
+  {
+    const memo = sanitizeDataMemo({ songs: 3, recs: 'x', loops: -1, notes: 2, titel: 'nein', backupAt: 'kein Datum' });
+    if (JSON.stringify(memo) !== '{"songs":3,"recs":0,"loops":0,"notes":2,"lyrics":0,"playlists":0,"backupAt":null}') failed.push(`sanitizeDataMemo: ${JSON.stringify(memo)}`);
+    for (const [args, expected] of [
+      [{ memo, counts: {}, hasLine: false }, true],                    // geräumt
+      [{ memo, counts: {}, hasLine: true }, false],                    // von Hand alles gelöscht
+      [{ memo: null, counts: {}, hasLine: false }, false],             // neu installiert
+      [{ memo: null, counts: {}, hasLine: true, dbLoss: 'total' }, true], // beschädigt
+      [{ memo, counts: { loops: 1 }, hasLine: false }, false],         // Bestand aus der Zeit vor der Kennung
+    ]) if (isDataLoss(args) !== expected) failed.push(`isDataLoss(${JSON.stringify(args)}) müsste ${expected} sein`);
+  }
+
+  checks++;
+  {
+    const lied = { key: 'song:a', type: 'song', title: 'A', tracks: [{ fileKey: 't' }], scores: [{ fileKey: 'eigen', own: true, size: 5 }, { fileKey: 'chor', size: 5 }] };
+    const rec = (n, size) => ({ key: `recording:${n}`, type: 'recording', fileKey: `f${n}`, size, createdAt: `2026-01-0${n}` });
+    const klein = copyRecords([lied, rec(1, 40), rec(2, 40), rec(3, 200)], 90, 100);
+    if (klein.records.map((r) => r.key).join() !== 'song:a,recording:2,recording:1' || klein.skipped !== 1) failed.push(`copyRecords: ${klein.records.map((r) => r.key)} / ${klein.skipped}`);
+    if (klein.records[0].tracks.length || klein.records[0].scores.length !== 1) failed.push('copyRecords: nur eigene Noten, keine Stimmen');
+    const now = 1e12;
+    const plan = (x) => copyPlan({ main: [], copy: [rec(1, 1), rec(2, 1), rec(3, 1)], files: new Set(), now, deleted: new Set(['recording:1']), missing: { 'recording:2': now - 31 * 864e5 }, ...x });
+    // Leerer Bestand: nur bewusst Gelöschtes und lange Fehlendes verschwindet.
+    if (plan().remove.join() !== 'recording:1,recording:2' || plan().missing['recording:3'] !== now) failed.push(`copyPlan: ${JSON.stringify(plan())}`);
+    const gleich = copyPlan({ main: [rec(1, 1)], copy: [rec(1, 1)], files: new Set(['f1']), now });
+    if (gleich.put.length || gleich.remove.length) failed.push('copyPlan: ohne Änderung ist nichts zu tun');
+    const note = (key, text) => ({ key, type: 'note', songTitle: 'A', text });
+    const zurueck = rescuePlan([note('note:1', 'alt'), rec(1, 1), { key: 'settings', type: 'settings', x: 1 }], [note('note:2', 'neu'), { key: 'settings', type: 'settings' }]);
+    if (JSON.stringify(zurueck.map((r) => [r.key, r.text])) !== '[["note:2","neu\\n\\nalt"],["recording:1",null]]') failed.push(`rescuePlan: ${JSON.stringify(zurueck)}`);
+  }
+
+  // Umbenannter Song: unter dem früheren Titel weiter auffindbar, der genaue
+  // Titel eines anderen Songs geht aber vor.
+  checks++;
+  {
+    const renamed = { title: 'Neu', normTitle: 'neu', aliases: songAliases({ normTitle: 'alt', aliases: ['aelter'] }, 'neu') };
+    if (renamed.aliases.join() !== 'aelter,alt') failed.push(`songAliases: frühere Titel fehlen (${renamed.aliases})`);
+    if (songAliases(renamed, 'alt').join() !== 'aelter,neu') failed.push('songAliases: der heutige Titel ist kein früherer');
+    if (findSongByTitle([renamed], 'Alt') !== renamed) failed.push('findSongByTitle: früherer Titel nicht erkannt');
+    const exact = { title: 'Alt', normTitle: 'alt' };
+    if (findSongByTitle([renamed, exact], 'Alt') !== exact) failed.push('findSongByTitle: der genaue Titel muss vorgehen');
+    if (backupAliases(['Alt', 'Frei', 5], [renamed]).join() !== 'frei') failed.push('backupAliases: vergebene Titel dürfen nicht übernommen werden');
+  }
+
+  checks++;
+  {
     const columns = Array.from({ length: 100 }, (_, i) => ({ amp: i === 42 ? 1 : 0.1, clipping: false }));
     const buckets = bucketizeColumns(columns, 10);
     if (buckets.length !== 10) failed.push(`bucketizeColumns(100, 10) müsste 10 Werte liefern, waren ${buckets.length}`);
@@ -25503,19 +27552,110 @@ function runSelfTests() {
     failed.push('validateImportSelection: lose Dateien werden nicht über ihren Namen geprüft');
   }
 
-  // „Dateien auswählen": Sortierung nach Art (Teil A der Import-Neuordnung).
-  checks++;
+  // Dateierkennung für alle Eingänge: Inhalt vor Name und MIME-Typ.
   {
-    const sel = classifyImportFiles([
-      { name: 'Chor.ZIP' }, { name: 'Song.json' }, { name: 'A SOP.m4a' }, { name: 'B.wav' },
-      { name: 'Noten.pdf' }, { name: 'ohne-endung', type: 'audio/mpeg' }, { name: 'paket', type: 'application/json' },
-      { name: 'x', type: 'application/zip' }, { name: 'liesmich.txt', type: 'text/plain' },
-    ]);
-    const names = (list) => list.map((f) => f.name).join('|');
-    if (names(sel.zips) !== 'Chor.ZIP|x' || names(sel.packages) !== 'Song.json|paket'
-        || names(sel.audio) !== 'A SOP.m4a|B.wav|ohne-endung' || names(sel.unknown) !== 'Noten.pdf|liesmich.txt') {
-      failed.push(`classifyImportFiles: ${JSON.stringify({ z: names(sel.zips), p: names(sel.packages), a: names(sel.audio), u: names(sel.unknown) })}`);
+    const head = (text, len = 64) => Uint8Array.from({ length: len }, (_, i) => (i < text.length ? text.charCodeAt(i) : i % 3));
+    const text = (str) => new TextEncoder().encode(str);
+    const cases = [
+      [head('PK\x03\x04'), { name: 'Chor' }, 'zip'],
+      [head('PK\x03\x04'), { name: 'Text.docx' }, 'document'],
+      [text('kaputt'), { name: 'Chor.zip' }, 'zip'],
+      [head('OggS'), { name: 'PTT-1.opus' }, 'audio:opus'],
+      [head('OggS'), { name: 'voice.oga' }, 'audio:oga'],
+      [head('OggS'), { name: 'Probe 12.12.2026' }, 'audio:ogg'],
+      [head('\x00\x00\x00\x14ftypqt  '), { name: 'Neue Aufnahme 13.qta' }, 'audio:qta'],
+      [head('\x00\x00\x00\x14ftyp3gp4'), { name: 'Sprach 001' }, 'audio:3gp'],
+      [head('\x00\x00\x00\x14ftypM4A '), { name: 'Alt 2.5' }, 'audio:m4a'],
+      [head('\x00\x00\x00\x14ftypheic'), { name: 'IMG_1.HEIC' }, 'image'],
+      [head('\xFF\xD8\xFF\xE0'), { name: 'Foto.m4a' }, 'image'],
+      [head('\xFF\xFB\x90\x00'), { name: 'a' }, 'audio:mp3'],
+      [head('\xFF\xF1\x50\x80'), { name: 'a' }, 'audio:aac'],
+      [head('RIFF\x24\x00\x00\x00WAVEfmt '), { name: 'a.WAV' }, 'audio:wav'],
+      [head('\x1A\x45\xDF\xA3'), { name: 'ohne' }, 'audio:webm'],
+      [head('%PDF-1.4'), { name: 'Noten' }, 'pdf'],
+      [text('%PDF-1.4'), { name: 'Liste.txt' }, 'pdf'],
+      [text('\uFEFFLied eins\nLied zwei'), { name: 'Liste.txt' }, 'text'],
+      [Uint8Array.from([0xFF, 0xFE, 0x4C, 0x00]), { name: 'Liste.txt' }, 'text'],
+      [text(`{"format":"${BACKUP_FORMAT}","version":1,"loops":[]}`), { name: 'x' }, 'json:backup'],
+      [text(`{"format":"${BACKUP_FORMAT}","version":1,"package":"song"}`), { name: 'x.json' }, 'json:song'],
+      [text(`{"format":"${BACKUP_FORMAT}","version":1,"package":"recChain"}`), { name: 'x.json' }, 'json:recChain'],
+      [text('{"a":1}'), { name: 'x.json' }, 'json:'],
+      [new Uint8Array(0), { name: 'leer.m4a' }, 'empty'],
+      [head('\x00\x01\x02'), { name: 'x.mp3' }, 'audio:mp3'],
+      [head('\x00\x01\x02'), { name: 'x', type: 'image/x-roh' }, 'image'],
+      [head('\x00\x01\x02'), { name: 'x.bin' }, 'unknown'],
+    ];
+    for (const [bytes, file, want] of cases) {
+      checks++;
+      const info = detectFile(bytes, file);
+      const got = info.kind + (info.kind === 'audio' ? `:${info.ext}` : info.kind === 'json' ? `:${info.pkg}` : '');
+      if (got !== want) failed.push(`detectFile(${JSON.stringify(file)}) = ${got}, erwartet ${want}`);
     }
+    checks++;
+    if (withAudioExt('Probe 12.12.2026', 'mp3') !== 'Probe 12.12.2026.mp3' || withAudioExt('a.OPUS', 'ogg') !== 'a.OPUS'
+        || stripAudioExt('Probe 12.12.2026') !== 'Probe 12.12.2026' || stripAudioExt('a.b.qta') !== 'a.b') {
+      failed.push('withAudioExt/stripAudioExt: Datum im Namen gilt als Endung');
+    }
+    checks++;
+    const why = [[{ ext: 'm4a', codec: 'alac' }, false], [{ ext: 'qta' }, false], [{ ext: 'opus' }, true], [{ ext: 'opus' }, false]]
+      .map(([x, ios]) => unplayableReason(x, ios)).join();
+    if (why !== 'alac,qta,oldIos,unplayable') failed.push(`unplayableReason: ${why}`);
+  }
+
+  // Titel und Zuordnung beim Einlesen, samt Bestand unter früheren Titeln.
+  {
+    const scan = (paths, title = 'ZIP', opts = {}) => scanFiles(paths.map((path) => ({ path, size: 1 })), title, opts);
+    const show = ({ songs }) => songs.map((s) => `${s.title}[${s.tracks.map((tr) => `${tr.voice}=${tr.fileName}`).join(' ')}]`).join(' ');
+    const cases = [
+      ['Zahl im Titel', scan(['10.000 Lieder/A.mp3', '01 - 99 Tage/B.mp3']), '10.000 Lieder[FULL=A.mp3] 99 Tage[FULL=B.mp3]'],
+      ['Ziffer am Stimmwort', scan(['Lied/Lied Alt1.mp3', 'Lied/Lied Sopran1.mp3', 'Lied/Lied Sopran2.mp3']),
+        'Lied[SOP=Lied Sopran1.mp3 ALT=Lied Alt1.mp3 OTHER=Lied Sopran2.mp3]'],
+      ['Datei wie der Song', scan(['Lied/Lied Flöte.mp3', 'Lied/Lied.mp3']), 'Lied[FULL=Lied.mp3 OTHER=Lied Flöte.mp3]'],
+      ['Song mit Stimmordnern', scan(['Eins/Sopran/Eins.mp3', 'Zwei/Sopran/Zwei.mp3', 'Zwei/Alt/Zwei.mp3']),
+        'Eins[SOP=Eins.mp3] Zwei[SOP=Zwei.mp3 ALT=Zwei.mp3]'],
+      ['Stimmordner mit Liedern', scan(['Sopran/Eins.mp3', 'Sopran/Zwei.mp3', 'Alt/Eins.mp3']),
+        'Eins[SOP=Eins.mp3 ALT=Eins.mp3] Zwei[SOP=Zwei.mp3]'],
+      ['Lied namens Solo', scan(['Best of/Solo/SOP.mp3', 'Best of/Solo/ALT.mp3', 'Best of/Lied/SOP.mp3']),
+        'Lied[SOP=SOP.mp3] Solo[SOP=SOP.mp3 ALT=ALT.mp3]'],
+      ['schon als Song vorhanden', scan(['Sopran/Eins.mp3', 'Alt/Eins.mp3'], 'ZIP', { known: (norm) => norm === 'sopran' }),
+        'Alt[FULL=Eins.mp3] Sopran[FULL=Eins.mp3]'],
+      ['lose Lieder', scan(['Eins SOP.mp3', 'Zwei.mp3', 'Zwei.pdf'], 'ZIP', { splitFolder: '' }), 'Eins[SOP=Eins SOP.mp3] Zwei[FULL=Zwei.mp3]'],
+    ];
+    for (const [label, result, want] of cases) {
+      checks++;
+      if (show(result) !== want) failed.push(`scanFiles (${label}): ${show(result)}, erwartet ${want}`);
+    }
+    checks++;
+    const zipTitle = zipSongTitle('10.000 Lieder (1).zip');
+    if (zipTitle.title !== '10.000 Lieder' || zipTitle.former.join('|') !== '000 lieder 1|10 000 lieder 1'
+        || zipSongTitle('Lied.zip').former.length) failed.push(`zipSongTitle: ${JSON.stringify(zipTitle)}`);
+    checks++;
+    const loose = (paths, title) => looseSongTitles(paths.map((path) => ({ path })), title)?.titles.join('|') ?? null;
+    if (loose(['Eins SOP.mp3', 'Zwei.mp3', 'x/Drei.mp3'], 'Chor') !== 'Eins|Zwei' || loose(['Eins SOP.mp3', 'Eins ALT.mp3'], 'Chor') !== null
+        || loose(['Eins SOP.mp3', 'Probe.mp3'], 'Eins') !== null || loose(['SOP.mp3', 'Eins.mp3'], 'Chor') !== null
+        || loose(['Chor/Eins.mp3', 'Chor/Zwei.mp3'], 'Chor') !== 'Eins|Zwei') failed.push('looseSongTitles: lose Lieder falsch erkannt');
+    checks++;
+    const stored = { normTitle: '000 lieder' };
+    if (findStoredSong(new Map([[stored.normTitle, stored]]), scan(['10.000 Lieder/A.mp3']).songs[0]) !== stored) {
+      failed.push('findStoredSong: Song unter früherem Titel nicht gefunden');
+    }
+    checks++;
+    const old = scan(['Lied/Lied Alt1.mp3', 'Lied/Lied Sopran1.mp3']).songs[0];
+    old.existing = { tracks: [{ voice: 'FULL', fileName: 'Lied Alt1.mp3' }, { voice: 'OTHER', fileName: 'Lied Sopran1.mp3' }] };
+    keepStoredVoices(old);
+    if (old.tracks.map((tr) => tr.voice).join() !== 'FULL,OTHER') failed.push('keepStoredVoices: Bestand bekommt andere Stimmen');
+    checks++;
+    if (!sameRecordingName('Lied SOP.m4a', 'Lied Sopran.mp3') || sameRecordingName('Lied Sopran 1.mp3', 'Lied Sopran 2.mp3')
+        || sameRecordingName('Lied.mp3', 'Neue Aufnahme 12.mp3')) failed.push('sameRecordingName: falsche Zuordnung');
+    checks++;
+    if (remoteFileStatus({ size: 5, crc32: 1 }, { crc32: 2 }, 5) !== 'changed' || remoteFileStatus({ size: 5 }, { crc32: 2 }, 5) !== 'same') {
+      failed.push('remoteFileStatus: Prüfsumme nicht berücksichtigt');
+    }
+    checks++;
+    const a = { status: 'new', voice: 'FULL', size: 1, entry: {} };
+    const b = { ...a };
+    const rest = remainingSongs([{ normTitle: 'a', existing: null, tracks: [a] }, { normTitle: 'b', existing: null, tracks: [b] }], new Set([a]));
+    if (dropboxSyncNews(rest).total !== 1) failed.push('remainingSongs: Rest nach dem Import falsch gezählt');
   }
 
   // Titelvorschlag für lose Audiodateien: Stimmkürzel weg, Schreibweise bleibt.
@@ -25530,6 +27670,8 @@ function runSelfTests() {
       ['Alt wie ein Baum ALT.mp3', 'Alt wie ein Baum'],
       ['ÄRGER bass.m4a', 'ÄRGER'],
       ['SOP.m4a', ''],
+      ['10.000 Lieder SOP.mp3', '10.000 Lieder'],
+      ['Testlied Alt2.mp3', 'Testlied'],
     ];
     for (const [file, want] of titleCases) {
       checks++;
@@ -25562,17 +27704,6 @@ function runSelfTests() {
       checks++;
       if (audioExtForMime(mime) !== want) failed.push(`audioExtForMime(${JSON.stringify(mime)}) = "${audioExtForMime(mime)}", erwartet "${want}"`);
     }
-    const importExtCases = [
-      [{ name: 'Probe.MP3' }, 'mp3'], [{ name: 'Neue Aufnahme 12.m4a' }, 'm4a'], [{ name: 'x.aac' }, 'aac'],
-      [{ name: 'Gross.WAV' }, 'wav'], [{ name: 'x.ogg' }, null], [{ name: 'x.webm' }, 'webm'], [{ name: 'ohne', type: 'audio/webm' }, 'webm'], [{ name: 'Paket.json' }, null],
-      [{ name: 'ohne', type: 'audio/x-m4a' }, 'm4a'], [{ name: 'ohne', type: 'audio/wav' }, 'wav'], [{ name: 'ohne', type: 'audio/ogg' }, null],
-      [{ name: 'x.flac', type: 'audio/mpeg' }, null],
-    ];
-    for (const [file, want] of importExtCases) {
-      checks++;
-      if (recImportExt(file) !== want) failed.push(`recImportExt(${JSON.stringify(file)}) = ${JSON.stringify(recImportExt(file))}, erwartet ${JSON.stringify(want)}`);
-    }
-
     const MB = 1024 * 1024;
     const offerCases = [
       [{ size: 26460078, durationSec: 150 }, true],          // WAV 16 Bit Stereo, 2:30
@@ -30371,6 +32502,10 @@ window.addEventListener('appinstalled', () => {
   if (onbOpen) renderOnbInstall();
 });
 
+function isInAppBrowser(ua = navigator.userAgent) {
+  return /FBAN|FBAV|Instagram|; wv\)|GSA\/|Line\//.test(ua);
+}
+
 /** Schritt 1: Anleitung passend zum Gerät. */
 function renderOnbInstall() {
   const host = $('#onb-install');
@@ -30400,6 +32535,19 @@ function renderOnbInstall() {
     return;
   }
 
+  // Browser innerhalb anderer Apps können nicht installieren.
+  if (isInAppBrowser()) {
+    host.append(el('div', { class: 'onb-note', text: t(isIOSDevice ? 'onb.installInAppIos' : 'onb.installInAppOther') }),
+      el('button', {
+        class: 'btn btn--block', type: 'button', style: 'margin-top:10px', text: t('onb.copyLink'),
+        onclick: async () => {
+          try { await navigator.clipboard.writeText(location.href.split('#')[0]); banner(t('onb.linkCopied'), { kind: 'ok' }); }
+          catch { await promptDialog({ title: t('onb.copyLink'), text: '', value: location.href.split('#')[0] }); }
+        },
+      }));
+    return;
+  }
+
   const steps = (isIOSDevice
     ? ['onb.installIosStep1', 'onb.installIosStep2', 'onb.installIosStep3']
     : ['onb.installOtherStep1', 'onb.installOtherStep2', 'onb.installOtherStep3']).map(t);
@@ -30415,6 +32563,7 @@ function renderOnbInstall() {
   if (isIOSDevice) {
     host.append(el('div', { class: 'onb-note',
       text: t('onb.installIosNote') }));
+    host.append(el('div', { class: 'onb-note onb-note--warn', text: t('ios.separateStorage') }));
   }
 }
 
@@ -30625,7 +32774,7 @@ function loadGrooveLab() {
 async function openGrooveLab(entry = 'egg') {
   // Zwei Audioquellen sollen nie gegeneinander spielen. Die vorhandene
   // Aufnahme wird sauber pausiert, bevor das unabhängige Lab startet.
-  if (Audio.playing) audioPause();
+  if (audioWanted()) audioPause();
   try {
     const lab = await loadGrooveLab();
     lab.open({
@@ -30856,7 +33005,7 @@ function metronomeInBackground() {
 }
 
 function openToolFrame(page, titleKey, query = '') {
-  if (Audio.playing) audioPause();
+  if (audioWanted()) audioPause();
   const host = $('#tool-frame');
   // Andere Tools gibt es immer nur einmal; das Metronom bleibt, falls es läuft.
   for (const other of host.querySelectorAll('iframe:not([data-tool="metronome"])')) {
@@ -30974,13 +33123,15 @@ function updateMetronomeFab() {
   $('#metronome-fab-stop').setAttribute('aria-label', t('tools.metronomeFab.stopAria'));
 }
 
+let metronomePulseTimer = null;
 function pulseMetronomeFab(level) {
   const fab = $('#metronome-fab');
   if (!fab || fab.hidden || !level) return;
   const ring = $('#metronome-fab-open');
   ring.classList.remove('is-beat', 'is-accent');
-  void ring.offsetWidth; // Animation neu starten
   ring.classList.add(level >= 3 ? 'is-accent' : 'is-beat');
+  clearTimeout(metronomePulseTimer);
+  metronomePulseTimer = setTimeout(() => ring.classList.remove('is-beat', 'is-accent'), 120);
 }
 
 function stopBackgroundMetronome() {
@@ -31641,12 +33792,17 @@ async function boot() {
       storageUnavailable = true;
       logAppError('DB-UNAVAILABLE', err);
       banner(t('msg.storageUnavailable'), { kind: 'error', timeout: 0 });
+    } else if (isDiskFullError(err)) {
+      // Den Hinweis zeigt gleich showSettingsLoadFailed(), ein Banner genügt.
+      logAppError('DB-OPEN', err);
+      diskFullAtStart = true;
     } else {
       bannerError(t('msg.dbOpenFailed'), 'DB-OPEN', err);
     }
   }
 
   await loadSettings();
+  if (!storageUnavailable && !settingsLoadFailed) await checkDataLine();
   dataFormatChanged = await runDataMigrations().catch((err) => {
     console.error('[data-migration]', err);
     return false;
@@ -31701,6 +33857,10 @@ async function boot() {
       sessionStorage.removeItem(WIPED_FLAG);
       banner(t('msg.allDataDeleted'), { kind: 'ok' });
     }
+    if (sessionStorage.getItem(RESCUED_FLAG) === '1') {
+      sessionStorage.removeItem(RESCUED_FLAG);
+      banner(`${t('copy.done')} ${t('backup.restoreImportSongs')}`, { kind: 'ok', timeout: 0, action: { label: t('player.repair'), onClick: () => showView('import') } });
+    }
   } catch { /* z.B. privater Modus */ }
 
   if (storageUnavailable) {
@@ -31713,7 +33873,7 @@ async function boot() {
     // auf den Lesefehler samt Hintergrund-Neuversuch.
     requestPersistence();
     showSettingsLoadFailed();
-  } else if (!settings.setupDoneAt) {
+  } else if (!settings.setupDoneAt || dataLoss) {
     // Die Ersteinrichtung fragt die dauerhafte Speicherung selbst — mit
     // Fingertipp, was manche Browser voraussetzen. Der Kompatibilitätshinweis
     // kommt hier erst nach dem Schließen (closeOnboarding), damit er nicht
@@ -31729,12 +33889,15 @@ async function boot() {
 
   if (!storageUnavailable && !settingsLoadFailed && settings.setupDoneAt) {
     offerRecDrafts().catch((err) => logAppError('REC-DRAFT', err));
+    hintEditorDrafts().catch((err) => console.warn('[editor] Entwürfe', err));
   }
   initAutoBackup();
+  initSafetyCopy();
   maybeAskDarkMode();
   syncThemeStart();
   registerServiceWorker();
   window.__chorBooted = true;
+  $('#boot-error').hidden = true; // bei sehr langsamem Netz schon eingeblendet
 }
 
 boot().catch((err) => {

@@ -35,7 +35,10 @@ Alles bleibt auf dem Gerät:
   (Name, Art, Schnitt, Tonhöhe …). Details im Abschnitt „Groove Lab: Samples
   und Sampler“.
 - **`localStorage`** — Fehlerprotokoll (`bvg-error-log`) und Diagnose-Log
-  (`bvg-debug-log`), je bis zu einer festen Anzahl Einträge.
+  (`bvg-debug-log`), je bis zu einer festen Anzahl Einträge, dazu Merkhilfe und
+  Startprotokoll (siehe „Datenverlust erkennen“).
+- **Schutzkopie** (nur Chromium) — eigener Storage Bucket `chor-kopie` mit der
+  Datenbank `chor-app-kopie`, siehe „Schutzkopie“.
 - **Cache Storage** — die App-Shell (`index.html`, alle Skripte, `manifest.json`,
   Icons; maßgeblich ist `SHELL_REQUIRED`/`SHELL_OPTIONAL` in `sw.js`), verwaltet
   vom Service Worker.
@@ -51,6 +54,34 @@ Dropbox-Abgleichs samt Merkliste gelöschter Songs und den Zugriff auf den
 Sicherungsordner. Dateien in der Dropbox und im Sicherungsordner bleiben
 davon unberührt — die App liest in der Dropbox nur (über ZIP-Archive oder den
 Dropbox-Abgleich) und schreibt oder löscht dort nie etwas.
+
+**Datenverlust erkennen:** Räumt der Browser die Datenbank, sähe die App aus
+wie frisch installiert. In der Datenbank liegt deshalb eine Kennung
+(`dataLine`), im `localStorage` eine Merkhilfe (`bvg-data-memo`: nur Anzahlen
+und Zeitpunkte). Ist die Datenbank leer, die Kennung weg und die Merkhilfe
+nicht, sagt `offerDataLossRestore()` beim Start, was fehlt, und bietet das
+Wiederherstellen an. Ein Startprotokoll (`bvg-start-log`, 30 Starts: Zahlen,
+Zusagen des Browsers, Fehlernamen) hängt am kopierten Fehler- und
+Diagnoseprotokoll. „Alle Daten löschen“ entfernt auch beides.
+
+**Schutzkopie** (`syncSafetyCopy()`): Chromium räumt bei Platzmangel auf Android
+auch eine als dauerhaft zugesagte Datenbank, einen dauerhaften Storage Bucket
+aber nicht. Dort liegt deshalb nachlaufend eine zweite Kopie von allem, was sich
+nicht neu importieren lässt; Ton bis 500 MB (eigene Noten, dann die neuesten
+RECs), Dateien über 200 MB gar nicht. Angelegt wird sie nur, wenn der Browser
+dauerhaften Speicher zugesagt hat. Geschrieben wird 5 s nach einer Änderung,
+nie während Aufnahme, Wiedergabe oder Import; ein Fehler hält sie bis zum
+nächsten Start an und stört sonst nichts. Sie folgt nur dem Bestand mit
+derselben Kennung (`dataLine`): Nach einem Verlust bleibt sie stehen und wird
+beim Start, auf der Songs-Seite und in den Einstellungen zum Zurückholen
+angeboten (`rescueFromSafetyCopy()`, nur ergänzend). Was ohne bewusstes Löschen
+fehlt, bleibt 30 Tage. „Alle Daten löschen“ entfernt zuerst die Kopie. Service
+Worker und App-Shell sind nicht geschützt: Nach einer Räumung muss die App
+einmal mit Internet geöffnet werden. Gegen Geräteverlust und gelöschte
+Browserdaten hilft nur eine Sicherung.
+
+**Voller Speicher:** `isDiskFullError()` erkennt ihn für alle Schreibwege am
+Fehler; der geschätzte freie Platz taugt dafür nicht.
 
 ## Sicherung
 
@@ -88,7 +119,9 @@ befüllt).
   (Web Lock `chor-auto-backup`).
 - **Erlaubnis:** ob sie einen Neustart übersteht, entscheidet der Browser
   (Chrome am Desktop: installierte App oder „Bei jedem Besuch zulassen“; auf
-  Android nicht verlässlich dokumentiert). Fehlt sie, wartet die Sicherung —
+  Android verfällt sie bei fast jedem neuen Start). Nach dem Speichern eines
+  RECs oder Texts fragt die App einmal je Sitzung danach
+  (`renewAutoBackupPermission()`). Fehlt sie, wartet die Sicherung —
   nur wenn es Ungesichertes gibt — mit einem Hinweis auf der Songs-Seite
   (`#backup-reminder`, „Erlauben und sichern“) und in der Statuszeile; ebenso
   bei verschwundenem Ordner oder vollem Speicher.
@@ -100,8 +133,8 @@ befüllt).
   Wiederherstellen, den Leerzustand der Songliste und beim ersten Start:
   Ist die App ganz leer (keine Songs, keine RECs, Ersteinrichtung nicht
   abgeschlossen — neu installiert oder alle Daten weg), fragt
-  `startFirstRun()` vor der Ersteinrichtung „Sicherung wiederherstellen“ oder
-  „Neu starten“. Eingespielt wird immer zusammenführend (`restoreBackup()`).
+  `startFirstRun()` vor der Ersteinrichtung „Neu starten“ oder „Sicherung
+  wiederherstellen“. Eingespielt wird immer zusammenführend (`restoreBackup()`).
 - **Zusammenführen** heißt: Fehlendes kommt dazu, nichts wird ersetzt. Erst
   Texte, Loops, Setlisten und Einstellungen, dann eigene PDFs und RECs, zuletzt
   die Songdateien — wird der Speicher voll, fehlt nur neu Importierbares.
@@ -121,7 +154,9 @@ befüllt).
   der Songs-Seite (`backupReminderDue()`) zählt nur, was seit der letzten
   Sicherung neu ist: sofort ab einer Aufnahme oder drei Loops/Notizen/
   Liedtexten, sonst nach 7 Tagen, am Tag einer Sicherung nie. „Jetzt sichern“
-  öffnet direkt den Sicherungs-Dialog.
+  (`quickBackup()`) sichert ohne Rückfrage alles, was sich nicht neu
+  importieren lässt. Nach einem Download fragt die App, ob die Datei da ist —
+  erst dann gilt sie als Sicherung.
 
 ## Externe Liedsuche
 
@@ -242,13 +277,13 @@ alles Übrige zählt nur mit seinem Text. Die Höhe folgt `dvh` bzw.
   sofort zu. Der Editor legt beim Öffnen einen eigenen Verlaufseintrag an
   (`history.state.mdEditor`), „zurück“ schließt deshalb nur ihn.
 - **Kein Autospeichern, aber Absturzschutz:** während der Bearbeitung liegt
-  ein Entwurf im Meta-Datensatz `editorDraft`
+  ein Entwurf je Song und Art im Meta-Datensatz `editorDraft:<Art>:<Song>`
   (`{ kind, songId, text, baseText, updatedAt }`, ohne `type`), entprellt
   nach 1 s und sofort bei `visibilitychange`→hidden/`pagehide`; Speichern
   und Verwerfen löschen ihn. Öffnet man denselben Text desselben Songs
   wieder und der Entwurf weicht vom gespeicherten Text ab, fragt die App
-  „Ungespeicherte Änderungen wiederherstellen?“. Es gibt nur einen Entwurf;
-  ein neuer ersetzt einen älteren. Weil er keinen `type` hat, landet er
+  „Ungespeicherte Änderungen wiederherstellen?“. Beim Start weist die App auf
+  einen liegen gebliebenen Entwurf hin (`hintEditorDrafts()`). Weil er keinen `type` hat, landet er
   weder in Sicherung noch Song-Paket noch Export (die alle über
   `metaByType()` sammeln).
 - **Lyrics-Reiter:** „Bearbeiten“ gilt auch beim offiziellen Text — ohne
@@ -301,7 +336,7 @@ Einträge, von oben nach unten — der häufigste Weg steht unten, am Daumen:
    (`createPlaceholderSong()`).
 2. **„Aufnahmen importieren“** — öffnet `#rec-import-input` (liegt auf
    oberster Ebene, nicht mehr in den Einstellungen) für eigene REC-Exporte,
-   fremde Mitschnitte (MP3, M4A, AAC, WAV, WebM) und REC-Pakete, siehe
+   fremde Mitschnitte (alles, was das Gerät abspielt) und REC-Pakete, siehe
    [Aufnahmen importieren](#aufnahmen-importieren).
 3. **„Songs importieren“** — öffnet die Import-Ansicht (`#import-view`) und
    trägt die Zahl neuer Funde des [Dropbox-Abgleichs](#dropbox-abgleich)
@@ -310,13 +345,19 @@ Einträge, von oben nach unten — der häufigste Weg steht unten, am Daumen:
 In der Import-Ansicht stehen „Dropbox öffnen“, „Mit Dropbox abgleichen“
 (gekennzeichnet als „In Entwicklung“), **„Dateien auswählen“** und am Desktop
 „Stattdessen einen Ordner wählen“. „Dateien auswählen“ (`#import-files-input`,
-Mehrfachauswahl) sortiert selbst (`startFilesImport()`, reine Sortierung in
-`classifyImportFiles()` nach Endung, ohne Endung nach MIME-Typ):
+Mehrfachauswahl) sortiert selbst (`startFilesImport()`). Was eine Datei ist,
+entscheidet für beide Importknöpfe dieselbe reine Funktion `detectFile()`:
+zuerst der Dateianfang, dann MIME-Typ und Endung. `sortImportFiles()` probiert
+Aufnahmen außerdem kurz aus (`probePlayable()`); was das Gerät eindeutig nicht
+abspielt, wird mit Grund abgelehnt (`import.reject.*`), eine ausbleibende
+Antwort zählt nicht als Fehler. In ZIP, Ordner und Dropbox läuft die Probe
+beim Schreiben, je Format einmal.
 
 - **genau eine `.zip`** → der gewohnte ZIP-Import (`startZipImport()`);
-- **`.json`** → je Datei `importSongPackage()` (Song-Paket, siehe
-  [Song-Export/-Import](#song-export-import));
-- **Audiodateien** (Endungen aus `AUDIO_RE`) → ein Song aus losen Dateien
+- **`.json`** → je Datei das passende Einspielen (`importPackageFile()`:
+  Song-Paket, siehe [Song-Export/-Import](#song-export-import), REC-Paket oder
+  Sicherung — jedes mit eigener Rückfrage);
+- **Audiodateien** → ein Song aus losen Dateien
   (`startLooseAudioImport()`): Titelvorschlag aus den Dateinamen
   (`suggestSongTitleFromFiles()`: Endung und Stimmkürzel nach den Regeln von
   `detectVoice()` weg, Schreibweise des Originals bleibt, häufigster Rest,
@@ -326,13 +367,33 @@ Mehrfachauswahl) sortiert selbst (`startFilesImport()`, reine Sortierung in
   `scanFiles()` (die Dateien liegen im Wurzelverzeichnis, der Titel kommt als
   Wurzeltitel), `ensureMyVoice()`, `analyzeAgainstLibrary()`, `openPicker()`.
   Gibt es den Song schon (auch als Platzhalter), ergänzt bzw. ersetzt die
-  Auswahlmaske wie bei jedem Import;
+  Auswahlmaske wie bei jedem Import. Eine anders benannte Aufnahme ersetzt
+  keine vorhandene Stimme, sondern kommt als weitere Spur dazu
+  (`keepOtherRecordings()`); die Stimme ist in der Maske je Datei wählbar;
 - **ZIP zusammen mit anderen Dateien oder mehrere ZIPs** → Meldung, es wird
-  nichts importiert; **unbekannte Endungen** werden im Banner genannt und
-  übersprungen.
+  nichts importiert; **alles andere** (PDF, Bild, Text …) wird im Banner mit
+  dem richtigen Weg genannt und übersprungen.
 
 Song-Pakete und lose Dateien lassen sich in einer Auswahl mischen; sie
 laufen nacheinander.
+
+**Zuordnung.** `scanFiles()` macht aus jedem Ordner einen Song. Ordner, die
+nur nach Stimmen heißen („Sopran“, „Alt“), sind keine Songs, sondern geben die
+Stimme an (`findVoiceFolders()`). Liegen in einer ZIP oder einem Ordner lose
+Aufnahmen mehrerer Lieder, fragt die App, ob jedes ein eigener Song wird
+(`looseSongTitles()`). Songs hängen an ihrem Titel: Ändert sich eine
+Titelregel, gehört der frühere Titel in `formerTitles()`, damit
+`findStoredSong()` den vorhandenen Song wiederfindet; gespeicherte Stimmen
+gehen vor neu erkannten (`keepStoredVoices()`).
+
+**Geändert oder nicht:** über die Größe, bei Dateien aus einer ZIP zusätzlich
+über deren Prüfsumme (`crc32` an Spur und Noten). Noten und Liedtext eines
+vorhandenen Songs erscheinen nur als eigene Zeile, wenn sie neu oder geändert
+sind (`markExtras()`).
+
+**Abbrechen:** ✕, Esc und Zurück fragen während des Schreibens nach und
+beenden den Import nach der aktuellen Datei; was geschrieben ist, bleibt, und
+der Bericht zählt nur, was in der Datenbank steht.
 
 ## Dropbox-Abgleich
 
@@ -373,9 +434,9 @@ Gerät).
   nicht mehr passender Link meldet sich, einmal je Link.
 - **Was als geändert gilt:** über den Dropbox-Hash (`remoteVersion`, dazu
   `remotePath` an jeder Spur, `remoteVersion` an Noten, `lyricsRemoteVersion`
-  am Song); ohne gespeicherten Hash (Song kam per ZIP) wie beim ZIP-Import
-  über die Größe. Noten und Liedtext eines vorhandenen Songs erscheinen nur
-  als eigene Zeile, wenn sie neu oder geändert sind (`markDropboxExtras()`).
+  am Song); ohne gespeicherten Hash (Song kam per ZIP) über die Größe.
+- **Überlastung:** Antworten mit 429 oder 5xx versucht `dropboxSyncFetch()`
+  nach kurzer Pause noch zweimal.
 - **Nie löschen:** Was aus der Dropbox verschwindet, bleibt in der App. Von
   Hand gelöschte Songs merkt sich `settings.dropboxIgnoredSongs`; sie bleiben
   in der Auswahl wählbar, werden aber weder vorausgewählt noch gemeldet.
@@ -753,8 +814,9 @@ nach einer neuen Aufnahme „Danach verwenden als“ Pad · im Groove · nur spe
 
 ## Wenn ein Update kaputt ist
 
-1. Korrigieren (oder den letzten guten Stand zurückholen), `SW_VERSION`
-   **erhöhen** — nie auf eine alte Nummer zurück — und veröffentlichen.
+1. Korrigieren (oder den letzten guten Stand zurückholen), `node
+   werkzeug/stempel.mjs` ausführen und veröffentlichen. Die Nummer darf nie auf
+   einen alten Wert zurück.
 2. Startet die App bei jemandem nicht, übernimmt `boot-guard.js` die neue
    Fassung beim nächsten Öffnen mit Internet von selbst. Die Daten in IndexedDB
    bleiben dabei unberührt.
@@ -768,6 +830,7 @@ Jeder Pull Request läuft durch `.github/workflows/pruefung.yml` (nichts davon
 gehört zur ausgelieferten App). Dieselben Schritte lokal, mit Node und
 Playwright:
 
+- `node werkzeug/stempel.mjs --pruefen` — passen die Prüfsummen in `sw.js`?
 - `node werkzeug/version.mjs origin/main` — wurde eine Datei der App-Shell
   geändert, ohne `SW_VERSION` zu erhöhen?
 - `node werkzeug/pruefen.mjs` — startet die App, wertet alle Selbsttests aus,
@@ -868,16 +931,16 @@ Hinweis kommt danach wieder.
 ## Aufnahmen importieren
 
 „Aufnahmen importieren“ im +-Menü der Songs-Seite (`#rec-import-input`,
-`importRecordingFiles()`) nimmt `.mp3`, `.m4a`, `.aac`, `.wav` und `.webm`
-(Endung, ohne Endung der MIME-Typ, `recImportExt()`) sowie `.json`-REC-Pakete
-(siehe [REC-Pakete](#rec-pakete)). WebM ist das Aufnahmeformat der App in
-Chrome/Android: RECs, die für die MP3-Umwandlung zu lang sind, gehen beim
+`importRecordingFiles()`) nimmt alles, was das Gerät als Ton abspielt
+(`sortImportFiles()`, siehe [Import](#import)) — auch Sprachnachrichten und die
+Tonspur eines Videos bis 200 MB — sowie `.json`-REC-Pakete
+(siehe [REC-Pakete](#rec-pakete)). Eine ZIP führt nach Rückfrage zum
+Song-Import, eine Sicherung zum Einspielen. WebM ist das Aufnahmeformat der App
+in Chrome/Android: RECs, die für die MP3-Umwandlung zu lang sind, gehen beim
 Export so hinaus und müssen sich zurückholen lassen. Solche Dateien tragen oft
 keine Länge im Kopf; `probeAudioDuration()` springt dann einmal ans Ende, bis
-der Browser die Dauer kennt (höchstens 15 s). Andere Formate werden im Banner
-genannt und nicht importiert. Die Dateien laufen nacheinander; geprüft wird zuerst nur der
-Dateianfang (`inspectRecImportFile()`): Signatur (`looksLikeAudio()`, vor allem
-anderen — sonst zählt die Datei als „nicht als Audio erkannt“), ID3-Tags,
+der Browser die Dauer kennt (höchstens 15 s). Die Dateien laufen nacheinander;
+gelesen wird nur der Dateianfang (`inspectRecImportFile()`): ID3-Tags,
 Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
 (`probeAudioDuration()`).
 
@@ -908,7 +971,7 @@ Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
     (zählt im Ergebnisbanner als übersprungen), und „Song und Stimme auch für
     die übrigen … übernehmen“ ordnet den Rest ohne weitere Dialoge zu (Name je
     Datei wie oben).
-  `mimeType` kommt aus der Endung (`AUDIO_MIME`: m4a → `audio/mp4`, wav →
+  `mimeType` kommt aus der Endung, sonst aus dem erkannten Inhalt (`AUDIO_MIME`: m4a → `audio/mp4`, wav →
   `audio/wav`, aac → `audio/aac`, mp3 → `audio/mpeg`).
 - **Komprimieren anbieten** (eigene wie fremde Aufnahmen,
   `storeImportedRecording()`): wenn die Datei größer als 10 MB ist **und**
@@ -932,7 +995,7 @@ Codec/Kanäle (`inspectNormalizationMetadata()`) und Dauer
   dekodieren (`alacDecodable()`: `canPlayType('audio/mp4; codecs="alac"')`,
   sonst ein echter Dekodierversuch — in Chrome/Android scheitert beides),
   wird die Datei nicht importiert; die Meldung nennt den Tipp, in Sprachmemos
-  „Komprimiert“ zu wählen oder auf dem iPhone zu importieren. Kann es
+  „Komprimiert“ zu wählen. Kann es
   dekodieren (Safari), kommt der Komprimier-Dialog unabhängig von der Größe,
   mit dem Hinweis, dass das Original sonst nur auf Apple-Geräten spielt.
 
@@ -1105,18 +1168,27 @@ Dunkel schaltet.
   Auf niedrigen Bildschirmen ist sie von selbst eingeklappt, bei „Serious“ im
   Lyrics-Reiter immer (`updateFooterCompact()`).
 - **Menü des Songs:** online suchen, umbenennen, exportieren, löschen
-  (`openSongMenu()`).
+  (`openSongMenu()`). Frühere Titel merkt sich der Song (`aliases`), damit
+  Dropbox, Setlisten und Sicherungen ihn weiter erkennen.
+- **Mehrere Fenster:** Änderungen an Einstellungen und Bestand gehen über einen
+  `BroadcastChannel` an andere offene Fenster; `refreshOpenSong()` gleicht den
+  offenen Song ab, der Ton wechselt erst, wenn gerade nichts läuft.
 
 ## Wichtige Regel für Änderungen
 
-Bei jeder Änderung an einer der in `SHELL_REQUIRED`/`SHELL_OPTIONAL` in
-`sw.js` gelisteten Dateien — aktuell `index.html`, `app.js`, `lightshow.js`,
-`strings.js`, `zip-reader.js`, `groove-lab.js`, `signalsmith-stretch.js`,
-`boot-guard.js`, `theme-start.css`, `lame.min.js`, `manifest.json`, den Icons, den Tool-Seiten (`uebe-lab.html`, `einsingen.html`,
-`piano.html`, `licks.html`, `metronom.html`) und `sw.js`
-selbst — muss `SW_VERSION` in `sw.js` erhöht werden. Ohne das bekommt
-niemand das Update, weil der Shell-Cache unter dem alten Namen bestehen
-bleibt.
+Nach jeder Änderung an einer der in `SHELL_REQUIRED`/`SHELL_OPTIONAL` in `sw.js`
+gelisteten Dateien (oder an `sw.js`) `node werkzeug/stempel.mjs` ausführen und
+`sw.js` mit einchecken. Das Skript erhöht `SW_VERSION` und schreibt je Datei
+eine Prüfsumme in `SHELL_HASHES`. Beim Update
+
+- kommen unveränderte Dateien aus dem alten Cache, nur der Rest aus dem Netz;
+- wird eine Datei mit falscher Prüfsumme nie gespeichert: Ist ein Update erst
+  halb ausgeliefert, bleibt die bisherige App in Betrieb, und der nächste Start
+  versucht es erneut.
+
+Ohne den Stempel bekommt also niemand das Update. Liegt die App länger offen,
+sucht sie bei der Rückkehr in den Vordergrund höchstens alle drei Stunden nach
+einer neuen Fassung.
 
 ## Content-Security-Policy
 
@@ -1141,8 +1213,8 @@ manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';
 - `media-src`/`frame-src`: `blob:` für `<audio>`-Wiedergabe aus Blob-URLs
   bzw. die PDF-Vorschau im iframe; `frame-src 'self'` zusätzlich für die
   Tool-Seiten (`uebe-lab.html`, `einsingen.html`, `piano.html`, `licks.html`, `metronom.html`, Tools-Reiter). Die
-  haben als eigene Seiten keine eigene CSP-Meta-Angabe; sie laden nichts von
-  außen.
+  haben jeweils eine eigene, engere CSP im `<head>`; ein iframe erbt die von
+  `index.html` nicht.
 - `connect-src` erlaubt neben der eigenen Herkunft ausschließlich
   `wss://uhr.ptb.de` (Internetzeit per WebSocket, siehe
   [Lichtshow](#lichtshow)) und `https://lrclib.net` (Liedtext-Abruf, siehe
