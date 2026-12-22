@@ -90,10 +90,10 @@ const SHELL = [...SHELL_REQUIRED, ...SHELL_OPTIONAL];
 // kommen aus dem alten Cache statt aus dem Netz, und eine Datei, die nicht zu
 // dieser Fassung gehört (halb ausgeliefertes Update), wird nie gespeichert.
 const SHELL_HASHES = {
-  './index.html': '698d2d21430d3b52',
-  './app.js': '01438d73ac0164e8',
+  './index.html': 'f922ed429a6a26c5',
+  './app.js': '953dbb6be79a26cf',
   './lightshow.js': '784eed251e939a14',
-  './strings.js': 'c19edf2db4afde1c',
+  './strings.js': '89df4ca8d2e9d691',
   './zip-reader.js': 'c7208dcad0821402',
   './signalsmith-stretch.js': '252cd583024331f7',
   './boot-guard.js': '878c921b0431f2dd',
@@ -103,8 +103,8 @@ const SHELL_HASHES = {
   './piano-samples.js': 'b00529594e50062c',
   './ueben.css': '7b96cb4a755f8ea5',
   './groove-lab.js': 'b596b3d59f5538a7',
-  './uebe-lab.html': '2a87d13d247d2b7a',
-  './metronom.html': '0342edff98d3f117',
+  './uebe-lab.html': '6f857078f1b5f3b4',
+  './metronom.html': 'e44974dba021f98f',
   './einsingen.html': 'b3445e1c0aa45515',
   './piano.html': '82f75832da3e5a0f',
   './licks.html': 'f786d2037fcc723c',

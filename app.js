@@ -13354,7 +13354,7 @@ async function reloadOpenTrack() {
   const hadTrack = Audio.currentSourceKind === 'track' && !!Audio.currentKey;
   const track = song.tracks.find((tr) => tr.fileKey === playerVoice) || preferredTrack(song);
   if (hadTrack ? Audio.currentKey === track?.fileKey : !track || Audio.loading.size) return;
-  if (Audio.playing || audioPreview || recorderBusy() || Audio.loading.size) {
+  if (Audio.playing || trackLoad || audioPreview || recorderBusy() || Audio.loading.size) {
     reloadTrackTimer = setTimeout(() => {
       if (playerSong === song) reloadOpenTrack().catch((err) => console.warn('[player] nachladen', err));
     }, RELOAD_TRACK_RETRY_MS);
