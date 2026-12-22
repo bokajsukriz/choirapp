@@ -12,7 +12,7 @@
 // weiter unten erhöhen — nicht nur bei index.html/sw.js/manifest.json (siehe
 // die ausführlichere Failsafe-Regel in CLAUDE.md). Daraus leitet sich der
 // Cache-Name ab; ein neuer Name = frischer Shell-Cache.
-const SW_VERSION = 'v598';
+const SW_VERSION = 'v599';
 const CACHE_NAME = `chor-app-shell-${SW_VERSION}`;
 // Samples (echte Instrumente in „Einsatz finden“, Klavier für Übungen und
 // piano.html, ./samples/*.mp3): eigener
@@ -114,7 +114,7 @@ self.addEventListener('install', (event) => {
         throw new Error(`Pflichtdateien fehlen im Shell-Cache: ${missing.map((r) => r.path).join(', ')}`);
       }
       const older = (await caches.keys()).filter((n) => n.startsWith('chor-app-shell-') && n !== CACHE_NAME);
-      if (older.length && older.every((n) => RECALL.includes(n.slice('chor-app-shell-'.length)))) {
+      if (older.some((n) => RECALL.includes(n.slice('chor-app-shell-'.length)))) {
         recalled = true;
         await self.skipWaiting();
       }

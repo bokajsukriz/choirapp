@@ -5349,10 +5349,16 @@ $('#btn-wipe').addEventListener('click', async () => {
 
 const WIPED_FLAG = 'bvg-data-wiped';
 let dataChannel = null;
+let wipedElsewhere = false;
 try {
   if ('BroadcastChannel' in window) {
     dataChannel = new BroadcastChannel('chorapp-data');
-    dataChannel.onmessage = (e) => { if (e.data?.type === 'wiped') location.reload(); };
+    dataChannel.onmessage = (e) => {
+      if (e.data?.type !== 'wiped') return;
+      wipedElsewhere = true; // ohne Rückfrage neu laden, auch mitten in einer Aufnahme
+      dataGeneration++;      // laufende Schreibvorgänge verwerfen
+      location.reload();
+    };
   }
 } catch { /* nicht unterstützt */ }
 
@@ -5708,6 +5714,7 @@ const Audio = {
   onPosition: null,
   onEnded: null,
   onLoadingChange: null,
+  loopFromEnd: false,      // Loop-Rücksprung vom Songende: „pause" und „ended" kommen noch hinterher
   onLoopWrap: null,        // A-B-Loop ist gerade an den Anfang zurückgesprungen (siehe timeupdate)
   onPreviewBoundStop: null, // eine zugeschnittene REC-Vorschau hat am Auswahlende gestoppt (siehe timeupdate)
 };
@@ -5752,6 +5759,7 @@ async function setupAudioGraph() {
     // A-B-Loop: der Rücksprung ist hier bestenfalls auf ein paar hundert
     // Millisekunden genau — `timeupdate` liefert keine sample-genaue
     // Position mehr, wie es der frühere Worklet-Ansatz konnte.
+    Audio.loopFromEnd = !!Audio.loop && s >= Audio.loop.end && el.ended;
     if (Audio.loop && s >= Audio.loop.end) {
       el.currentTime = Audio.loop.start;
       Audio.position = Audio.loop.start;
@@ -5854,7 +5862,9 @@ async function setupAudioGraph() {
   // audioPause() setzen Audio.playing schon vorher auf false, ein normales
   // Songende setzt `el.ended`; beides wird hier deshalb übersprungen.
   el.addEventListener('pause', () => {
-    if (!Audio.playing || el.ended) return;
+    // Das Songende meldet sich auch als „pause" — nach einem Loop-Rücksprung
+    // steht `ended` dann schon wieder auf false (siehe onPlaybackEnded()).
+    if (!Audio.playing || el.ended || Audio.loopFromEnd) return;
     dlog('audio:interrupted', { ctxState: Audio.ctx?.state, visibility: document.visibilityState });
     Audio.playing = false;
     setPlayIcon(false);
@@ -10503,7 +10513,7 @@ async function guardRecorderLeave(fromPop) {
 // solange eine Aufnahme ungespeichert ist oder ein Import bzw. eine
 // Wiederherstellung läuft.
 window.addEventListener('beforeunload', (e) => {
-  if (!recorderBusy() && !normalizationImportActive && !restoreRunning) return;
+  if (wipedElsewhere || (!recorderBusy() && !recUnsavedTake && !normalizationImportActive && !restoreRunning)) return;
   e.preventDefault();
   e.returnValue = '';
 });
@@ -11203,7 +11213,7 @@ let swRegistration = null;
 /** Läuft etwas, das ein Neuladen abbräche oder verlöre? */
 let restoreRunning = 0;
 function reloadWouldLose() {
-  return recorderBusy() || normalizationImportActive || restoreRunning > 0 || !!mdEditorSession || autoBackup.writing;
+  return recorderBusy() || !!recUnsavedTake || normalizationImportActive || restoreRunning > 0 || !!mdEditorSession || autoBackup.writing;
 }
 
 /** Ruft `fn`, sobald reloadWouldLose() nicht mehr zutrifft. */
@@ -12306,8 +12316,11 @@ function onPlaybackEnded() {
   // in timeupdate: genauso behandeln, statt zum nächsten Song zu springen.
   if (Audio.loop) {
     // Ist timeupdate doch noch zuvorgekommen, steht das Element schon wieder am
-    // Anfang — dann nicht ein zweites Mal zählen (Übe-Programme zählen mit).
+    // Anfang — dann nicht ein zweites Mal zählen (Übe-Programme zählen mit) und
+    // eine Pause des Programms nicht aufheben.
     const wrapped = !Audio.el.ended;
+    Audio.loopFromEnd = false;
+    if (wrapped && !Audio.playing) return;
     if (!wrapped) updateSeekUI(audioSeek(Audio.loop.start));
     audioPlay().then(() => {
       setPlayIcon(Audio.playing);
@@ -13535,13 +13548,33 @@ function createRecDraft(meta) {
     write: (blob, elapsed) => {
       const nr = seq++;
       const levels = levelTakeHistory.map((c) => [Math.round(c.amp * 1000) / 1000, c.clipping ? 1 : 0]);
-      return store(async () => DB.metaPut({
-        key: `recDraftChunk:${id}:${String(nr).padStart(6, '0')}`, type: 'recDraftChunk',
-        data: await readArrayBuffer(blob), elapsed, at: Date.now(),
-      }).then(() => DB.metaPut({ key: `recDraftChunk:${id}:~`, type: 'recDraftLevels', levels })));
+      return store(async () => {
+        const data = await readArrayBuffer(blob);
+        await tx('meta', 'readwrite', (meta) => {
+          // Kein Kopf mehr: Ein anderer Tab hat alle Daten gelöscht.
+          meta.getKey(`recDraft:${id}`).onsuccess = (e) => {
+            if (!e.target.result) { broken = true; return; }
+            meta.put({ key: `recDraftChunk:${id}:${String(nr).padStart(6, '0')}`, type: 'recDraftChunk', data, elapsed, at: Date.now() });
+            meta.put({ key: `recDraftChunk:${id}:~`, type: 'recDraftLevels', levels });
+          };
+        });
+      });
     },
+    /** Ist alles bisher Aufgenommene wirklich in der Datenbank? */
+    complete: () => !broken,
     end: () => { closed = true; const done = queue.then(() => deleteRecDraft(id)).catch((err) => dlog('rec:draft:delete', { name: err?.name })); done.then(() => release()); return done; },
   };
+}
+
+/** Belegt die Sperre eines Entwurfs; null, wenn ein anderer Tab sie hält, sonst eine Funktion zum Freigeben. */
+function holdRecDraft(id) {
+  if (!navigator.locks) return Promise.resolve(() => {});
+  return new Promise((resolve) => {
+    navigator.locks.request(recDraftLock(id), { ifAvailable: true }, (lock) => {
+      if (!lock) { resolve(null); return undefined; }
+      return new Promise((release) => resolve(release));
+    }).catch(() => resolve(null));
+  });
 }
 
 async function deleteRecDraft(id) {
@@ -13549,7 +13582,7 @@ async function deleteRecDraft(id) {
 }
 
 /** Setzt einen Entwurf wieder zusammen; null, wenn kein Ton darin steckt. */
-async function loadRecDraft(head) {
+async function loadRecDraft(head, release = () => {}) {
   const records = await withDb((db) => reqPromise(db.transaction('meta', 'readonly').objectStore('meta').getAll(recDraftRange(head.id))));
   const chunks = [];
   for (const c of records) {
@@ -13564,7 +13597,7 @@ async function loadRecDraft(head) {
       blob: new Blob(chunks.map((c) => c.data), { type: head.mimeType }), mimeType: head.mimeType,
       duration: chunks.at(-1).elapsed, anchor: head.anchor || null, anchorSongId: head.songId || null,
       peaks: takePeaks(levels.map(([amp]) => ({ amp, clipping: false }))),
-      recordedAt: head.startedAt, draft: { id: head.id, end: () => deleteRecDraft(head.id) },
+      recordedAt: head.startedAt, draft: { id: head.id, complete: () => true, end: () => deleteRecDraft(head.id).finally(release) },
     },
     levels: levels.map(([amp, clipping]) => ({ amp, clipping: !!clipping })),
     lastAt: chunks.at(-1).at,
@@ -13573,13 +13606,26 @@ async function loadRecDraft(head) {
 
 /** Beim Start: Aufnahmen anbieten, die nie gespeichert wurden. */
 async function offerRecDrafts() {
+  // Stücke ohne Kopf kann niemand mehr anbieten: weg damit.
+  await tx('meta', 'readwrite', (meta) => {
+    meta.getAllKeys(IDBKeyRange.bound('recDraft:', 'recDraft:\uffff')).onsuccess = (h) => {
+      const known = new Set(h.target.result.map((k) => k.slice('recDraft:'.length)));
+      meta.getAllKeys(IDBKeyRange.bound('recDraftChunk:', 'recDraftChunk:\uffff')).onsuccess = (c) => {
+        for (const key of c.target.result) if (!known.has(key.split(':')[1])) meta.delete(key);
+      };
+    };
+  });
   const heads = (await DB.metaByType('recDraft')).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1));
   for (const head of heads) {
     if (recorderBusy()) return;
-    if (navigator.locks && !(await navigator.locks.request(recDraftLock(head.id), { ifAvailable: true }, (lock) => !!lock))) continue;
-    const found = await loadRecDraft(head);
+    // Gehalten, bis die Frage beantwortet und der Take gespeichert oder
+    // verworfen ist — sonst böte ihn ein zweiter Tab noch einmal an.
+    const release = await holdRecDraft(head.id);
+    if (!release) continue;
+    const found = await loadRecDraft(head, release);
     if (!found || found.take.duration < 0.5) {
       if (navigator.locks) await deleteRecDraft(head.id);
+      release();
       continue;
     }
     // Ohne Sperren (ältere Browser): frisch Geschriebenes kann ein anderer Tab sein.
@@ -13598,10 +13644,11 @@ async function offerRecDrafts() {
     });
     if (choice === 'drop') await deleteRecDraft(head.id);
     if (choice === 'open') {
-      if (recorderBusy()) { banner(t('msg.recAlreadyRunning'), { kind: 'error' }); return; }
+      if (recorderBusy()) { release(); banner(t('msg.recAlreadyRunning'), { kind: 'error' }); return; }
       openTakeInRecorder(found.take, { songId: head.songId, name: `REC ${dateStamp(new Date(head.startedAt))}` }, found.levels);
       return; // weitere beim nächsten Start
     }
+    release();
   }
 }
 
@@ -13632,11 +13679,15 @@ async function storeTake(take, fileRec, recording) {
   try {
     await DB.putFileAndMeta(fileRec, recording);
   } catch (err) {
-    // Der Entwurf belegt noch einmal denselben Platz. Der Take steckt auch im
-    // Arbeitsspeicher — also Platz machen und genau einmal neu versuchen.
+    // Der Entwurf belegt noch einmal denselben Platz. Einmal neu versuchen und
+    // ihn in derselben Transaktion löschen: Scheitert auch das, bleibt er
+    // erhalten und wird beim nächsten Start angeboten.
     if (!take.draft || !/quota/i.test(`${err?.name} ${err?.message}`)) throw err;
-    await take.draft.end();
-    await DB.putFileAndMeta(fileRec, recording);
+    const { id } = take.draft;
+    await tx(['files', 'meta'], 'readwrite', (files, meta) => {
+      meta.delete(recDraftRange(id)); meta.delete(`recDraft:${id}`);
+      files.put(fileRec); meta.put(recording);
+    });
   }
   await take.draft?.end();
 }
@@ -14180,6 +14231,7 @@ async function onRecordingStopped() {
 /** Ziel für eine Aufnahme, die wegen eines Songwechsels gestoppt wurde. */
 let recAutoSaveTarget = null;
 let recAutoSaves = 0; // laufende autoSaveTake()-Aufrufe
+let recUnsavedTake = null; // nur noch im Arbeitsspeicher: Speichern und Zwischenspeichern sind gescheitert
 
 /**
  * Speichert einen Take ohne Rückfrage bei `song` — für den Songwechsel, bei
@@ -14214,8 +14266,10 @@ async function autoSaveTake(take, { song, name, voice }) {
   } catch (err) {
     // Der Take ist noch da: anbieten, statt ihn mit der Meldung zu verlieren.
     logAppError('REC-SAVE', err);
+    if (!take.draft?.complete()) recUnsavedTake = take;
     const reopen = () => {
       if (recorderBusy()) { offer(t('msg.recAlreadyRunning')); return; }
+      if (recUnsavedTake === take) recUnsavedTake = null; // liegt wieder im Recorder
       openTakeInRecorder({ ...take, anchorSongId: song.id }, { songId: song.id, name, voice });
     };
     const offer = (text) => banner(text, { kind: 'error', action: { label: t('rec.draft.open'), onClick: reopen } });
@@ -22766,6 +22820,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   } = audio;
   const listOf = (v) => (Array.isArray(v) ? v.filter(isPlainObject) : []);
   const songs = await DB.metaByType('song').catch(() => []);
+  const songsInDb = new Set(songs.map((s) => s.key)); // Fehlt einer davon später, wurde er zwischendurch gelöscht.
   const loops = listOf(data.loops);
   const playlists = listOf(data.playlists);
   const notes = listOf(data.notes);
@@ -22875,14 +22930,38 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     // (siehe flushImportBatch): Datei-Bytes und die sie referenzierenden
     // Songdatensätze landen in derselben Transaktion, sodass ein
     // Songdatensatz nie auf eine nicht festgeschriebene Datei zeigt.
-    const batch = { files: [], songs: new Set(), obsolete: [], bytes: 0 };
-    let pendingTracks = 0, pendingScores = 0;
+    //
+    // Bis geschrieben wird, vergeht bei einer großen Sicherung viel Zeit, und
+    // die App bleibt dabei bedienbar. Deshalb liest die Transaktion jeden Song
+    // frisch und hängt nur das Neue an. Wurde er inzwischen gelöscht oder
+    // umbenannt, entfallen seine Dateien.
+    let batch = new Map(); // Song → { files, tracks, scores }
+    let bytes = 0, count = 0;
     let pendingSongs = [];
     const flush = async () => {
-      await flushImportBatch(batch);
-      tracksRestored += pendingTracks; scoresRestored += pendingScores;
-      for (const id of pendingSongs) songsTouched.add(id);
-      pendingTracks = 0; pendingScores = 0; pendingSongs = [];
+      if (!batch.size) return;
+      const written = [];
+      await tx(['files', 'meta'], 'readwrite', (fileStore, metaStore) => {
+        for (const [song, add] of batch) {
+          metaStore.get(song.key).onsuccess = (e) => {
+            const now = e.target.result;
+            if (!now && songsInDb.has(song.key)) return;
+            const next = now || { ...song, tracks: [], scores: [] };
+            next.tracks = [...(next.tracks || []), ...add.tracks].sort((a, b) => VOICE_ORDER.indexOf(a.voice) - VOICE_ORDER.indexOf(b.voice));
+            next.scores = [...(next.scores || []), ...add.scores];
+            for (const rec of add.files) fileStore.put(rec);
+            metaStore.put(next);
+            written.push([song, add]);
+          };
+        }
+      });
+      for (const [song, add] of written) {
+        songsInDb.add(song.key);
+        tracksRestored += add.tracks.length; scoresRestored += add.scores.length;
+        if (pendingSongs.includes(song.id)) songsTouched.add(song.id);
+      }
+      batch = new Map(); bytes = 0; count = 0; pendingSongs = [];
+      dropSongCache();
     };
     for (const s of songAudioIn) {
       const tracksIn = listOf(s?.tracks), scoresIn = listOf(s?.scores);
@@ -22907,44 +22986,54 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       song.tracks = Array.isArray(song.tracks) ? song.tracks : [];
       song.scores = Array.isArray(song.scores) ? song.scores : [];
       const hadImported = song.tracks.length > 0 || song.scores.some((x) => !x.own);
-      const place = async (blob, fileName) => {
+      const place = async (blob, fileName, list, entry) => {
         const fileKey = newFileKey();
-        batch.files.push(await fileRecord(fileKey, blob, fileName));
+        const rec = await fileRecord(fileKey, blob, fileName);
         writtenFileKeys.push(fileKey);
-        batch.bytes += blob.size;
-        batch.songs.add(song);
+        const full = { ...entry, fileName, fileKey, size: blob.size };
+        song[list].push(full);
+        if (!batch.has(song)) batch.set(song, { files: [], tracks: [], scores: [] });
+        batch.get(song).files.push(rec);
+        batch.get(song)[list].push(full);
+        bytes += blob.size; count++;
         if (!hadImported) pendingSongs.push(song.id);
-        return fileKey;
+        if (bytes >= IMPORT_BATCH_BYTES || count >= IMPORT_BATCH_FILES) await flush();
       };
-      const full = () => batch.bytes >= IMPORT_BATCH_BYTES || batch.files.length >= IMPORT_BATCH_FILES;
       let got = false;
 
       if (!own) {
-        // Eine Stimme fehlt, wenn es die Datei hier nicht gibt UND der Song
-        // weniger Spuren dieser Stimme hat als in der Sicherung. Der zweite
-        // Teil verhindert Doppelte, wenn dieselbe Stimme inzwischen unter
-        // anderem Dateinamen neu importiert wurde.
+        // Eine Stimme fehlt, wenn es die Datei hier nicht gibt (weder am Namen
+        // noch an der Größe erkennbar) UND der Song weniger Spuren dieser
+        // Stimme hat als in der Sicherung. Der zweite Teil verhindert Doppelte,
+        // wenn dieselbe Stimme inzwischen anders neu importiert wurde.
         const voiceOf = (x) => (VOICE_ORDER.includes(x.voice) ? x.voice : 'OTHER');
         const wanted = new Map();
         for (const x of tracksIn) wanted.set(voiceOf(x), (wanted.get(voiceOf(x)) || 0) + 1);
+        const unmatched = new Set(song.tracks); // hiesige Spuren ohne Gegenstück in der Sicherung
+        const present = new Set();
+        const pair = (x, same) => {
+          const hit = [...unmatched].find((y) => y.voice === voiceOf(x) && same(y));
+          if (hit) { unmatched.delete(hit); present.add(x); }
+        };
+        for (const x of tracksIn) pair(x, (y) => y.fileName === (x.fileName || `${voiceOf(x)}.mp3`));
+        for (const x of tracksIn) {
+          if (present.has(x) || !x.audioBase64 || !unmatched.size) continue;
+          const size = await resolveAudioSize(x.audioBase64).catch(() => null);
+          if (size) pair(x, (y) => y.size === size);
+        }
         for (const x of tracksIn) {
           if (!x.audioBase64 || !fileNameOk(x.fileName)) { discardedTracks++; continue; }
           const voice = voiceOf(x);
           const fileName = x.fileName || `${voice}.mp3`;
           const here = song.tracks.filter((y) => y.voice === voice);
-          if (here.length >= wanted.get(voice) || here.some((y) => y.fileName === fileName)) continue;
+          if (present.has(x) || here.length >= wanted.get(voice)) continue;
           if (song.tracks.length >= BACKUP_MAX_TRACKS_PER_SONG) { discardedTracks++; continue; }
           const blob = await mediaBlob(x, audioMime(x.mimeType, 'audio/mpeg'), 'audio');
           if (!blob) { discardedTracks++; continue; }
-          song.tracks.push({
-            voice, label: VOICE_LABEL[voice] || voice,
-            fileName, fileKey: await place(blob, fileName), size: blob.size, durationSec: null,
-            sourceRevision: newSourceRevision(),
+          await place(blob, fileName, 'tracks', {
+            voice, label: VOICE_LABEL[voice] || voice, durationSec: null, sourceRevision: newSourceRevision(),
           });
-          song.tracks.sort((a, b) => VOICE_ORDER.indexOf(a.voice) - VOICE_ORDER.indexOf(b.voice));
-          pendingTracks++;
           got = true;
-          if (full()) await flush();
         }
       }
       for (const sc of scoresIn) {
@@ -22962,11 +23051,8 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
         if (song.scores.length >= BACKUP_MAX_SCORES_PER_SONG) { discardedScores++; continue; }
         const blob = await mediaBlob(sc, 'application/pdf', 'pdf');
         if (!blob) { discardedScores++; continue; }
-        const fileKey = await place(blob, fileName);
-        song.scores.push(own ? { fileName, fileKey, size: blob.size, own: true } : { fileName, fileKey, size: blob.size });
-        pendingScores++;
+        await place(blob, fileName, 'scores', own ? { own: true } : {});
         got = true;
-        if (full()) await flush();
       }
       // Ohne übernommenen Inhalt kein leerer Song. War er schon da, steht er
       // bereits in `songs` — nicht erneut eintragen.
@@ -23012,8 +23098,16 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       songs.push(song);
     }
     if (metadataSongs.length || filledSongs.length) {
-      await DB.metaPutMany([...metadataSongs, ...filledSongs]);
-      for (const song of metadataSongs) songsTouched.add(song.id);
+      await tx('meta', 'readwrite', (meta) => {
+        for (const song of metadataSongs) meta.put(song);
+        for (const { key, lyrics, artist } of filledSongs) {
+          meta.get(key).onsuccess = (e) => {
+            const now = e.target.result;
+            if (now) meta.put({ ...now, lyrics: now.lyrics || lyrics, artist: now.artist || artist });
+          };
+        }
+      });
+      for (const song of metadataSongs) { songsTouched.add(song.id); songsInDb.add(song.key); }
       dropSongCache();
     }
 
@@ -23183,6 +23277,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       if (pkg && !song && r.songTitle) {
         song = await createPlaceholderSong(r.songTitle);
         songs.push(song);
+        songsInDb.add(song.key);
       }
       const fileKey = newFileKey();
       const ext = audioExtForMime(mimeType);
