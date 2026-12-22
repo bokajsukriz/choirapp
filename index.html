@@ -1810,17 +1810,22 @@ input[type="checkbox"] {
   .times { margin-top: -4px; }
 }
 
-/* Konfetti: Pfeil auf der Oberkante klappt die Leiste auf eine Zeile ein
-   (Serious hat eigene Maße, siehe weiter unten; Logik: updateFooterCompact). */
+/* Konfetti: Pfeil rechts neben „Nächstes Lied“ klappt die Leiste auf eine Zeile
+   ein (Serious hat eigene Maße, siehe weiter unten; Logik: updateFooterCompact).
+   Sechs Knöpfe in einer Reihe: auf schmalen Handys rücken sie zusammen. */
 :root:not([data-design="serious"]) .player-foot { position: relative; }
-:root:not([data-design="serious"]) .player-foot-expand {
-  position: absolute; top: -14px; left: 50%; transform: translateX(-50%); z-index: 1;
-  display: flex; align-items: center; justify-content: center;
-  width: 56px; height: 26px; padding: 0;
-  border: 1px solid var(--pill-line); border-radius: 13px;
-  background: var(--surface); color: var(--text);
+@media (orientation: portrait) {
+  :root:not([data-design="serious"]) .transport { gap: clamp(3px, 3.3vw - 7px, 7px); }
+  :root:not([data-design="serious"]) .transport .tbtn:not(.tbtn--play) { width: clamp(42px, 13vw, 52px); height: clamp(42px, 13vw, 52px); }
+  :root:not([data-design="serious"]) .transport #btn-back10 { width: auto; min-width: clamp(48px, 14vw, 52px); padding: 0 4px; }
+  :root:not([data-design="serious"]) .transport .tbtn--play { width: clamp(56px, 16.5vw, 64px); height: clamp(56px, 16.5vw, 64px); }
 }
-:root:not([data-design="serious"]) .player-foot-expand::before { content: ''; position: absolute; inset: -9px -6px; }
+:root:not([data-design="serious"]) .player-foot-expand {
+  flex: none; display: flex; align-items: center; justify-content: center;
+  width: 40px; height: 44px; padding: 0;
+  border: 0; border-radius: 22px;
+  background: transparent; color: var(--text);
+}
 :root:not([data-design="serious"]) .player-foot-expand svg { width: 18px; height: 18px; transform: rotate(180deg); }
 :root:not([data-design="serious"]) .player-foot-expand[aria-expanded="false"] svg { transform: none; }
 :root:not([data-design="serious"]) #player-foot.player-foot--compact {
@@ -1833,14 +1838,10 @@ input[type="checkbox"] {
 :root:not([data-design="serious"]) .player-foot--compact .player-select-row,
 :root:not([data-design="serious"]) .player-foot--compact .transport > .tbtn:not(.tbtn--play) { display: none; }
 :root:not([data-design="serious"]) .player-foot--compact .transport { display: contents; }
-:root:not([data-design="serious"]) .player-foot--compact .tbtn--play { grid-area: play; width: 48px; height: 48px; }
+:root:not([data-design="serious"]) #player-foot.player-foot--compact .tbtn--play { grid-area: play; width: 48px; height: 48px; }
 :root:not([data-design="serious"]) .player-foot--compact > .seek { grid-area: seek; grid-column: auto; height: 24px; margin: 0; }
 :root:not([data-design="serious"]) .player-foot--compact > .times { grid-area: times; margin: 0; font-size: .75rem; }
-:root:not([data-design="serious"]) .player-foot--compact .player-foot-expand {
-  grid-area: expand; position: relative; top: auto; left: auto; transform: none;
-  width: 44px; height: 44px; border-radius: 50%;
-}
-:root:not([data-design="serious"]) .player-foot--compact .player-foot-expand::before { inset: 0; }
+:root:not([data-design="serious"]) .player-foot--compact .player-foot-expand { grid-area: expand; width: 44px; }
 
 /* Quer im Lyrics-Reiter zählt jede Zeile: Titel und Navigation weichen, die
    Reiter bleiben und führen zurück. */
@@ -4320,7 +4321,6 @@ input[type="checkbox"] {
 :root[data-design="serious"] #player-foot .seek { order: 2; }
 :root[data-design="serious"] #player-foot .times { order: 3; }
 :root[data-design="serious"] #player-foot .transport { order: 4; }
-:root[data-design="serious"] #player-foot .player-foot-expand { order: 5; }
 
 :root[data-design="serious"] .select-field {
   position: relative;
@@ -4393,19 +4393,17 @@ input[type="checkbox"] {
 
 /* ---------- 7.2 Fuß im Lyrics-Reiter eingeklappt ------------------------ */
 :root[data-design="serious"] .player-foot-expand {
-  position: absolute;
-  top: -13px; left: 50%;
-  width: 56px; height: 26px;
-  transform: translateX(-50%);
+  flex: none;
+  width: 40px; height: 44px;
   display: flex; align-items: center; justify-content: center;
   padding: 0;
   border: 0;
-  border-radius: 13px;
-  background: #FFFFFF;
-  color: #17151F;
-  box-shadow: 0 2px 8px rgba(23,21,31,0.14);
+  border-radius: 22px;
+  background: transparent;
+  color: var(--text);
 }
-:root[data-design="serious"] .player-foot-expand::before { content: ''; position: absolute; inset: -9px -4px; }
+/* Mit Pfeil stehen sechs Knöpfe in der Reihe. */
+:root[data-design="serious"] #player-foot:not(.player-foot--compact) .transport:has(.player-foot-expand:not([hidden])) .tbtn--play { width: 60px; height: 60px; }
 :root[data-design="serious"] .player-foot-expand svg { width: 18px; height: 18px; transform: rotate(180deg); }
 :root[data-design="serious"] .player-foot-expand[aria-expanded="false"] svg { transform: none; }
 :root[data-design="serious"] #player-foot.player-foot--compact {
@@ -4427,14 +4425,11 @@ input[type="checkbox"] {
 :root[data-design="serious"] .player-foot--compact .times { grid-area: times; margin: 0; font-size: 12px; }
 :root[data-design="serious"] .player-foot--compact .player-foot-expand {
   grid-area: expand;
-  position: static;
-  transform: none;
   width: 40px; height: 40px;
   border-radius: 50%;
   background: #F6F4FB;
-  box-shadow: none;
+  color: #17151F;
 }
-:root[data-design="serious"] .player-foot--compact .player-foot-expand::before { inset: 0; }
 
 /* ---------- 6.6 Reiter Loops -------------------------------------------- */
 :root[data-design="serious"] #tab-panel-loops .loop-controls {
@@ -4812,6 +4807,10 @@ input[type="checkbox"] {
   :root[data-design="serious"] .lyrics-size-seg .lyrics-size-big { font-size: 19px; }
   :root[data-design="serious"] #player > .player-head .player-head-title strong { font-size: 30px; }
   :root[data-design="serious"] #player-foot:not(.player-foot--compact) .tbtn--play { width: 58px; height: 58px; }
+  :root[data-design="serious"] #player-foot:not(.player-foot--compact) .transport:has(.player-foot-expand:not([hidden])) .tbtn--play { width: 54px; height: 54px; }
+  :root[data-design="serious"] #player-foot:not(.player-foot--compact) .transport:has(.player-foot-expand:not([hidden])) .tbtn:not(.tbtn--play, #btn-back10) { width: 40px; }
+  :root[data-design="serious"] #player-foot:not(.player-foot--compact) .transport:has(.player-foot-expand:not([hidden])) #btn-back10 { width: 46px; }
+  :root[data-design="serious"] #player-foot:not(.player-foot--compact) .player-foot-expand { width: 36px; }
 }
 @media (orientation: landscape) and (max-height: 500px) {
   :root[data-design="serious"] #player > .player-head {
@@ -4949,8 +4948,7 @@ input[type="checkbox"] {
   box-shadow: none;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 24 24' fill='none' stroke='%23bdb7cd' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='M21 21l-4.35-4.35'/%3E%3C/svg%3E");
 }
-:root[data-theme="dark"][data-design="serious"] .player-foot-expand { background: var(--surface-2); color: var(--text); box-shadow: 0 2px 8px rgba(0,0,0,.4); }
-:root[data-theme="dark"][data-design="serious"] .player-foot--compact .player-foot-expand { background: var(--surface-2); box-shadow: none; }
+:root[data-theme="dark"][data-design="serious"] .player-foot--compact .player-foot-expand { background: var(--surface-2); color: var(--text); }
 :root[data-theme="dark"][data-design="serious"] .player-foot--compact .seek-knob { box-shadow: 0 0 0 3px var(--sc-ink); }
 /* Stimmfarbe als große Fläche: etwas gedämpft, die Schrift darauf bleibt dunkel. */
 :root[data-theme="dark"][data-design="serious"] #player > .player-head { background: color-mix(in srgb, var(--sc-voice) 86%, #17151f); color: #17151f; }
@@ -5563,6 +5561,11 @@ input[type="checkbox"] {
           <path d="M18 6v12M16 12L9 6v12z"/>
         </svg>
       </button>
+      <!-- Klappt die Steuerung auf eine Zeile ein bzw. wieder aus; in Serious nur
+           im Lyrics-Reiter (siehe updateFooterCompact). -->
+      <button class="player-foot-expand" id="btn-foot-expand" type="button" aria-expanded="false" aria-label="Alle Steuerelemente zeigen" data-i18n-aria="player.footExpandAria" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>
+      </button>
     </div>
 
     <div class="player-select-row" id="player-select-row">
@@ -5589,11 +5592,6 @@ input[type="checkbox"] {
         </svg>
       </button>
     </div>
-    <!-- Klappt die Steuerung auf eine Zeile ein bzw. wieder aus; in Serious nur
-         im Lyrics-Reiter (siehe updateFooterCompact). -->
-    <button class="player-foot-expand" id="btn-foot-expand" type="button" aria-expanded="false" aria-label="Alle Steuerelemente zeigen" data-i18n-aria="player.footExpandAria" hidden>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>
-    </button>
   </div>
 </section>
 

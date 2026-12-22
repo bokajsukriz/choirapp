@@ -12,7 +12,7 @@
 // schreibt SHELL_HASHES (unten) neu, sobald sich eine Shell-Datei geändert hat.
 // Aus der Nummer leitet sich der Cache-Name ab; ein neuer Name = frischer
 // Shell-Cache.
-const SW_VERSION = 'v611';
+const SW_VERSION = 'v612';
 const CACHE_NAME = `chor-app-shell-${SW_VERSION}`;
 // Samples (echte Instrumente in „Einsatz finden“, Klavier für Übungen und
 // piano.html, ./samples/*.mp3): eigener
@@ -90,10 +90,10 @@ const SHELL = [...SHELL_REQUIRED, ...SHELL_OPTIONAL];
 // kommen aus dem alten Cache statt aus dem Netz, und eine Datei, die nicht zu
 // dieser Fassung gehört (halb ausgeliefertes Update), wird nie gespeichert.
 const SHELL_HASHES = {
-  './index.html': 'b7d90fb1076799c6',
-  './app.js': '07e8c8e51180efb5',
+  './index.html': 'd0b16d8f54979aaa',
+  './app.js': 'b24689ab7f2680d4',
   './lightshow.js': '784eed251e939a14',
-  './strings.js': 'bc4362fb6647b05e',
+  './strings.js': '19fe7af6a143c7d7',
   './zip-reader.js': '44e4f97d27c4ac27',
   './signalsmith-stretch.js': '252cd583024331f7',
   './boot-guard.js': '878c921b0431f2dd',

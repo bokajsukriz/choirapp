@@ -19059,6 +19059,7 @@ async function reconnectPendingRecordings() {
 
 const REC_LONG_PRESS_MS = 500;
 const REC_PLAY_ICON = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>';
+const REC_STOP_ICON = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
 const REC_PAUSE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
 const REC_CHECK_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>';
 const REC_CHAIN_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>';
@@ -19103,13 +19104,29 @@ function renderRecordingList() {
   }
 }
 
+/** Beendet der Knopf am REC das Anhören, statt zu pausieren? Ja, sobald es
+ *  einen Song gibt, zu dem es zurückgeht. Pausieren geht über die große
+ *  Wiedergabetaste. Ein Choirgym-Programm steuert seine RECs selbst. */
+function recButtonEnds() {
+  return !!audioPreview?.tag?.savedId && !!audioPreview.returnTrack && !routine;
+}
+
+/** Zurück zur Spur des Songs, an die Stelle von vorher. */
+async function leaveRecording() {
+  recChainPlay = null;
+  await endRecordingPreview();
+  renderRecordingList();
+  updateRecPreviewButton();
+}
+
 /** Eine Zeile der REC-Liste; `chainPos` ({chain, index, total}) bei Paket-Mitgliedern. */
 function buildRecordingItem(recording, chainPos = null) {
   const selecting = !!recSelect;
   const selected = selecting && recSelect.ids.has(recording.id);
   const playing = !selecting && audioPreview?.tag?.savedId === recording.id && Audio.playing;
+  const ends = !selecting && audioPreview?.tag?.savedId === recording.id && recButtonEnds();
   const icon = el('span', { 'aria-hidden': 'true', class: selecting ? `rec-select-mark${selected ? ' is-on' : ''}` : null });
-  icon.innerHTML = selecting ? (selected ? REC_CHECK_ICON : '') : (playing ? REC_PAUSE_ICON : REC_PLAY_ICON);
+  icon.innerHTML = selecting ? (selected ? REC_CHECK_ICON : '') : ends ? REC_STOP_ICON : (playing ? REC_PAUSE_ICON : REC_PLAY_ICON);
 
   // Zeigt die Länge der Auswahl, nicht die volle Aufnahme — das ist auch,
   // was Anhören und Export tatsächlich liefern (siehe recordingTrimRange()).
@@ -19124,7 +19141,7 @@ function buildRecordingItem(recording, chainPos = null) {
     'aria-pressed': selecting ? (selected ? 'true' : 'false') : null,
     'aria-label': selecting
       ? t('rec.chain.selectAria').replace('{name}', recording.name)
-      : t(playing ? 'rec.pauseNamedAria' : 'rec.playAria').replace('{name}', recording.name),
+      : t(ends ? 'rec.endNamedAria' : playing ? 'rec.pauseNamedAria' : 'rec.playAria').replace('{name}', recording.name),
   },
     icon,
     el('span', { style: 'display:flex; flex-direction:column; align-items:flex-start; gap:2px' },
@@ -19140,6 +19157,7 @@ function buildRecordingItem(recording, chainPos = null) {
       if (performance.now() - recLongPressAt > 350) toggleRecSelect(recording.id);
       return;
     }
+    if (audioPreview?.tag?.savedId === recording.id && recButtonEnds()) { leaveRecording(); return; }
     if (chainPos && audioPreview?.tag?.savedId !== recording.id) { playRecChainFrom(chainPos.chain, recording.id); return; }
     // Ein Paket-Mitglied läuft im Paket weiter, ein einzelner REC für sich.
     recChainPlay = chainPos ? { chainId: chainPos.chain.id } : null;
@@ -19195,7 +19213,7 @@ function buildRecordingItem(recording, chainPos = null) {
 
   return el('div', {
     class: `loop-item recording-item${chainPos ? ' rec-chain-member' : ''}`,
-    'data-active': playing ? 'true' : 'false',
+    'data-active': playing || ends ? 'true' : 'false',
     // Farbe der Stimme dieser Aufnahme für den Abspielknopf (nur Serious).
     style: recording.voice && VOICE_COLOR[recording.voice] ? `--sc-rec-voice:${VOICE_COLOR[recording.voice]}` : null,
   }, go, ...items);
@@ -19208,22 +19226,24 @@ function buildRecChain(chain, members) {
   const pos = !selecting && recChainPlay?.chainId === chain.id ? members.findIndex((m) => m.id === savedId) : -1;
   const active = pos >= 0;
   const playing = active && Audio.playing;
+  const ends = active && recButtonEnds();
 
   const meta = [tPlural(members.length, 'rec.chain.partsOne', 'rec.chain.partsMany'), fmtTime(recChainDuration(members))];
   if (active) meta.push(t('rec.chain.nowPlaying').replace('{n}', pos + 1).replace('{total}', members.length));
 
   const icon = el('span', { 'aria-hidden': 'true' });
-  icon.innerHTML = playing ? REC_PAUSE_ICON : REC_PLAY_ICON;
+  icon.innerHTML = ends ? REC_STOP_ICON : playing ? REC_PAUSE_ICON : REC_PLAY_ICON;
   const go = el('button', {
     class: 'go', type: 'button', disabled: selecting ? true : null,
-    'aria-label': t(playing ? 'rec.chain.pauseAria' : 'rec.chain.playAria').replace('{name}', chain.name),
+    'aria-label': t(ends ? 'rec.endNamedAria' : playing ? 'rec.chain.pauseAria' : 'rec.chain.playAria').replace('{name}', chain.name),
   },
     icon,
     el('span', { style: 'display:flex; flex-direction:column; align-items:flex-start; gap:2px; min-width:0' },
       el('strong', { text: chain.name }),
       el('span', { class: 'rec-meta', text: meta.join(' · ') })));
   go.addEventListener('click', () => {
-    if (active) toggleSavedRecordingPreview(members[pos]);   // pausieren bzw. fortsetzen
+    if (active && recButtonEnds()) leaveRecording();
+    else if (active) toggleSavedRecordingPreview(members[pos]);   // pausieren bzw. fortsetzen
     else playRecChainFrom(chain, members[0].id);
   });
 
