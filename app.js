@@ -2840,8 +2840,11 @@ async function openSafetyCopySettings() {
     ],
     cancelLabel: t('common.later'),
   });
-  if (choice === 'rescue') { await rescueFromSafetyCopy(); return; }
-  if (choice !== 'delete') return;
+  if (choice === 'rescue') await rescueFromSafetyCopy();
+  if (choice === 'delete') await askDeleteSafetyCopy();
+}
+
+async function askDeleteSafetyCopy() {
   const ok = await confirmDialog({ title: t('copy.deleteTitle'), text: t('copy.deleteText'), okLabel: t('common.delete'), danger: true });
   if (!ok) return;
   await deleteSafetyCopy();
@@ -21847,7 +21850,7 @@ async function sharePlaylistFile(pl) {
  *
  * @returns {Promise<'shared'|'saved'|'canceled'>}
  */
-async function deliverFile(file, { share, title }) {
+async function deliverFile(file, { share, title, quiet = false }) {
   for (let ask = false; share; ask = true) {
     if (ask && !await confirmDialog({
       title: t('share.readyTitle'), text: t('share.readyText').replace('{file}', file.name),
@@ -21860,7 +21863,7 @@ async function deliverFile(file, { share, title }) {
     }
   }
   downloadBlob(file, file.name);
-  banner(t('share.saved').replace('{file}', file.name), { kind: 'ok', timeout: 6000 });
+  if (!quiet) banner(t('share.saved').replace('{file}', file.name), { kind: 'ok', timeout: 6000 });
   return 'saved';
 }
 
@@ -23010,16 +23013,12 @@ async function createManualBackup(opts, estimatedBytes) {
     progress?.close();
     closeBanner?.();
 
-    let shared = false;
-    if (navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: t('backup.shareTitle') }); shared = true; }
-      catch (err) { if (err?.name === 'AbortError') return; }
-    }
+    const how = await deliverFile(file, { share: !!navigator.canShare?.({ files: [file] }), title: t('backup.shareTitle'), quiet: true });
+    if (how === 'canceled') return;
     const at = new Date().toISOString();
-    if (!shared) {
+    if (how === 'saved') {
       // Ob ein Download ankommt, erfährt die App nicht. Nur eine Sicherung, die
       // es wirklich gibt, soll die Erinnerung stillen.
-      downloadBlob(new Blob(blobParts, { type: 'application/json' }), fileName);
       const arrived = await confirmDialog({
         title: t('backup.arrivedTitle'),
         text: t('backup.arrivedText').replace('{file}', fileName),
@@ -25037,7 +25036,9 @@ async function updateBackupReminder() {
       el('div', { style: 'display:flex; flex-wrap:wrap; gap:8px' },
         el('button', { class: 'btn', type: 'button', text: t('copy.rescue'), onclick: () => rescueFromSafetyCopy() }),
         el('button', { class: 'btn', type: 'button', text: t('common.later'),
-          onclick: () => { safetyCopy.dismissed = true; updateBackupReminder(); } })));
+          onclick: () => { safetyCopy.dismissed = true; updateBackupReminder(); } }),
+        el('button', { class: 'btn', type: 'button', text: t('copy.delete'),
+          onclick: () => askDeleteSafetyCopy().catch((err) => bannerError(t('copy.failed'), 'COPY', err)) })));
     box.hidden = false;
     return;
   }
