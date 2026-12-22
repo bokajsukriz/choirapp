@@ -375,8 +375,9 @@ Gerät).
 - `app.js` — die gesamte Logik und die Selbsttests, als ES-Modul geladen;
   bewusst weiterhin eine einzige Datei ohne Bundler.
 - `boot-guard.js` — zeigt eine Fehlermeldung, falls `app.js` nicht lädt
-  (Netzwerkfehler, korrupter Cache) — sonst bliebe nur die leere, aber
-  vollständige Oberfläche stehen.
+  oder der Start scheitert — sonst bliebe nur die leere, aber vollständige
+  Oberfläche stehen. Sucht dann selbst nach einer neuen Fassung, übernimmt sie
+  und lädt einmal neu.
 - `sw.js` — Service Worker (App-Shell-Cache, Offline-Betrieb).
 - `fonts/bricolage-grotesque-latin.woff2` — Schrift „Bricolage Grotesque“
   (OFL 1.1, siehe `THIRD-PARTY.md`) für das Design „Serious Cartoonist“;
@@ -731,6 +732,28 @@ nach einer neuen Aufnahme „Danach verwenden als“ Pad · im Groove · nur spe
   „Sample fehlt auf diesem Gerät“. „Alle Daten löschen“ (`DB.wipe`) leert beide
   Stores und nimmt die Samples mit.
 
+## Wenn ein Update kaputt ist
+
+1. Korrigieren (oder den letzten guten Stand zurückholen), `SW_VERSION`
+   **erhöhen** — nie auf eine alte Nummer zurück — und veröffentlichen.
+2. Startet die App bei jemandem nicht, übernimmt `boot-guard.js` die neue
+   Fassung beim nächsten Öffnen mit Internet von selbst. Die Daten in IndexedDB
+   bleiben dabei unberührt.
+3. Startet die App, ist aber sonst unbrauchbar, erscheint wie immer „Neue
+   Version verfügbar“. Muss sie ohne Zutun ersetzt werden, die kaputte Fassung
+   in `RECALL` in `sw.js` eintragen: Wer genau die hat, bekommt die neue sofort.
+
+## Automatische Prüfung
+
+Jeder Pull Request läuft durch `.github/workflows/pruefung.yml` (nichts davon
+gehört zur ausgelieferten App). Dieselben Schritte lokal, mit Node und
+Playwright:
+
+- `node werkzeug/version.mjs origin/main` — wurde eine Datei der App-Shell
+  geändert, ohne `SW_VERSION` zu erhöhen?
+- `node werkzeug/pruefen.mjs` — startet die App, wertet alle Selbsttests aus,
+  startet sie offline neu und öffnet die Tool-Seiten.
+
 ## Selbsttests
 
 `runSelfTests()` (synchron) und `runAsyncSelfTests()` (asynchron, prüft die
@@ -1060,7 +1083,6 @@ Verfügung) — offen, bis das nachgeholt ist.
 - **Keine vollständige Modularisierung.** `app.js` ist weiterhin eine
   einzelne Datei ohne Bundler oder `package.json` — nur aus `index.html`
   ausgelagert, damit die CSP oben überhaupt möglich wurde.
-- **Keine CI.** Kein automatisierter Headless-Browser-Testlauf.
 
 ## Third-Party
 

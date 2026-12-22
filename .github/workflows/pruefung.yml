@@ -1,0 +1,19 @@
+name: Prüfung
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  pruefung:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: SW_VERSION erhöht?
+        run: node werkzeug/version.mjs "origin/${{ github.base_ref }}"
+      - name: Browser holen
+        run: npm install -g playwright@1.63.0 && playwright install --with-deps chromium
+      - name: App starten und Selbsttests
+        run: node werkzeug/pruefen.mjs

@@ -30725,6 +30725,12 @@ async function boot() {
   window.__chorBooted = true;
 }
 
-boot();
+boot().catch((err) => {
+  console.error('[boot]', err);
+  logAppError('BOOT', err);
+  // Ohne das bliebe nach einem Fehler mitten im Start nur eine leere App
+  // stehen, und niemand suchte nach einer korrigierten Fassung (boot-guard.js).
+  if (!window.__chorBooted) window.chorBootFailed?.();
+});
 
 })();

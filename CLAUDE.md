@@ -59,8 +59,10 @@ gegen diese Liste prüfen.
 
 - Keine neuen Abhängigkeiten, kein Bundler, keine Build-Pipeline einführen —
   bewusste Design-Entscheidung (siehe README).
-- Selbsttests laufen im Browser über `runSelfTests()` in `app.js` (kein
-  separater Testrunner, kein CI). Reine Funktionen wie `lightshowFrame()`
+- Selbsttests laufen im Browser über `runSelfTests()` in `app.js`. Vor jedem
+  Push `node werkzeug/pruefen.mjs` und `node werkzeug/version.mjs origin/main`
+  ausführen — dieselben Schritte laufen bei jedem Pull
+  Request (`.github/workflows/pruefung.yml`). Reine Funktionen wie `lightshowFrame()`
   lassen sich aber per `node --input-type=module -e "import ... from
   './lightshow.js'"` isoliert und schnell prüfen, ohne den Browser zu
   starten — bei `lightshow.js`-Änderungen zuerst so gegenprüfen (Determinismus,

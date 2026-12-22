@@ -21,13 +21,49 @@ window.addEventListener('error', (e) => {
   const target = e.target;
   if (!(target instanceof HTMLScriptElement)) return;
   if (!/\bapp\.js(?:[?#]|$)/.test(target.src || '')) return;
-  const el = document.getElementById('boot-error');
-  if (el) el.hidden = false;
+  showBootError();
 }, true);
 
 function showBootError() {
   const el = document.getElementById('boot-error');
   if (el) el.hidden = false;
+  selfHeal();
+}
+// app.js ruft das, wenn boot() selbst scheitert.
+window.chorBootFailed = showBootError;
+
+/* Selbsthilfe nach einem kaputten Update: Den Hinweis „Neue Version
+   verfügbar" zeigt nur app.js — und das läuft gerade nicht. Eine korrigierte
+   Fassung würde also geladen, bliebe aber ungenutzt liegen, bis die App
+   einmal ganz geschlossen war. Steht der Fehlerkasten, sucht deshalb dieses
+   Script selbst nach einer neuen Fassung, übernimmt sie und lädt einmal neu.
+   Neu geladen wird nur, wenn wirklich eine andere Fassung übernommen hat —
+   eine Endlosschleife kann so nicht entstehen. */
+let healWired = false;
+async function selfHeal() {
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (!reg) return;
+    const take = (worker) => {
+      navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true });
+      worker.postMessage({ type: 'SKIP_WAITING' });
+    };
+    if (reg.waiting) { take(reg.waiting); return; }
+    if (!healWired) {
+      healWired = true;
+      const watch = (worker) => worker?.addEventListener('statechange', () => {
+        if (worker.state === 'installed') take(worker);
+      });
+      watch(reg.installing);
+      reg.addEventListener('updatefound', () => watch(reg.installing));
+      // Auf dem Handy bleibt die App meist im Hintergrund stehen: bei jeder
+      // Rückkehr noch einmal nachsehen, ob die Korrektur inzwischen da ist.
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') selfHeal();
+      });
+    }
+    await reg.update();
+  } catch (err) { console.warn('[boot-guard] Selbsthilfe', err); }
 }
 
 /* Lädt app.js zwar, scheitert aber beim Verknüpfen der Module (z.B. neue
