@@ -9,12 +9,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
 <title>Metronom</title>
+<!-- Dunkel oder hell wie die App, schon vor dem ersten Bild (Farben: Ende von ueben.css). -->
+<script>try { document.documentElement.dataset.theme = window.parent.document.documentElement.dataset.theme || 'light'; } catch { /* eigenständig geöffnet */ }</script>
 <!--
   METRONOM — eigenständiges Tool (Einstellungen → Tools → Metronom). Wie
   der Spielplatz als Vollbild-iframe eingebettet (?embedded=1, siehe
   openToolFrame in app.js; der Schließen-Knopf gehört der App), offline über
-  SHELL_OPTIONAL in sw.js, keine STRINGS (vorerst nur Deutsch), keine
-  Abhängigkeiten. Funktioniert auch direkt im Browser geöffnet.
+  SHELL_OPTIONAL in sw.js, Texte in der Tabelle TEXTS (nicht in strings.js),
+  keine Abhängigkeiten. Funktioniert auch direkt im Browser geöffnet.
 
   Zeitraster: 12 Ticks je Viertel — damit gehen Achtel (6), Triolen (4) und
   Sechzehntel (3) ohne Rundung auf. Lookahead-Scheduler auf der Audio-Uhr
@@ -85,9 +87,9 @@
   .beats.is-many .beat { width: 22px; height: 22px; }
 
   .tempo-row { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; margin-top: 14px; }
-  .round-btn { width: 48px; height: 48px; border-radius: 50%; border: 1px solid var(--line); background: var(--surface); font-size: 1.4rem; font-weight: 700; line-height: 1; touch-action: manipulation; }
+  .round-btn { width: 48px; height: 48px; padding: 0; border-radius: 50%; border: 1px solid var(--line); background: var(--surface); font-size: 1.4rem; font-weight: 700; line-height: 1; touch-action: manipulation; }
   .bpm-display { text-align: center; }
-  .bpm-value { font-size: 4rem; font-weight: 800; line-height: 1; letter-spacing: -.03em; font-variant-numeric: tabular-nums; display: inline-block; }
+  .bpm-value { font-size: min(4rem, 22vw); font-weight: 800; line-height: 1; letter-spacing: -.03em; font-variant-numeric: tabular-nums; display: inline-block; }
   .bpm-value.is-pulse { animation: pulse .14s ease-out; }
   @keyframes pulse { from { transform: scale(1.06); color: var(--accent-foreground); } to { transform: none; } }
   .bpm-unit { font-size: .74rem; font-weight: 800; color: var(--muted); letter-spacing: .06em; }
@@ -112,7 +114,7 @@
   .chip:disabled { opacity: .35; cursor: default; }
 
   /* Taktart · Unterteilung · Klang als Dropdowns in einer Zeile. */
-  .sel-row { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.1fr) minmax(0, 1.3fr); gap: 8px; }
+  .sel-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 5rem), 1fr)); gap: 8px; }
   .sel { display: block; min-width: 0; }
   .sel .sub-label { margin: 0 0 5px 2px; }
   .sel select {
@@ -293,6 +295,95 @@
 (function () {
   'use strict';
 
+  /* ------------------------------------------------------------------------
+     SPRACHE: die der App (?lang=…, siehe openToolFrame in app.js), ohne
+     Angabe Deutsch. Schlüssel ist der deutsche Text, Werte [Englisch, Polnisch].
+     ------------------------------------------------------------------------ */
+  const LANG = ['en', 'pl'].find((l) => l === new URLSearchParams(location.search).get('lang')) || 'de';
+  const TEXTS = {
+    'Metronom': ['Metronome', 'Metronom'],
+    'Zurück': ['Back', 'Wstecz'],
+    'Einstellungen': ['Settings', 'Ustawienia'],
+    'Tempo und Schläge': ['Tempo and beats', 'Tempo i uderzenia'],
+    'Betonung je Schlag — antippen: betont, mittel, normal, stumm': ['Accent of each beat — tap to change: accented, medium, normal, silent', 'Akcent każdego uderzenia — dotknij, aby zmienić: mocne, średnie, zwykłe, ciche'],
+    'Langsamer': ['Slower', 'Wolniej'],
+    'Schneller': ['Faster', 'Szybciej'],
+    'Tempo in BPM': ['Tempo in BPM', 'Tempo w BPM'],
+    'Taktart': ['Metre', 'Metrum'],
+    'Unterteilung': ['Subdivision', 'Podział'],
+    'Klang': ['Sound', 'Brzmienie'],
+    'Klang oder Drumloop': ['Sound or drum loop', 'Brzmienie lub pętla perkusyjna'],
+    'Gruppierung': ['Grouping', 'Grupowanie'],
+    'Klick zusätzlich zum Drumloop': ['Click along with the drum loop', 'Klik razem z pętlą perkusyjną'],
+    'Tools': ['Tools', 'Narzędzia'],
+    'Tempo-Trainer': ['Tempo trainer', 'Trener tempa'],
+    'Tempo-Trainer: wird Takt für Takt schneller bis zum Zieltempo': ['Tempo trainer: speeds up bar by bar until the target tempo', 'Trener tempa: przyspiesza takt po takcie do tempa docelowego'],
+    'Zieltempo': ['Target tempo', 'Tempo docelowe'],
+    'Schneller um': ['Faster by', 'Szybciej o'],
+    'alle': ['every', 'co'],
+    'Stummtakte': ['Silent bars', 'Ciche takty'],
+    'Stummtakte: zwischendurch still': ['Silent bars: goes quiet in between', 'Ciche takty: co jakiś czas cisza'],
+    'Hörbar': ['Audible', 'Słyszalne'],
+    'Stumm': ['Silent', 'Ciche'],
+    'Sleeptimer': ['Sleep timer', 'Wyłącznik czasowy'],
+    'Sleeptimer: stoppt nach der gewählten Zeit': ['Sleep timer: stops after the chosen time', 'Wyłącznik czasowy: zatrzymuje po wybranym czasie'],
+    'Bildschirm anlassen': ['Keep screen on', 'Nie wygaszaj ekranu'],
+    'Solange das Metronom läuft, geht das Display nicht aus': ['The screen stays on while the metronome is running', 'Ekran nie gaśnie, dopóki metronom działa'],
+    'Schnellzugriff-Knopf': ['Quick access button', 'Przycisk szybkiego dostępu'],
+    'Beim Schließen läuft das Metronom weiter — ein kleiner Knopf oben links holt es zurück oder stoppt es': ['The metronome keeps running when you close it — a small button at the top left brings it back or stops it', 'Po zamknięciu metronom działa dalej — mały przycisk w lewym górnym rogu przywraca go lub zatrzymuje'],
+    'Schnellzugriff-Knopf zeigen, solange das Metronom im Hintergrund läuft': ['Show the quick access button while the metronome runs in the background', 'Pokazuj przycisk szybkiego dostępu, dopóki metronom działa w tle'],
+    'Vibration': ['Vibration', 'Wibracje'],
+    'Jeder Schlag auch spürbar (nur Android)': ['Feel every beat as well (Android only)', 'Każde uderzenie także wyczuwalne (tylko Android)'],
+    'Tastatur: Leertaste startet/stoppt, Pfeil hoch/runter ändert das Tempo, T tippt das Tempo ein.': ['Keyboard: space bar starts/stops, up/down arrows change the tempo, T taps in the tempo.', 'Klawiatura: spacja uruchamia/zatrzymuje, strzałki w górę/w dół zmieniają tempo, T wystukuje tempo.'],
+    'Fertig': ['Done', 'Gotowe'],
+    'Starten': ['Start', 'Uruchom'],
+    'Stoppen': ['Stop', 'Zatrzymaj'],
+    'Bereit': ['Ready', 'Gotowe'],
+    'am besten mit Kopfhörern': ['best with headphones', 'najlepiej w słuchawkach'],
+    'Tempo eintippen': ['Tap in the tempo', 'Wystukaj tempo'],
+    'keine': ['none', 'brak'],
+    'Achtel': ['Eighths', 'Ósemki'],
+    'Triolen': ['Triplets', 'Triole'],
+    'Sechzehntel': ['Sixteenths', 'Szesnastki'],
+    'Klick': ['Click', 'Klik'],
+    'Holzblock': ['Wood block', 'Pudełko akustyczne'],
+    'Elektro': ['Electronic', 'Elektroniczny'],
+    'Kuhglocke': ['Cowbell', 'Krowi dzwonek'],
+    'Sanft': ['Soft', 'Miękki'],
+    'Drumloop': ['Drum loop', 'Pętla perkusyjna'],
+    'Drumloops': ['Drum loops', 'Pętle perkusyjne'],
+    'Pop-Ballade': ['Pop ballad', 'Ballada pop'],
+    'Walzer': ['Waltz', 'Walc'],
+    'Jazz-Walzer': ['Jazz waltz', 'Walc jazzowy'],
+    'Marsch/Polka': ['March/polka', 'Marsz/polka'],
+    '6/8-Ballade': ['6/8 ballad', 'Ballada 6/8'],
+    'Takt {bar} · Schlag {beat}': ['Bar {bar} · Beat {beat}', 'Takt {bar} · Uderzenie {beat}'],
+    'Läuft …': ['Running …', 'Działa …'],
+    'noch {time} min': ['{time} min left', 'jeszcze {time} min'],
+    'Sleeptimer abgelaufen — gute Nacht!': ['Sleep timer finished — good night!', 'Czas minął — dobranoc!'],
+    'Stumm — innerlich weiterzählen!': ['Silent — keep counting in your head!', 'Cisza — licz dalej w myślach!'],
+    'Dieser Browser kann das Metronom nicht abspielen. Öffne die App in einem aktuellen Chrome oder Safari.': ['This browser cannot play the metronome. Open the app in a current version of Chrome or Safari.', 'Ta przeglądarka nie odtworzy metronomu. Otwórz aplikację w aktualnym Chrome lub Safari.'],
+    'Schlag {n}': ['Beat {n}', 'Uderzenie {n}'],
+    'stumm': ['silent', 'ciche'],
+    'normal': ['normal', 'zwykłe'],
+    'mittel': ['medium', 'średnie'],
+    'betont': ['accented', 'mocne'],
+    'weniger': ['less', 'mniej'],
+    'mehr': ['more', 'więcej'],
+  };
+  const tr = (de) => (LANG === 'de' ? de : TEXTS[de]?.[LANG === 'en' ? 0 : 1] ?? de);
+  if (LANG !== 'de') {
+    document.documentElement.lang = LANG;
+    document.title = tr(document.title);
+    const root = document.body;
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const text = walk.currentNode.data.trim();
+      if (text && !walk.currentNode.parentElement.closest('script, style')) walk.currentNode.data = walk.currentNode.data.replace(text, () => tr(text));
+    }
+    for (const attr of ['aria-label', 'title']) root.querySelectorAll(`[${attr}]`).forEach((el) => el.setAttribute(attr, tr(el.getAttribute(attr))));
+  }
+
   const EMBEDDED = new URLSearchParams(location.search).has('embedded');
   if (EMBEDDED) {
     document.documentElement.classList.add('is-embedded');
@@ -356,7 +447,7 @@
     { id: 'eighth', label: 'Achtel', ticks: 6, quarterOnly: true },
     { id: 'triplet', label: 'Triolen', ticks: 4, quarterOnly: true },
     { id: 'sixteenth', label: 'Sechzehntel', ticks: 3 },
-  ];
+  ].map((x) => ({ ...x, label: tr(x.label) }));
 
   const SOUNDS = [
     { id: 'click', label: 'Klick', icon: '<path d="M4 12h3l3-7 4 14 3-7h3"/>' },
@@ -365,7 +456,7 @@
     { id: 'cowbell', label: 'Kuhglocke', icon: '<path d="M8 4h8l3 14H5Z"/><path d="M10 21h4"/>' },
     { id: 'soft', label: 'Sanft', icon: '<circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7" opacity=".5"/><circle cx="12" cy="12" r="10.5" opacity=".25"/>' },
     { id: 'drums', label: 'Drumloop', icon: '<ellipse cx="12" cy="8" rx="8" ry="3"/><path d="M4 8v8c0 1.7 3.6 3 8 3s8-1.3 8-3V8"/><path d="M15 3l5 3M9 3 4 6"/>' },
-  ];
+  ].map((x) => ({ ...x, label: tr(x.label) }));
 
   // Drumloops: Positionen in Ticks innerhalb EINES Takts (12 je Viertel,
   // Achtel = 6, Sechzehntel = 3, Triolen-Achtel = 4). Ein Eintrag ist ein
@@ -475,7 +566,7 @@
       kick: [0, [30, .55], 36], snare: [18, 54],
       hat: [[0, .85], [6, .4], [12, .45], [18, .75], [24, .4], [30, .45], [36, .8], [42, .4], [48, .45], [54, .75], [60, .4], [66, .45]],
       variation: { kick: [0, [30, .55], 36], snare: [18, 54, [60, .6], [66, .75]], hat: [[0, .85], [6, .4], [12, .45], [18, .75], [24, .4], [30, .45], [36, .8], [42, .4], [48, .45], [54, .75]], tomLo: [[69, .6]] } },
-  ];
+  ].map((x) => ({ ...x, label: tr(x.label) }));
   // Alte Loop-IDs gespeicherter Stände → nächster neuer Loop.
   const LOOP_ALIASES = { ballad: 'ballade', disco: 'dance', waltz: 'walzer', jazzwaltz: 'jazzwalzer', march: 'marsch', polka: 'marsch', five: 'fuenfvier', folk68: 'afro68', odd78: 'siebenacht' };
   const DRUM_KINDS = ['kick', 'snare', 'snareSoft', 'rim', 'hat', 'hatSoft', 'open', 'tomHi', 'tomLo', 'crash', 'clap', 'ride', 'shaker'];
@@ -506,12 +597,15 @@
   const TEMPO_NAMES = [[40, 'Grave'], [60, 'Largo'], [66, 'Larghetto'], [76, 'Adagio'], [108, 'Andante'], [120, 'Moderato'], [156, 'Allegro'], [176, 'Vivace'], [200, 'Presto'], [Infinity, 'Prestissimo']];
   const tempoName = (bpm) => TEMPO_NAMES.find(([limit]) => bpm < limit)[1];
 
+  const BAR_FORMS = { de: { one: 'Takt', other: 'Takte' }, en: { one: 'bar', other: 'bars' }, pl: { one: 'takt', few: 'takty', other: 'taktów' } }[LANG];
+  const barRule = new Intl.PluralRules(LANG);
+  const bars = (v) => `${v} ${BAR_FORMS[barRule.select(v)] || BAR_FORMS.other}`;
   const STEPPERS = {
     trainerTarget: { min: 40, max: 250, step: 1, fmt: (v) => `${v} BPM` },
     trainerStep: { min: 1, max: 20, step: 1, fmt: (v) => `+${v} BPM` },
-    trainerEvery: { min: 1, max: 16, step: 1, fmt: (v) => `${v} ${v === 1 ? 'Takt' : 'Takte'}` },
-    gapPlay: { min: 1, max: 16, step: 1, fmt: (v) => `${v} ${v === 1 ? 'Takt' : 'Takte'}` },
-    gapMute: { min: 1, max: 16, step: 1, fmt: (v) => `${v} ${v === 1 ? 'Takt' : 'Takte'}` },
+    trainerEvery: { min: 1, max: 16, step: 1, fmt: bars },
+    gapPlay: { min: 1, max: 16, step: 1, fmt: bars },
+    gapMute: { min: 1, max: 16, step: 1, fmt: bars },
   };
   const TIMER_CHOICES = [5, 10, 15, 20, 30, 45, 60];
 
@@ -877,7 +971,7 @@
     if (run.bpmChanged) { run.bpmChanged = false; renderTempo(); persist(); notifyParent(); }
     if (state.timer) {
       const left = state.timerMinutes * 60 - (performance.now() - run.startedAt) / 1000;
-      if (left <= 0) { stop('Sleeptimer abgelaufen — gute Nacht!'); return false; }
+      if (left <= 0) { stop(tr('Sleeptimer abgelaufen — gute Nacht!')); return false; }
       // Die letzten 10 Sekunden sanft ausblenden.
       if (left < 10 && !run.fading) {
         run.fading = true;
@@ -899,7 +993,7 @@
   function showBeat({ beat, bar, silent }) {
     $$('.beat').forEach((el, i) => el.classList.toggle('is-now', i === beat));
     $('.beats').classList.toggle('is-silent', silent);
-    $('.silent-msg').textContent = silent ? 'Stumm — innerlich weiterzählen!' : '';
+    $('.silent-msg').textContent = silent ? tr('Stumm — innerlich weiterzählen!') : '';
     run.lastVisual = { beat, bar };
     notifyParent({ beat, level: silent ? 0 : accents()[beat] });
     if (!silent) {
@@ -921,7 +1015,7 @@
   }
 
   async function start() {
-    try { await engine.start(); } catch { renderStatus(null, 'Web Audio ist auf diesem Gerät nicht verfügbar.'); return; }
+    try { await engine.start(); } catch { renderStatus(null, tr('Dieser Browser kann das Metronom nicht abspielen. Öffne die App in einem aktuellen Chrome oder Safari.')); return; }
     // Beim Drumloop kurz auf die Samples warten (sonst klingt der erste Takt synthetisch).
     const loading = engine.loadSamples();
     if (state.sound === 'drums') await Promise.race([loading, new Promise((r) => setTimeout(r, 1500))]);
@@ -971,14 +1065,14 @@
 
   function renderBeats() {
     const list = accents();
-    const label = ['stumm', 'normal', 'mittel', 'betont'];
+    const label = ['stumm', 'normal', 'mittel', 'betont'].map(tr);
     $('.beats').replaceChildren(...list.map((level, i) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'beat';
       b.dataset.beatIndex = String(i);
       b.dataset.level = String(level);
-      b.setAttribute('aria-label', `Schlag ${i + 1}: ${label[level]}`);
+      b.setAttribute('aria-label', `${tr('Schlag {n}').replace('{n}', i + 1)}: ${label[level]}`);
       return b;
     }));
     $('.beats').classList.toggle('is-many', list.length > 7);
@@ -998,13 +1092,13 @@
   function renderStatus(secondsLeft, message) {
     const el = $('.status');
     if (message) { el.innerHTML = ''; el.append(message); return; }
-    if (!run.playing) { el.innerHTML = 'Bereit<small>am besten mit Kopfhörern</small>'; return; }
+    if (!run.playing) { el.innerHTML = `${tr('Bereit')}<small>${tr('am besten mit Kopfhörern')}</small>`; return; }
     const v = run.lastVisual;
-    const main = v ? `Takt ${v.bar + 1} · Schlag ${v.beat + 1}` : 'Läuft …';
+    const main = v ? tr('Takt {bar} · Schlag {beat}').replace('{bar}', v.bar + 1).replace('{beat}', v.beat + 1) : tr('Läuft …');
     let sub = `${state.meter} · ${state.sound === 'drums' ? LOOPS.find((l) => l.id === state.loop)?.label : SOUNDS.find((x) => x.id === state.sound).label}`;
     if (secondsLeft !== undefined && secondsLeft !== null) {
       const mm = Math.floor(secondsLeft / 60), ss = Math.floor(secondsLeft % 60);
-      sub = `noch ${mm}:${String(ss).padStart(2, '0')} min · ${sub}`;
+      sub = `${tr('noch {time} min').replace('{time}', `${mm}:${String(ss).padStart(2, '0')}`)} · ${sub}`;
     }
     el.innerHTML = '';
     el.append(main);
@@ -1018,7 +1112,7 @@
     btn.innerHTML = run.playing
       ? '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></svg>'
       : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7z" fill="currentColor" stroke="none"/></svg>';
-    btn.setAttribute('aria-label', run.playing ? 'Stoppen' : 'Starten');
+    btn.setAttribute('aria-label', tr(run.playing ? 'Stoppen' : 'Starten'));
   }
 
   function chips(name, entries, value) {
@@ -1058,8 +1152,8 @@
     fillSelect('subdivision', SUBDIVISIONS.map((x) => [x.id, x.label, x.quarterOnly && m.unit !== 12]), state.subdivision);
     const drums = state.sound === 'drums';
     fillSelect('sound', [
-      ['Klick', SOUNDS.filter((x) => x.id !== 'drums').map((x) => [x.id, x.label])],
-      [`Drumloops ${state.meter}`, loopsForMeter().map((l) => [`loop:${l.id}`, l.label])],
+      [tr('Klick'), SOUNDS.filter((x) => x.id !== 'drums').map((x) => [x.id, x.label])],
+      [`${tr('Drumloops')} ${state.meter}`, loopsForMeter().map((l) => [`loop:${l.id}`, l.label])],
     ], drums ? `loop:${state.loop}` : state.sound);
     // Unterteilung klingt beim Drumloop nur mit „Klick zusätzlich“.
     $('[data-select="subdivision"]').disabled = drums && !state.clickWithLoop;
@@ -1070,7 +1164,7 @@
     for (const [key, cfg] of Object.entries(STEPPERS)) {
       const host = $(`[data-stepper="${key}"]`);
       if (!host.childElementCount) {
-        host.innerHTML = `<button type="button" data-step="-1" aria-label="weniger">−</button><output></output><button type="button" data-step="1" aria-label="mehr">+</button>`;
+        host.innerHTML = `<button type="button" data-step="-1" aria-label="${tr('weniger')}">−</button><output></output><button type="button" data-step="1" aria-label="${tr('mehr')}">+</button>`;
       }
       host.querySelector('output').textContent = cfg.fmt(state[key]);
     }

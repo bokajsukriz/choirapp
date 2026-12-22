@@ -333,3 +333,129 @@ button.k-dot::before { content: ''; position: absolute; inset: -11px; }
 .hr-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; margin-top: 6px; text-align: center; font-size: 10.5px; font-weight: 700; }
 .hr-grid b { display: block; font-family: var(--font-display); font-size: 17px; color: var(--text); font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) { .hr-dot { transition: none; } }
+
+/* ==========================================================================
+   Dunkles Design. data-theme setzt ein kurzes Skript im <head> jeder Seite
+   nach dem Stand der App; beim Umschalten zieht applyThemeToTools() (app.js)
+   offene Tools nach. Werte wie der Block „DUNKLES DESIGN“ in index.html.
+   Zuerst die Farbwerte, danach Stellen mit fester Farbe, auch die der
+   einzelnen Seiten — so steht alles Dunkle beisammen.
+   ========================================================================== */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #171027;
+  --surface: #261c40;
+  --surface-2: color-mix(in srgb, var(--accent) 7%, #2e234b);
+  --line: color-mix(in srgb, var(--accent) 20%, #3b2d57);
+  --tint: color-mix(in srgb, var(--accent) 15%, #281d43);
+  --tint-line: color-mix(in srgb, var(--accent) 34%, #33264f);
+  --rule: color-mix(in srgb, var(--accent) 16%, #4c3d6b);
+  --text: #f6f0fb;
+  --muted: #b9add1;
+  --muted-2: #cdc3e0;
+  --ok-fg: #5fd9ad;
+  --ok-bg: #183d3a;
+  --warn-fg: #ffd23f;
+  --fast-fg: #ffb06a;
+  --danger-fg: #ff9aab;
+  --danger-bg: #4b2038;
+  --hear-bg: #17394c;
+  --hear-line: #2a6478;
+  --hear-fg: #7fe3f0;
+  --rep-bg: #40351f;
+  --rep-line: #79622c;
+  --rep-fg: #ffdc7d;
+  /* aus den einzelnen Seiten */
+  --good: #5fd9ad;
+  --near: #ffc24d;
+  --bad: #ff8a9e;
+  --bad-fg: #ff9aab;
+  --wobble-bg: #5c4a1f;
+  --lost-bg: #5a2740;
+  --lost-line: #a4566c;
+  --lost-fg: #ffc4ce;
+  --hand-r: #6bb8f2; --hand-r-bg: #1b3352;
+  --hand-l: #bd98f5; --hand-l-bg: #38285c;
+  --g-koerper: #c3b5e0; --g-koerper-bg: #372c52;
+  --g-atem: #a9d98a; --g-atem-bg: #2a3b30;
+  --g-lockern: #7ddbd3; --g-lockern-bg: #1c3d47;
+  --g-resonanz: #ff9ccb; --g-resonanz-bg: #4a2447;
+  --g-pop: #dba6f5; --g-pop-bg: #40275a;
+  --g-beweglich: #ffbd80; --g-beweglich-bg: #453029;
+  --g-aussprache: #ffae98; --g-aussprache-bg: #482a34;
+  --g-hoehe: #a3c6fa; --g-hoehe-bg: #26345c;
+}
+:root[data-theme="dark"] body::before,
+:root[data-theme="dark"] body::after { mix-blend-mode: normal; opacity: .15; }
+:root[data-theme="dark"] :is(.k-foot, body > footer) { background: rgba(23, 16, 39, .78); }
+:root[data-theme="dark"] :is(.k-row--repeat, .k-hero):active { filter: brightness(1.12); }
+
+/* Schrift und Symbole auf voller Akzentfläche: dunkel wie überall in der App */
+:root[data-theme="dark"] :is(.tab-btn[aria-selected="true"], .help-btn[aria-expanded="true"], .seg .chip[aria-pressed="true"],
+  .nav-btn.is-primary, .lv-opt[aria-current="true"] .lv-n, .mode-row.is-mixed .mode-ico, .g-play, .g-stage.is-next, .big-btn,
+  .sing-ctl.is-primary svg, .sing-syl.is-now, .hr-play, .tp-key.is-black[aria-pressed="true"]) { color: var(--accent-ink); }
+:root[data-theme="dark"] .play { color: var(--accent-ink); }
+:root[data-theme="dark"] .lick-row .play { color: var(--hear-fg); }
+:root[data-theme="dark"] :is(.answer.is-ok, .answer.is-bad, .sing-syl.is-ok) { color: #171027; }
+:root[data-theme="dark"] :is(.answer.is-ok, .sing-syl.is-ok) { background: var(--good); border-color: var(--good); }
+:root[data-theme="dark"] [data-verdict="gut"] .verdict-badge { color: #171027; }
+:root[data-theme="dark"] :is(.answer.is-picked, .tap-pad[data-phase="you"], .tap-pad[data-phase="along"], .bar-pill[data-kind="you"], .bar-pill[data-kind="along"], .course-steps li.is-now) { color: var(--accent-foreground); }
+
+/* Schalter und Karten */
+:root[data-theme="dark"] :is(.switch-track, .toggle-track) { background: #6d5f8c; }
+:root[data-theme="dark"] :is(.switch-track, .toggle-track)::after { background: #fff; }
+:root[data-theme="dark"] .switch input:checked + .switch-track { background: var(--accent); }
+:root[data-theme="dark"] .switch input:checked + .switch-track::after { background: var(--accent-ink); }
+:root[data-theme="dark"] .card { background: rgba(38, 28, 64, .85); }
+:root[data-theme="dark"] .prog-card.is-add { background: rgba(38, 28, 64, .6); }
+:root[data-theme="dark"] body.is-player .tap-start:not([hidden]) { background: rgba(38, 28, 64, .94); }
+:root[data-theme="dark"] .ex-group::after { background: color-mix(in srgb, var(--gbg, var(--line)) 70%, #fff); }
+:root[data-theme="dark"] .breath-seg--in i { background: color-mix(in srgb, var(--accent) 55%, #171027); }
+:root[data-theme="dark"] :is(.ed-actions .is-danger, .ed-hint) { color: var(--danger-fg); }
+:root[data-theme="dark"] .k-row.is-last { border-color: color-mix(in srgb, var(--accent) 60%, #261c40); }
+:root[data-theme="dark"] .k-row.is-wip .k-row-name { color: var(--muted); }
+
+/* Klaviertasten bleiben hell/dunkel wie am Instrument, nur etwas gedämpft */
+:root[data-theme="dark"] .white { background: #d8d0e2; border-color: #a99fba; }
+:root[data-theme="dark"] .white:is(.is-down, .is-lit) { background: color-mix(in srgb, var(--accent) 60%, #d8d0e2); }
+:root[data-theme="dark"] .white .label { color: #4d4266; }
+:root[data-theme="dark"] .white.is-c .label { color: #171027; }
+:root[data-theme="dark"] .black { border-color: #171027; }
+:root[data-theme="dark"] .tp-key:not(.is-black):not([aria-pressed="true"]) { background: #d8d0e2; color: #4d4266; }
+:root[data-theme="dark"] .tp-key.is-black:not([aria-pressed="true"]) { background: #171027; border-color: #171027; }
+
+/* Ausbildung: Kurs, Raster, Tuner, Bühne */
+:root[data-theme="dark"] :is(.course-how, .lv-label, .mode-row .mode-how) { color: var(--muted-2); }
+:root[data-theme="dark"] .g-cell { color: var(--text); }
+:root[data-theme="dark"] .g-cell.is-silent { background-image: repeating-linear-gradient(135deg, rgba(255,255,255,.22) 0 2px, transparent 2px 6px); }
+:root[data-theme="dark"] .g-legend i { border-color: rgba(255,255,255,.3); }
+:root[data-theme="dark"] .g-ring path { stroke: color-mix(in srgb, var(--accent) 35%, #3b2d57); }
+:root[data-theme="dark"] .g-ring path.is-sure { stroke: #3f9d80; }
+:root[data-theme="dark"] .g-ring path.is-wobbly { stroke: #b8973a; }
+:root[data-theme="dark"] .g-ring path.is-lost { stroke: #c4637a; }
+:root[data-theme="dark"] .gauge-needle.is-ok { background: var(--good); }
+:root[data-theme="dark"] .tuner-msg.is-ok { color: var(--good); }
+:root[data-theme="dark"] .tuner-msg.is-near { color: var(--near); }
+:root[data-theme="dark"] .ear-feedback.is-ok { color: var(--good); }
+:root[data-theme="dark"] .slot.is-ok { border-color: var(--good); color: var(--good); }
+:root[data-theme="dark"] .pat-slot.is-ok { border-color: #2b6b5c; }
+:root[data-theme="dark"] .rsyl.is-miss { border-color: var(--danger-fg); color: var(--danger-fg); }
+:root[data-theme="dark"] .inner-dots i { background: transparent; border-color: var(--rep-line); }
+:root[data-theme="dark"] .inner-dots i.is-on { background: var(--accent-3); border-color: var(--accent-3); }
+:root[data-theme="dark"] .stage :is(.mk-off, .mk-dot.mk-off, .eb-cents) { fill: #ffa15e; }
+:root[data-theme="dark"] .stage .mk-ring.mk-off { stroke: #ffa15e; fill: none; }
+:root[data-theme="dark"] .tuner-note.is-idle { color: #8d7fab; }
+:root[data-theme="dark"] .staff { stroke: #8d7fab; opacity: 1; }
+:root[data-theme="dark"] .th-pad small { opacity: 1; }
+:root[data-theme="dark"] .k-row .k-pill:not([class*="--"]) { color: var(--muted-2); }
+:root[data-theme="dark"] .pad-tempo { background: var(--surface-2); }
+:root[data-theme="dark"] .pad-tempo.is-dragging { background: var(--tint); box-shadow: 0 8px 20px rgba(0,0,0,.45); }
+:root[data-theme="dark"] .vr-bar.is-best { background: color-mix(in srgb, var(--accent) 60%, #261c40); }
+
+/* Ergebnis nach dem Durchhalten */
+:root[data-theme="dark"] .hr-kpi { border-color: #2f7d66; }
+:root[data-theme="dark"] .hr-kpi.is-bad { border-color: #a4566c; }
+:root[data-theme="dark"] .hr-kpi.is-bad b { color: var(--danger-fg); }
+:root[data-theme="dark"] .hr-tip { background: #1b3352; color: #a9d6f5; }
+:root[data-theme="dark"] :is(.hr-mean, .hr-mean em) { border-color: #a9d6f5; color: #a9d6f5; }
+:root[data-theme="dark"] .hr-dot { border-color: var(--surface); }

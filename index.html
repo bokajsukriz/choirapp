@@ -27,6 +27,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="BVG">
 <meta name="color-scheme" content="light">
+<!-- Vor dem ersten Bild: dunkel oder hell? Siehe theme-start.css. -->
+<link rel="stylesheet" href="./theme-start.css">
 <meta name="description" content="Übe-Aufnahmen des Chores BVG offline auf dem Handy.">
 
 <style>
@@ -248,7 +250,7 @@ h1, h2, h3 { margin: 0; font-weight: 650; line-height: 1.25; font-family: var(--
   justify-content: center;
   gap: 3px;
   padding: 8px 2px;
-  font-size: 0.72rem;
+  font-size: min(0.72rem, 4.4vw);
   font-weight: 600;
   letter-spacing: 0.01em;
   /* Bei großer Schrift umbrechen statt die Seite waagrecht zu sprengen. */
@@ -263,11 +265,34 @@ h1, h2, h3 { margin: 0; font-weight: 650; line-height: 1.25; font-family: var(--
 
 /* Auf sehr schmalen Geräten (320 px) muss „Einstellungen" noch in die Spalte passen. */
 @media (max-width: 359px) {
-  .nav-btn { font-size: 0.66rem; }
+  .nav-btn { font-size: min(0.66rem, 4.4vw); }
 }
 
 .nav-btn[aria-current="page"] { color: var(--accent-foreground); font-weight: 800; }
 .nav-btn:active { background: var(--surface-2); }
+
+/* Roter Balken: Aufnahme läuft, während man nicht im Player ist. */
+.rec-bar {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 52px;
+  margin: 0 calc(12px + var(--safe-right)) 10px calc(12px + var(--safe-left));
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 18px;
+  background: #b3213c;
+  color: #fff;
+  font-size: .92rem;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.rec-bar-dot { flex: 0 0 auto; width: 11px; height: 11px; border-radius: 50%; background: #fff; }
+.rec-bar-go { margin-left: auto; text-decoration: underline; text-underline-offset: 3px; }
+.has-rec-bar .fab-add { bottom: calc(var(--nav-h) + var(--safe-bottom) + 78px); }
 
 /* ---------- Tools-Reiter ------------------------------------------------- */
 /* Vier Blöcke ohne sichtbare Überschriften (die Überschriften bleiben als
@@ -425,6 +450,7 @@ h1, h2, h3 { margin: 0; font-weight: 650; line-height: 1.25; font-family: var(--
   letter-spacing: inherit;
   text-align: left;
 }
+.card-title-sub small { display: block; font-size: .78rem; font-weight: 450; color: var(--muted); text-transform: none; letter-spacing: 0; }
 .card-toggle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
@@ -681,12 +707,12 @@ button.card-row:focus-visible {
 .chip--voice {
   background: color-mix(in srgb, var(--voice-c) 24%, white);
   border-color: color-mix(in srgb, var(--voice-c) 48%, white);
-  color: color-mix(in srgb, var(--voice-c) 48%, var(--text));
+  color: var(--text);
 }
 .chip--voice[aria-pressed="true"] {
   background: var(--voice-c);
   border-color: var(--voice-c);
-  color: #fff;
+  color: var(--accent-ink);
   box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--text);
 }
 
@@ -775,7 +801,7 @@ button.card-row:focus-visible {
   font-size: 1.35rem;
   font-weight: 800;
   line-height: 1;
-  color: var(--accent);
+  color: var(--accent-foreground);
 }
 .song-az-head span {
   display: inline-block;
@@ -948,6 +974,10 @@ button.card-row:focus-visible {
   border-color: var(--accent);
 }
 
+/* Titelauswahl der Setliste: schon gewählte Titel sind markiert, nicht grau. */
+#pl-candidates .list-item.is-in { border-color: var(--accent); background: rgba(var(--accent-rgb), .14); }
+#pl-candidates .list-item.is-in .small { color: var(--accent-foreground); font-weight: 650; }
+
 .placeholder-badge { display: block; flex: 0 0 auto; color: var(--muted); }
 .placeholder-badge svg { width: 20px; height: 20px; display: block; }
 
@@ -978,7 +1008,7 @@ button.card-row:focus-visible {
   border-radius: 50%;
   border: 0;
   background: var(--accent);
-  color: var(--accent-foreground, #fff);
+  color: var(--accent-ink);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1026,9 +1056,9 @@ button.card-row:focus-visible {
   box-shadow: 0 10px 28px rgba(0,0,0,.22), 0 2px 6px rgba(0,0,0,.12);
   overflow: hidden;
 }
-/* Klappt das Menü nach unten auf (siehe placeFabMenu), steht der wichtigste
+/* Klappt ein +-Menü nach unten auf (siehe placeFabMenu), steht der wichtigste
    Eintrag wieder direkt am Knopf — also am oberen Rand statt am unteren. */
-.fab-menu--below { flex-direction: column-reverse; }
+.fab-menu--reverse { flex-direction: column-reverse; }
 @keyframes fab-menu-in {
   from { opacity: 0; transform: scale(.4); }
   to   { opacity: 1; transform: scale(1); }
@@ -1053,8 +1083,8 @@ button.card-row:focus-visible {
 /* Trennlinien zwischen den Einträgen; nach unten aufgeklappt steht die
    Reihenfolge umgekehrt (column-reverse), dann liegt die Linie anders. */
 .fab-menu-item:not(:last-child) { border-bottom: 1px solid var(--line); }
-.fab-menu--below .fab-menu-item { border-bottom: 0; }
-.fab-menu--below .fab-menu-item:not(:first-child) { border-bottom: 1px solid var(--line); }
+.fab-menu--reverse .fab-menu-item { border-bottom: 0; }
+.fab-menu--reverse .fab-menu-item:not(:first-child) { border-bottom: 1px solid var(--line); }
 .fab-menu-item:active, .fab-menu-item:focus-visible { background: color-mix(in srgb, var(--accent) 14%, var(--surface) 86%); }
 .fab-menu-item svg { width: 20px; height: 20px; flex: 0 0 auto; color: var(--accent-foreground); }
 /* Löschen-Einträge (Loops/RECs): dieselbe rote Warnfarbe wie die übrigen
@@ -1645,6 +1675,7 @@ input[type="checkbox"] {
 }
 
 .select-field select:focus { outline: none; }
+.select-field:has(select:focus-visible) { outline: 3px solid var(--accent-foreground); outline-offset: 2px; }
 .select-field select:disabled { color: var(--muted); }
 .select-field option:disabled { color: var(--muted); }
 
@@ -1752,6 +1783,7 @@ input[type="checkbox"] {
 
 .tbtn svg { width: 22px; height: 22px; }
 
+#btn-back10 { width: auto; min-width: 52px; padding: 0 6px; }
 .tbtn--play {
   width: 64px;
   height: 64px;
@@ -1787,6 +1819,52 @@ input[type="checkbox"] {
   .tbtn { width: 44px; height: 44px; }
   .tbtn--play { width: 48px; height: 48px; }
   .times { margin-top: -4px; }
+}
+
+/* Konfetti: Pfeil auf der Oberkante klappt die Leiste auf eine Zeile ein
+   (Serious hat eigene Maße, siehe weiter unten; Logik: updateFooterCompact). */
+:root:not([data-design="serious"]) .player-foot { position: relative; }
+:root:not([data-design="serious"]) .player-foot-expand {
+  position: absolute; top: -14px; left: 50%; transform: translateX(-50%); z-index: 1;
+  display: flex; align-items: center; justify-content: center;
+  width: 56px; height: 26px; padding: 0;
+  border: 1px solid var(--pill-line); border-radius: 13px;
+  background: var(--surface); color: var(--text);
+}
+:root:not([data-design="serious"]) .player-foot-expand::before { content: ''; position: absolute; inset: -9px -6px; }
+:root:not([data-design="serious"]) .player-foot-expand svg { width: 18px; height: 18px; transform: rotate(180deg); }
+:root:not([data-design="serious"]) .player-foot-expand[aria-expanded="false"] svg { transform: none; }
+:root:not([data-design="serious"]) #player-foot.player-foot--compact {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) 44px;
+  grid-template-areas: "play seek expand" "play times expand";
+  column-gap: 12px; row-gap: 0; align-items: center;
+  padding: 6px calc(var(--pad) + var(--safe-right)) calc(6px + var(--safe-bottom)) calc(var(--pad) + var(--safe-left));
+}
+:root:not([data-design="serious"]) .player-foot--compact .player-select-row,
+:root:not([data-design="serious"]) .player-foot--compact .transport > .tbtn:not(.tbtn--play) { display: none; }
+:root:not([data-design="serious"]) .player-foot--compact .transport { display: contents; }
+:root:not([data-design="serious"]) .player-foot--compact .tbtn--play { grid-area: play; width: 48px; height: 48px; }
+:root:not([data-design="serious"]) .player-foot--compact > .seek { grid-area: seek; grid-column: auto; height: 24px; margin: 0; }
+:root:not([data-design="serious"]) .player-foot--compact > .times { grid-area: times; margin: 0; font-size: .75rem; }
+:root:not([data-design="serious"]) .player-foot--compact .player-foot-expand {
+  grid-area: expand; position: relative; top: auto; left: auto; transform: none;
+  width: 44px; height: 44px; border-radius: 50%;
+}
+:root:not([data-design="serious"]) .player-foot--compact .player-foot-expand::before { inset: 0; }
+
+/* Quer im Lyrics-Reiter zählt jede Zeile: Titel und Navigation weichen, die
+   Reiter bleiben und führen zurück. */
+@media (orientation: landscape) and (max-height: 500px) {
+  body:has(#player:not([hidden]) #tab-btn-lyrics[aria-selected="true"]) > #nav,
+  #player:has(#tab-btn-lyrics[aria-selected="true"]) > .player-head { display: none; }
+  #player:has(#tab-btn-lyrics[aria-selected="true"]) .player-body-scroll { padding-top: calc(6px + var(--safe-top)); padding-bottom: 0; }
+}
+
+/* Große Schrift (ab etwa anderthalbfach auf dem Handy): Zierde weicht dem Text. */
+@media (max-width: 17em) {
+  .select-field > svg { display: none; }
+  .select-field { padding-left: 12px; }
 }
 
 /* Platzhalter-Song ohne Aufnahme: Transportleiste bleibt sichtbar (statt
@@ -1878,6 +1956,7 @@ input[type="checkbox"] {
   padding: 8px 16px 8px 2px; text-align: right;
 }
 #view-settings .setting-value-select select:focus { outline: none; }
+#view-settings .setting-value-select:has(select:focus-visible) { outline: 3px solid var(--accent-foreground); outline-offset: 2px; border-radius: 8px; }
 #view-settings .setting-value-select::after {
   content: ''; position: absolute; right: 2px; top: 50%; width: 6px; height: 6px;
   margin-top: -5px; border-right: 2px solid var(--accent-foreground);
@@ -1971,7 +2050,7 @@ input[type="checkbox"] {
   border-radius: 13px;
   background: transparent;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: min(0.72rem, 5vw);
   font-weight: 650;
   padding: 6px 2px;
 }
@@ -2167,11 +2246,13 @@ input[type="checkbox"] {
 
 /* Loops */
 .loop-controls {
-  display: grid;
-  grid-template-columns: 1fr 1fr auto auto auto;
+  display: flex;
+  flex-wrap: wrap;   /* bei großer Schrift in eine zweite Zeile statt aus dem Bild */
   align-items: center;
+  justify-content: center;
   gap: 6px;
 }
+#btn-loop-a, #btn-loop-b { flex: 1 1 4em; }
 
 .loop-controls .btn { padding: 10px 4px; font-size: 0.85rem; border-radius: 999px; border-color: var(--pill-line); }
 
@@ -2252,6 +2333,13 @@ input[type="checkbox"] {
 .loop-item .go strong { display: block; font-weight: 620; }
 .loop-item .go span { color: var(--muted); font-size: 0.82rem; font-variant-numeric: tabular-nums; }
 .loop-item[data-active="true"] .go { border-color: var(--accent); }
+
+/* Loop bearbeiten: Start und Ende in halben Sekunden (siehe loopEditDialog). */
+.loop-step { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.loop-step + :not(.loop-step) { margin-top: 18px; }
+.loop-step strong { flex: 0 1 4em; min-width: 0; overflow-wrap: anywhere; }
+.loop-step .btn { flex: 1 1 0; padding: 8px 4px; white-space: nowrap; border-radius: 999px; }
+.loop-step-value { flex: 0 0 auto; min-width: 4.4em; text-align: center; font-weight: 750; font-variant-numeric: tabular-nums; }
 /* Läuft ein gespeicherter Loop, ist er in der Liste farbig hervorgehoben —
    die Start/Ende-Leiste oben bleibt dann dem spontanen Loop vorbehalten. */
 .loop-item[data-active="true"] .go {
@@ -2724,7 +2812,12 @@ input[type="checkbox"] {
 .rc-host--player[data-state="idle"] .rc-pill,
 .rc-host--player[data-state="idle"] .rc-timer { display: none; }
 .rc-host--player[data-state="idle"] .rc-stage { padding: 0 0 4px; }
-.rc-host--player[data-state="idle"] .rc-live { flex-direction: column-reverse; }
+.rc-host--player[data-state="idle"] .rc-live { flex-direction: column; }
+.rc-host--player[data-state="idle"] .rc-dock { order: -1; }   /* Knopf vor dem Hinweis */
+/* „Mitsingen": Song und Aufnahme zusammen starten. */
+.rc-sing { display: flex; flex-direction: column; align-items: center; gap: 10px; margin: 26px 0 18px; }
+.rc-sing .btn { display: inline-flex; align-items: center; justify-content: center; gap: 12px; width: min(240px, 100%); min-height: 48px; font-size: 1rem; }
+.rc-sing .btn svg { width: 22px; height: 22px; flex: 0 0 auto; }
 .rc-host--player[data-state="idle"] .rc-dock { background: none; border: 0; box-shadow: none; padding: 6px 0; align-items: center; }
 .rc-host--player[data-state="idle"] .rc-main-label { display: none; }
 .rc-host--player[data-state="idle"] .rc-rec-btn { width: 56px; height: 56px; min-width: 56px; min-height: 56px; max-width: 56px; max-height: 56px; }
@@ -3239,7 +3332,7 @@ input[type="checkbox"] {
   width: 44px; height: 44px; padding: 0;
   border: 0; border-radius: 50%;
   background: var(--accent);
-  color: var(--accent-foreground, #fff);
+  color: var(--accent-ink);
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
   box-shadow: 0 3px 10px rgba(0,0,0,.2);
   -webkit-tap-highlight-color: transparent;
@@ -3384,6 +3477,11 @@ input[type="checkbox"] {
   gap: 12px;
   font-size: 0.93rem;
 }
+
+/* Kurze Meldungen stehen unten, wo sie weder Titel noch Suche verdecken;
+   die genaue Höhe setzt placeToasts() je nachdem, was dort gerade steht. */
+.banners--brief { top: auto; bottom: calc(var(--nav-h) + var(--safe-bottom) + 12px); }
+.banners--brief .banner { align-items: center; padding: 6px 8px 6px 14px; }
 
 .banner--error { border-left-color: var(--danger); }
 .banner--ok    { border-left-color: var(--ok); }
@@ -3675,6 +3773,9 @@ input[type="checkbox"] {
   --font-display: var(--font);
   --sc-faint:   #6A6676;           /* Platzhalter / Symbol leise */
   --sc-ink:     #17151F;
+  --sc-on-ink:  #FFFFFF;           /* Schrift auf --sc-ink */
+  --sc-outline: #8A8696;
+  --sc-outline-2: #8A8498;
   --sc-rec:     #E5484D;
   --sc-rec-halo: #FFE3E4;
   --sc-shadow-card: 0 1px 0 rgba(23,21,31,0.05);
@@ -3698,7 +3799,6 @@ input[type="checkbox"] {
 /* ---------- Nur Serious: Elemente, die in Konfetti nichts verloren haben - */
 :root:not([data-design="serious"]) .fab-add-label,
 :root:not([data-design="serious"]) .mini-player,
-:root:not([data-design="serious"]) .player-foot-expand,
 :root:not([data-design="serious"]) .sc-only { display: none !important; }
 
 /* ---------- Nur Konfetti: Songs-Seite ------------------------------------
@@ -3788,12 +3888,12 @@ input[type="checkbox"] {
 
 /* ---------- 6.1 Navigation unten ---------------------------------------- */
 :root[data-design="serious"] .app-nav {
-  background: #FFFFFF;
+  background: var(--surface);
   border-top: 0;
   border-radius: 26px 26px 0 0;
 }
 :root[data-design="serious"] .nav-btn {
-  color: #4A4656;
+  color: var(--muted);
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0;
@@ -3842,7 +3942,7 @@ input[type="checkbox"] {
 :root[data-design="serious"] #btn-feeling-lucky { grid-area: lucky; background: #FFD93D; color: #17151F; }
 :root[data-design="serious"] #btn-feeling-lucky:active { background: #F2CB28; }
 :root[data-design="serious"] #btn-feeling-lucky svg { width: 24px; height: 24px; }
-:root[data-design="serious"] #btn-rec-global { grid-area: rec; background: #17151F; }
+:root[data-design="serious"] #btn-rec-global { grid-area: rec; background: var(--sc-ink); }
 :root[data-design="serious"] #btn-rec-global::before { inset: 0; }
 :root[data-design="serious"] #btn-rec-global .rec-global-dot { width: 16px; height: 16px; fill: #FF5A5F; }
 :root[data-design="serious"] .searchbar .search-input {
@@ -3851,17 +3951,17 @@ input[type="checkbox"] {
   min-height: 52px;
   border: 0;
   border-radius: 26px;
-  background-color: #FFFFFF;
+  background-color: var(--surface);
   box-shadow: 0 1px 0 rgba(23,21,31,0.06), 0 6px 20px rgba(23,21,31,0.06);
   padding: 0 18px 0 48px;
   font-size: 17px;
-  color: #17151F;
+  color: var(--text);
   background-repeat: no-repeat;
   background-position: 18px 50%;
   background-size: 20px 20px;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 24 24' fill='none' stroke='%234A4656' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='M21 21l-4.35-4.35'/%3E%3C/svg%3E");
 }
-:root[data-design="serious"] .search-input::placeholder { color: #6A6676; }
+:root[data-design="serious"] .search-input::placeholder { color: var(--sc-faint); }
 
 /* Sammelordner-Filter gibt es in Serious nicht (songFilter bleibt dann null). */
 :root[data-design="serious"] #filterbar { display: none !important; }
@@ -3873,7 +3973,7 @@ input[type="checkbox"] {
   font-size: 15px;
   font-weight: 800;
   line-height: 1.2;
-  color: #4A4656;
+  color: var(--muted);
 }
 :root[data-design="serious"] .song-az-head span {
   display: inline;
@@ -3888,7 +3988,7 @@ input[type="checkbox"] {
   border: 0;
   border-radius: 22px;
   overflow: hidden;
-  background: #FFFFFF;
+  background: var(--surface);
   box-shadow: var(--sc-shadow-card);
 }
 :root[data-design="serious"] #view-songs .list-item {
@@ -3900,8 +4000,8 @@ input[type="checkbox"] {
   margin: 0;
   background: transparent;
 }
-:root[data-design="serious"] #view-songs .list > li + li .list-item { border-top: 1px solid #EEEBF5; }
-:root[data-design="serious"] #view-songs .list-item:active { background: #F6F4FB; }
+:root[data-design="serious"] #view-songs .list > li + li .list-item { border-top: 1px solid var(--line); }
+:root[data-design="serious"] #view-songs .list-item:active { background: var(--surface-2); }
 :root[data-design="serious"] #view-songs .song-line {
   flex: 1 1 auto;
   flex-wrap: nowrap;
@@ -3928,11 +4028,11 @@ input[type="checkbox"] {
   letter-spacing: 0.02em;
   color: #17151F;
 }
-:root[data-design="serious"] #view-songs .voice-pills .voice-chip { box-shadow: 0 0 0 2px #FFFFFF; }
+:root[data-design="serious"] #view-songs .voice-pills .voice-chip { box-shadow: 0 0 0 2px var(--surface); }
 :root[data-design="serious"] #view-songs .placeholder-badge {
   width: 30px; height: 22px;
   display: flex; align-items: center; justify-content: center;
-  border: 1.5px dashed #8A8696;
+  border: 1.5px dashed var(--sc-outline);
   border-radius: 11px;
   color: var(--sc-faint);
 }
@@ -3943,7 +4043,7 @@ input[type="checkbox"] {
   border: 0;
   border-radius: 22px;
   overflow: hidden;
-  background: #FFFFFF;
+  background: var(--surface);
   box-shadow: var(--sc-shadow-card);
 }
 :root[data-design="serious"] #player-empty-list .list-item {
@@ -3955,8 +4055,8 @@ input[type="checkbox"] {
   margin: 0;
   background: transparent;
 }
-:root[data-design="serious"] #player-empty-list > li + li .list-item { border-top: 1px solid #EEEBF5; }
-:root[data-design="serious"] #player-empty-list .list-item:active { background: #F6F4FB; }
+:root[data-design="serious"] #player-empty-list > li + li .list-item { border-top: 1px solid var(--line); }
+:root[data-design="serious"] #player-empty-list .list-item:active { background: var(--surface-2); }
 :root[data-design="serious"] #player-empty-list .song-line {
   flex: 1 1 auto;
   flex-wrap: nowrap;
@@ -3975,11 +4075,11 @@ input[type="checkbox"] {
   text-overflow: ellipsis;
 }
 :root[data-design="serious"] #player-empty-list .voice-pills { flex: 0 0 auto; margin-left: auto; justify-content: flex-end; }
-:root[data-design="serious"] #player-empty-list .voice-pills .voice-chip { box-shadow: 0 0 0 2px #FFFFFF; }
+:root[data-design="serious"] #player-empty-list .voice-pills .voice-chip { box-shadow: 0 0 0 2px var(--surface); }
 :root[data-design="serious"] #player-empty-list .placeholder-badge {
   width: 30px; height: 22px;
   display: flex; align-items: center; justify-content: center;
-  border: 1.5px dashed #8A8696;
+  border: 1.5px dashed var(--sc-outline);
   border-radius: 11px;
   color: var(--sc-faint);
 }
@@ -4011,7 +4111,7 @@ input[type="checkbox"] {
   min-width: 180px;
   max-width: calc(100vw - 32px);
   padding: 6px;
-  background: #FFFFFF;
+  background: var(--surface);
   border: 0;
   border-radius: 18px;
   box-shadow: var(--sc-shadow-menu);
@@ -4028,10 +4128,10 @@ input[type="checkbox"] {
 :root[data-design="serious"] .fab-menu-item:not(:last-child),
 :root[data-design="serious"] .fab-menu--below .fab-menu-item:not(:first-child) { border-bottom: 0; }
 :root[data-design="serious"] .fab-menu-item:active,
-:root[data-design="serious"] .fab-menu-item:focus-visible { background: #F6F4FB; }
+:root[data-design="serious"] .fab-menu-item:focus-visible { background: var(--surface-2); }
 :root[data-design="serious"] .fab-menu-item svg { width: 18px; height: 18px; color: currentColor; }
 :root[data-design="serious"] .fab-menu-item--danger,
-:root[data-design="serious"] .fab-menu-item--danger svg { color: #C8102E; }
+:root[data-design="serious"] .fab-menu-item--danger svg { color: var(--danger-fg); }
 
 /* ---------- 6.3 Player-Kopf --------------------------------------------- */
 :root[data-design="serious"] #player > .player-head {
@@ -4096,14 +4196,14 @@ input[type="checkbox"] {
 :root[data-design="serious"] .queue-body { grid-area: qbody; }
 :root[data-design="serious"] .queue-body[data-open="true"] { margin-top: 10px; }
 :root[data-design="serious"] .queue-body-inner {
-  background: #FFFFFF;
+  background: var(--surface);
   border-radius: 22px;
   padding-inline: 14px;
 }
 :root[data-design="serious"] .queue-body[data-open="true"] .queue-body-inner { max-height: 45vh; overflow-y: auto; }
-:root[data-design="serious"] .queue-item { border-color: #EEEBF5; border-radius: 14px; }
+:root[data-design="serious"] .queue-item { border-color: var(--line); border-radius: 14px; }
 :root[data-design="serious"] .queue-item[data-current="true"] { border-color: var(--accent); background: var(--sc-accent-tint-2); }
-:root[data-design="serious"] .queue-remove { background: #F6F4FB; border: 0; }
+:root[data-design="serious"] .queue-remove { background: var(--surface-2); border: 0; }
 :root[data-design="serious"] .routine-status { border: 0; border-radius: 18px; background: var(--sc-accent-tint); color: var(--sc-accent-dark); }
 :root[data-design="serious"] .hint-box { border-radius: 22px; }
 
@@ -4118,22 +4218,22 @@ input[type="checkbox"] {
   margin: 0 0 12px;
   border: 0;
   border-radius: 22px;
-  background: #FFFFFF;
+  background: var(--surface);
 }
 :root[data-design="serious"] #player-tabs .player-tab {
   min-height: 40px;
   padding: 0 2px;
   border-radius: 18px;
   background: transparent;
-  color: #17151F;
+  color: var(--text);
   font-size: 14px;
   font-weight: 600;
 }
 :root[data-design="serious"] #player-tabs .player-tab svg { display: none; }
-:root[data-design="serious"] #player-tabs .player-tab.has-content { color: #17151F; font-weight: 600; }
+:root[data-design="serious"] #player-tabs .player-tab.has-content { color: var(--text); font-weight: 600; }
 :root[data-design="serious"] #player-tabs .player-tab[aria-selected="true"] {
-  background: #17151F;
-  color: #FFFFFF;
+  background: var(--sc-ink);
+  color: var(--sc-on-ink);
   font-weight: 700;
 }
 
@@ -4144,7 +4244,7 @@ input[type="checkbox"] {
   flex-direction: column;
   margin: 10px 12px;
   padding: 14px 16px 12px;
-  background: #FFFFFF;
+  background: var(--surface);
   border-radius: 28px;
 }
 :root[data-design="serious"] #player-foot .player-select-row { order: 1; display: flex; gap: 8px; margin: 0 0 8px; }
@@ -4161,7 +4261,7 @@ input[type="checkbox"] {
   gap: 6px;
   border: 0;
   border-radius: 22px;
-  background: #F6F4FB;
+  background: var(--surface-2);
 }
 :root[data-design="serious"] .select-field:first-child { flex: 1.25 1 0; padding-left: 36px; }
 :root[data-design="serious"] .select-field:first-child > svg { display: none; }
@@ -4171,56 +4271,56 @@ input[type="checkbox"] {
   width: 14px; height: 14px; margin-top: -7px;
   border-radius: 50%;
   background: var(--sc-voice);
-  box-shadow: 0 0 0 2px #17151F;
+  box-shadow: 0 0 0 2px var(--sc-ink);
 }
-:root[data-design="serious"] .select-field > svg { width: 18px; height: 18px; color: #17151F; }
+:root[data-design="serious"] .select-field > svg { width: 18px; height: 18px; color: var(--text); }
 :root[data-design="serious"] .select-field select { font-size: 15px; font-weight: 700; padding: 0; text-overflow: ellipsis; }
-:root[data-design="serious"] .select-field::after { right: 13px; border-color: #17151F; }
+:root[data-design="serious"] .select-field::after { right: 13px; border-color: var(--text); }
 :root[data-design="serious"] .shuffle-btn {
   width: 44px; height: 44px;
   border: 0;
-  background: #F6F4FB;
-  color: #17151F;
+  background: var(--surface-2);
+  color: var(--text);
 }
 :root[data-design="serious"] .shuffle-btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
 
 :root[data-design="serious"] .seek { height: 24px; margin: 0 0 2px; }
-:root[data-design="serious"] .seek-track { height: 6px; border: 0; background: #EEEBF5; }
-:root[data-design="serious"] .seek-fill { background: #17151F; }
+:root[data-design="serious"] .seek-track { height: 6px; border: 0; background: var(--line); }
+:root[data-design="serious"] .seek-fill { background: var(--sc-ink); }
 :root[data-design="serious"] .seek-range {
   top: -4px; bottom: -4px;
   border-radius: 7px;
   background: var(--sc-accent-tint);
   box-shadow: inset 0 0 0 2px var(--accent);
 }
-:root[data-design="serious"] .seek-mark { top: -6px; bottom: -6px; background: var(--accent); box-shadow: 0 0 0 1px #FFFFFF; }
+:root[data-design="serious"] .seek-mark { top: -6px; bottom: -6px; background: var(--accent); box-shadow: 0 0 0 1px var(--surface); }
 :root[data-design="serious"] .seek-knob {
   width: 22px; height: 22px; margin: -11px 0 0 -11px;
   background: var(--sc-voice);
   border: 0;
-  box-shadow: 0 0 0 3px #17151F;
+  box-shadow: 0 0 0 3px var(--sc-ink);
 }
-:root[data-design="serious"] .times { margin-bottom: 8px; font-size: 13px; font-weight: 600; color: #4A4656; }
+:root[data-design="serious"] .times { margin-bottom: 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
 
 :root[data-design="serious"] .transport { justify-content: space-between; gap: 0; margin: 0; }
 :root[data-design="serious"] .tbtn {
   width: 46px; height: 46px;
   border: 0;
   background: transparent;
-  color: #17151F;
+  color: var(--text);
 }
 :root[data-design="serious"] .tbtn svg { width: 22px; height: 22px; stroke-width: 2; }
 :root[data-design="serious"] #btn-back10 {
   width: 54px; height: 44px;
   border-radius: 22px;
-  background: #F6F4FB;
+  background: var(--surface-2);
   font-size: 14px;
   font-weight: 700;
 }
-:root[data-design="serious"] .tbtn--play { width: 72px; height: 72px; background: #17151F; color: #FFFFFF; }
+:root[data-design="serious"] .tbtn--play { width: 72px; height: 72px; background: var(--sc-ink); color: var(--sc-on-ink); }
 :root[data-design="serious"] .tbtn--play svg { width: 28px; height: 28px; }
 :root[data-design="serious"] .tbtn[aria-pressed="true"] { background: var(--sc-accent-tint); color: var(--sc-accent-dark); }
-:root[data-design="serious"] .player-foot--unavailable .tbtn--play { background: #EEEBF5; color: var(--sc-faint); }
+:root[data-design="serious"] .player-foot--unavailable .tbtn--play { background: var(--line); color: var(--sc-faint); }
 
 /* ---------- 7.2 Fuß im Lyrics-Reiter eingeklappt ------------------------ */
 :root[data-design="serious"] .player-foot-expand {
@@ -4274,7 +4374,7 @@ input[type="checkbox"] {
   gap: 6px;
   padding: 12px;
   border-radius: 24px;
-  background: #FFFFFF;
+  background: var(--surface);
 }
 :root[data-design="serious"] #btn-loop-a,
 :root[data-design="serious"] #btn-loop-b {
@@ -4286,22 +4386,22 @@ input[type="checkbox"] {
   flex-direction: column;
   border: 0;
   border-radius: 23px;
-  background: #F6F4FB;
-  color: #17151F;
+  background: var(--surface-2);
+  color: var(--text);
   font-size: 14px;
   font-weight: 700;
   line-height: 1.1;
 }
 :root[data-design="serious"] #btn-loop-a[aria-pressed="true"],
-:root[data-design="serious"] #btn-loop-b[aria-pressed="true"] { background: var(--sc-accent-tint); color: #17151F; }
+:root[data-design="serious"] #btn-loop-b[aria-pressed="true"] { background: var(--sc-accent-tint); color: var(--text); }
 :root[data-design="serious"] #btn-loop-a > span:first-child,
-:root[data-design="serious"] #btn-loop-b > span:first-child { font-size: 11px; font-weight: 600; color: #4A4656; }
+:root[data-design="serious"] #btn-loop-b > span:first-child { font-size: 11px; font-weight: 600; color: var(--muted); }
 :root[data-design="serious"] .loop-time { display: block; font-variant-numeric: tabular-nums; }
 :root[data-design="serious"] .loop-controls .loop-switch {
   width: 56px; height: 34px;
   padding: 3px;
-  border: 1.5px solid #8A8696;
-  background: #F6F4FB;
+  border: 1.5px solid var(--sc-outline);
+  background: var(--surface-2);
 }
 :root[data-design="serious"] .loop-controls .loop-switch-knob { width: 26px; height: 26px; box-shadow: 0 1px 3px rgba(23,21,31,0.3); }
 :root[data-design="serious"] .loop-switch[aria-checked="true"],
@@ -4315,8 +4415,8 @@ input[type="checkbox"] {
   gap: 0;
   border: 0;
   border-radius: 50%;
-  background: #F6F4FB;
-  color: #17151F;
+  background: var(--surface-2);
+  color: var(--text);
 }
 :root[data-design="serious"] .loop-controls .routine-pill { background: var(--sc-accent-tint); color: var(--sc-accent-dark); }
 :root[data-design="serious"] .loop-controls .routine-pill > span {
@@ -4330,11 +4430,11 @@ input[type="checkbox"] {
   margin: 14px 0 6px 8px;
   font-size: 14px;
   font-weight: 800;
-  color: #4A4656;
+  color: var(--muted);
 }
 :root[data-design="serious"] #loop-list,
 :root[data-design="serious"] #recording-list {
-  background: #FFFFFF;
+  background: var(--surface);
   border-radius: 22px;
   overflow: hidden;
 }
@@ -4346,9 +4446,10 @@ input[type="checkbox"] {
   min-height: 54px;
   padding-right: 6px;
 }
-:root[data-design="serious"] #loop-list .loop-item + .loop-item { border-top: 1px solid #EEEBF5; }
+:root[data-design="serious"] #loop-list .loop-item + .loop-item { border-top: 1px solid var(--line); }
 :root[data-design="serious"] #loop-list .loop-item[data-active="true"] { background: var(--sc-accent-tint-2); }
 :root[data-design="serious"] #loop-list .loop-item .go {
+  min-width: 0;   /* sonst schiebt ein langer Name Zeit und Menü aus dem Bild */
   display: flex;
   align-items: center;
   gap: 12px;
@@ -4364,7 +4465,7 @@ input[type="checkbox"] {
   flex: none;
   width: 10px; height: 10px;
   box-sizing: border-box;
-  border: 2px solid #8A8696;
+  border: 2px solid var(--sc-outline);
   border-radius: 50%;
 }
 :root[data-design="serious"] #loop-list .loop-item[data-active="true"] .go::before { background: var(--accent); border-color: var(--accent); }
@@ -4375,13 +4476,13 @@ input[type="checkbox"] {
 }
 :root[data-design="serious"] #loop-list .loop-item[data-active="true"] .go strong { font-weight: 700; color: var(--text); }
 :root[data-design="serious"] #loop-list .loop-item .go span {
-  flex: none; font-size: 13px; font-weight: 600; color: #4A4656; font-variant-numeric: tabular-nums;
+  flex: none; font-size: 13px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums;
 }
 :root[data-design="serious"] .loop-item .icon-btn {
   width: 44px; height: 44px;
   border-radius: 50%;
 }
-:root[data-design="serious"] #loop-list .loop-item[data-active="true"] .icon-btn:not(.loop-stop) { background: #FFFFFF; }
+:root[data-design="serious"] #loop-list .loop-item[data-active="true"] .icon-btn:not(.loop-stop) { background: var(--surface); }
 :root[data-design="serious"] .loop-item .icon-btn svg { width: 18px; height: 18px; stroke-width: 2.2; }
 :root[data-design="serious"] .loop-item .loop-stop { background: var(--accent); color: var(--accent-ink); margin: 0 4px 0 8px; }
 
@@ -4391,7 +4492,7 @@ input[type="checkbox"] {
   padding: 14px 16px;
   border: 0;
   border-radius: 24px;
-  background: #FFFFFF;
+  background: var(--surface);
   box-shadow: none;
   align-items: center;
 }
@@ -4409,16 +4510,16 @@ input[type="checkbox"] {
   background: var(--sc-accent-tint);
   color: var(--sc-accent-dark);
 }
-:root[data-design="serious"] .rc-host--player[data-state="idle"] .rc-status { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+:root[data-design="serious"] .rc-host--player[data-state="idle"] .rc-stage .rc-status { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 :root[data-design="serious"] .rc-host--player[data-state="idle"] .rc-stage { padding: 0; gap: 0; }
 :root[data-design="serious"] .rc-host--player[data-state="idle"] #rec-toggle-label,
 :root[data-design="serious"] .rc-host--player[data-state="idle"] .rc-main-label {
   position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; display: block;
 }
-:root[data-design="serious"] .rc-host--player .rc-pill { background: var(--sc-rec-halo); color: #C8102E; }
+:root[data-design="serious"] .rc-host--player .rc-pill { background: var(--sc-rec-halo); color: var(--danger-fg); }
 
 :root[data-design="serious"] #recording-list .loop-item { margin: 0; min-height: 52px; gap: 0; padding: 0 6px 0 12px; }
-:root[data-design="serious"] #recording-list .loop-item + .loop-item { border-top: 1px solid #EEEBF5; }
+:root[data-design="serious"] #recording-list .loop-item + .loop-item { border-top: 1px solid var(--line); }
 :root[data-design="serious"] #recording-list .loop-item .go {
   flex: 1 1 0; min-width: 0;
   min-height: 52px;
@@ -4439,15 +4540,15 @@ input[type="checkbox"] {
 }
 :root[data-design="serious"] #recording-list .loop-item .go svg { width: 16px; height: 16px; }
 :root[data-design="serious"] #recording-list .loop-item .go strong { font-size: 15px; font-weight: 700; }
-:root[data-design="serious"] #recording-list .loop-item .go span.rec-meta { font-size: 12px; font-weight: 600; color: #4A4656; }
+:root[data-design="serious"] #recording-list .loop-item .go span.rec-meta { font-size: 12px; font-weight: 600; color: var(--muted); }
 :root[data-design="serious"] #recording-list .loop-item .icon-btn { width: 40px; height: 40px; }
 :root[data-design="serious"] .recording-item[data-active="true"] .go { border-color: transparent; }
 :root[data-design="serious"] #recording-list .rec-chain { margin: 0; padding-left: 0; border-left: 4px solid var(--accent); }
 :root[data-design="serious"] #recording-list > .rec-chain + .rec-chain,
-:root[data-design="serious"] #recording-list > .rec-chain + .loop-item { border-top: 1px solid #EEEBF5; }
+:root[data-design="serious"] #recording-list > .rec-chain + .loop-item { border-top: 1px solid var(--line); }
 :root[data-design="serious"] #recording-list .rec-chain-head { background: var(--sc-accent-tint-2); }
 :root[data-design="serious"] #recording-list .loop-item .go > span.rec-select-mark {
-  width: 24px; height: 24px; margin: 6px; background: transparent; border: 2px solid #8A8498;
+  width: 24px; height: 24px; margin: 6px; background: transparent; border: 2px solid var(--sc-outline-2);
 }
 :root[data-design="serious"] #recording-list .loop-item .go > span.rec-select-mark.is-on {
   background: var(--accent); border-color: var(--accent); color: var(--accent-ink);
@@ -4458,16 +4559,16 @@ input[type="checkbox"] {
   margin-top: 12px;
   padding: 12px 16px;
   border-radius: 22px;
-  background: #FFFFFF;
+  background: var(--surface);
 }
-:root[data-design="serious"] #btn-rec-backing { width: 46px; height: 28px; padding: 3px; border: 1.5px solid #8A8696; background: #F6F4FB; }
+:root[data-design="serious"] #btn-rec-backing { width: 46px; height: 28px; padding: 3px; border: 1.5px solid var(--sc-outline); background: var(--surface-2); }
 :root[data-design="serious"] #btn-rec-backing .loop-switch-knob { width: 20px; height: 20px; }
 :root[data-design="serious"] #btn-rec-backing[aria-checked="true"] { border-color: var(--accent); }
 :root[data-design="serious"] #btn-rec-backing[aria-checked="true"] .loop-switch-knob { transform: translateX(18px); }
 :root[data-design="serious"] .rec-backing input[type="range"] { accent-color: var(--accent); }
-:root[data-design="serious"] .rec-backing-offset-value { font-weight: 700; color: #17151F; }
+:root[data-design="serious"] .rec-backing-offset-value { font-weight: 700; color: var(--text); }
 :root[data-design="serious"] .rec-backing .small,
-:root[data-design="serious"] .rec-backing .muted { font-size: 13px; color: #4A4656; }
+:root[data-design="serious"] .rec-backing .muted { font-size: 13px; color: var(--muted); }
 
 /* ---------- 6.8 Reiter Lyrics und Notiz --------------------------------- */
 :root[data-design="serious"] .lyrics-toolbar-extended {
@@ -4484,7 +4585,7 @@ input[type="checkbox"] {
   gap: 0;
   border: 0;
   border-radius: 20px;
-  background: #FFFFFF;
+  background: var(--surface);
 }
 :root[data-design="serious"] .lyrics-toolbar-extended .preset {
   height: 34px; min-height: 34px;
@@ -4492,7 +4593,7 @@ input[type="checkbox"] {
   border: 0;
   border-radius: 17px;
   background: transparent;
-  color: #17151F;
+  color: var(--text);
   font-size: 14px;
   font-weight: 600;
 }
@@ -4514,24 +4615,24 @@ input[type="checkbox"] {
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: #FFFFFF;
+  background: var(--surface);
   color: var(--accent-foreground);
   justify-content: center;
 }
 :root[data-design="serious"] .lyrics-edit-pill > span:not([aria-hidden]) {
   position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
 }
-:root[data-design="serious"] .lyrics { font-size: 17px; line-height: 1.5; color: #17151F; text-align: left; padding: 4px 4px 70px; }
+:root[data-design="serious"] .lyrics { font-size: 17px; line-height: 1.5; color: var(--text); text-align: left; padding: 4px 4px 70px; }
 :root[data-design="serious"] .lyrics.md-text ul, :root[data-design="serious"] .lyrics.md-text ol {
   padding-left: 1.6em; list-style-position: outside;
 }
-:root[data-design="serious"] .note-display { font-size: 16px; line-height: 1.5; color: #17151F; padding: 4px 4px 70px; }
-:root[data-design="serious"] .md-editor { background: #F6F4FB; }
-:root[data-design="serious"] .md-editor-bar { background: #FFFFFF; border-bottom: 0; box-shadow: 0 1px 0 rgba(23,21,31,.08); }
-:root[data-design="serious"] .md-tool { border-radius: 20px; color: #17151F; }
+:root[data-design="serious"] .note-display { font-size: 16px; line-height: 1.5; color: var(--text); padding: 4px 4px 70px; }
+:root[data-design="serious"] .md-editor { background: var(--bg); }
+:root[data-design="serious"] .md-editor-bar { background: var(--surface); border-bottom: 0; box-shadow: 0 1px 0 rgba(23,21,31,.08); }
+:root[data-design="serious"] .md-tool { border-radius: 20px; color: var(--text); }
 :root[data-design="serious"] .md-tool[aria-pressed="true"] { background: var(--sc-accent-tint); border-color: transparent; color: var(--sc-accent-dark); }
-:root[data-design="serious"] .md-tool--save { background: #17151F; color: #FFFFFF; }
-:root[data-design="serious"] .md-editor-area { color: #17151F; }
+:root[data-design="serious"] .md-tool--save { background: var(--sc-ink); color: var(--sc-on-ink); }
+:root[data-design="serious"] .md-editor-area { color: var(--text); }
 :root[data-design="serious"] .md-editor-area.lyrics { text-align: left; }
 :root[data-design="serious"] .md-editor-area.lyrics,
 :root[data-design="serious"] .md-editor-area.note-display { padding: 16px 16px 40vh; font-size: 17px; }
@@ -4554,8 +4655,8 @@ input[type="checkbox"] {
   bottom: 6px;
   width: 54px; height: 54px; min-width: 54px; min-height: 54px;
   border: 0;
-  background: #17151F;
-  color: #FFFFFF;
+  background: var(--sc-ink);
+  color: var(--sc-on-ink);
   box-shadow: var(--sc-shadow-float);
 }
 :root[data-design="serious"] .lyrics-present-fab:active { background: #000; }
@@ -4572,7 +4673,7 @@ input[type="checkbox"] {
   padding: 0 12px 0 10px;
   border: 0;
   border-radius: 22px;
-  background: #FFFFFF;
+  background: var(--surface);
   text-align: left;
   font-weight: 700;
 }
@@ -4586,7 +4687,7 @@ input[type="checkbox"] {
   color: var(--accent-foreground);
 }
 :root[data-design="serious"] #scores-hint-label { grid-area: title; font-size: 16px; font-weight: 700; }
-:root[data-design="serious"] .scores-hint-count { grid-area: count; display: block; font-size: 13px; font-weight: 400; color: #4A4656; }
+:root[data-design="serious"] .scores-hint-count { grid-area: count; display: block; font-size: 13px; font-weight: 400; color: var(--muted); }
 :root[data-design="serious"] .scores-hint-chevron { grid-area: chev; display: block; width: 18px; height: 18px; }
 
 /* ---------- 7.1 Mini-Player --------------------------------------------- */
@@ -4631,6 +4732,157 @@ input[type="checkbox"] {
 }
 :root[data-design="serious"] .mini-player-play svg { width: 18px; height: 18px; }
 /* ==SERIOUS-END== */
+
+/* Serious auf schmalen und niedrigen Bildschirmen */
+@media (max-width: 359px) {
+  :root[data-design="serious"] .select-field > svg { display: none; }
+  :root[data-design="serious"] .select-field:first-child { padding-left: 34px; }
+  :root[data-design="serious"] .lyrics-toolbar-extended { gap: 4px; }
+  :root[data-design="serious"] .lyrics-toolbar-extended .preset { padding: 0 9px; font-size: 13px; }
+  :root[data-design="serious"] .lyrics-size-seg .preset { width: 30px; padding: 0; }
+  :root[data-design="serious"] .lyrics-size-seg .lyrics-size-big { font-size: 19px; }
+  :root[data-design="serious"] #player > .player-head .player-head-title strong { font-size: 30px; }
+  :root[data-design="serious"] #player-foot:not(.player-foot--compact) .tbtn--play { width: 58px; height: 58px; }
+}
+@media (orientation: landscape) and (max-height: 500px) {
+  :root[data-design="serious"] #player > .player-head {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas: "title queue search" "qbody qbody qbody";
+    padding-top: calc(var(--safe-top) + 6px); padding-bottom: 6px;
+    border-radius: 0 0 22px 22px;
+  }
+  :root[data-design="serious"] #player > .player-head .player-head-title { margin-top: 0; }
+  :root[data-design="serious"] #player > .player-head .player-head-title strong { font-size: 24px; }
+  :root[data-design="serious"] #player-foot { margin-top: 4px; margin-bottom: 4px; padding-top: 6px; padding-bottom: 6px; }
+  :root[data-design="serious"] #player-foot:not(.player-foot--compact) { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 14px; }
+  :root[data-design="serious"] #player-foot:not(.player-foot--compact) .player-select-row { order: 5; margin: 0; }
+  :root[data-design="serious"] #player-foot:not(.player-foot--compact) .transport { gap: 6px; }
+  :root[data-design="serious"] #player-foot:not(.player-foot--compact) .tbtn--play { width: 52px; height: 52px; }
+  :root[data-design="serious"] #player-foot:not(.player-foot--compact) .times { margin-bottom: 0; }
+}
+/* ==========================================================================
+   DUNKLES DESIGN — für beide Designs. applyDesign() in app.js setzt
+   data-theme="dark" an <html> (siehe themeDecision). Zuerst die Farbwerte,
+   danach nur die Stellen, deren Farbe nicht aus einer Variable kommt. Neue
+   Regeln weiter oben brauchen hier nichts, solange sie die Variablen nutzen.
+   Unverändert bleiben: Notenblätter, Druck, Textanzeige und Lichtshow.
+   ========================================================================== */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg:         #171027;
+  --surface:    #261c40;
+  --surface-2:  color-mix(in srgb, var(--accent) 7%, #2e234b);
+  --line:       color-mix(in srgb, var(--accent) 20%, #3b2d57);
+  --text:       #f6f0fb;
+  --muted:      #b9add1;   /* ≥ 6 : 1 auf allen drei Flächen */
+  --warn-fg:    #ffd23f;
+  --danger-fg:  #ff9aab;
+  --ok-fg:      #5fd9ad;
+  --pill-line:  rgba(var(--accent-rgb),.38);
+  --hint-bg:    #3a2f22;   /* gelbe Hinweise */
+  --hint-line:  #6e5830;
+  --hint-fg:    #ffdc7d;
+}
+/* Eigene Regel statt oben: :root:not([data-design="serious"]) setzt die
+   Werte mit gleicher Spezifität. */
+:root[data-theme="dark"]:not([data-design="serious"]) {
+  --bubble-bg:     rgba(38,28,64,.92);
+  --bubble-shadow: none;
+}
+:root[data-theme="dark"][data-design="serious"] {
+  --bg:         #121019;
+  --surface:    #1f1c2a;
+  --surface-2:  #2b2738;
+  --line:       #383349;
+  --pill-line:  #4c465f;
+  --text:       #f4f1fa;
+  --muted:      #bdb7cd;
+  --sc-faint:   #a59fb8;
+  --sc-ink:     #f4f1fa;   /* Hauptknopf, gewählter Reiter: hell statt schwarz */
+  --sc-on-ink:  #17151f;
+  --sc-outline: #8f89a3;
+  --sc-outline-2: #8f89a3;
+  --sc-rec-halo: #4a2530;
+  --sc-shadow-card: none;
+  --sc-shadow-float: 0 10px 24px rgba(0,0,0,.5);
+  --sc-shadow-menu: 0 12px 32px rgba(0,0,0,.55), 0 0 0 1px var(--line);
+  --sc-voice:   #b3adc6;   /* ohne Song; trägt wie die Stimmfarben dunkle Schrift */
+}
+:root[data-theme="dark"] #view-tools {
+  --tint: color-mix(in srgb, var(--accent) 15%, #281d43);
+  --tint-line: color-mix(in srgb, var(--accent) 34%, #33264f);
+}
+:root[data-theme="dark"][data-design="serious"] #view-tools {
+  --tint: color-mix(in srgb, var(--accent) 16%, #211e2c);
+  --tint-line: color-mix(in srgb, var(--accent) 34%, #2b2738);
+}
+
+/* Konfetti-Kreise: Multiplizieren ergäbe auf Dunkel Schwarz. */
+:root[data-theme="dark"] body::before,
+:root[data-theme="dark"] body::after,
+:root[data-theme="dark"] .player::before,
+:root[data-theme="dark"] .player::after { mix-blend-mode: normal; opacity: .15; }
+
+/* Stimmen */
+:root[data-theme="dark"] .voice-chip { color: #171027; }
+:root[data-theme="dark"]:not([data-design="serious"]) #view-songs .voice-pills .voice-chip { box-shadow: 0 0 0 2px var(--surface); }
+:root[data-theme="dark"] .chip--voice {
+  background: color-mix(in srgb, var(--voice-c) 20%, var(--surface));
+  border-color: color-mix(in srgb, var(--voice-c) 55%, var(--surface));
+  color: color-mix(in srgb, var(--voice-c) 45%, var(--text));
+}
+:root[data-theme="dark"] .chip--voice[aria-pressed="true"] {
+  background: var(--voice-c); border-color: var(--voice-c); color: #171027;
+}
+
+/* Hinweise und Marken in Gelb und Grün */
+:root[data-theme="dark"] .hint-box,
+:root[data-theme="dark"] .version-group,
+:root[data-theme="dark"] .badge--changed { background: var(--hint-bg); border-color: var(--hint-line); color: var(--hint-fg); }
+:root[data-theme="dark"] .version-group { color: var(--text); }
+:root[data-theme="dark"] .badge--new { background: #173a35; border-color: #2b6b5c; }
+
+/* Schalter, Fortschrittsbalken, schwebende Knöpfe */
+:root[data-theme="dark"] .loop-switch[aria-checked="true"] .loop-switch-knob,
+:root[data-theme="dark"] .switch[aria-checked="true"] .switch-knob { background: var(--accent-ink); }
+:root[data-theme="dark"] .fab-add { color: var(--accent-ink); }
+:root[data-theme="dark"]:not([data-design="serious"]) .seek-track { background: #4b3a69; border-color: transparent; }
+:root[data-theme="dark"]:not([data-design="serious"]) .seek-mark { background: #fff; box-shadow: 0 0 0 1px rgba(23,16,39,.7); }
+:root[data-theme="dark"] .lyrics-present-fab { background: var(--surface-2); }
+:root[data-theme="dark"] .accent-swatch,
+:root[data-theme="dark"] .present-theme-preview { box-shadow: inset 0 0 0 1px rgba(255,255,255,.22); }
+:root[data-theme="dark"] .accent-swatch[aria-pressed="true"] { box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--text); }
+:root[data-theme="dark"] .rc-pill { background: rgba(255,77,109,.2); }
+:root[data-theme="dark"] .rc-action--discard { border-color: rgba(255,154,171,.5); }
+:root[data-theme="dark"] .banner,
+:root[data-theme="dark"] .fab-menu { box-shadow: 0 8px 26px rgba(0,0,0,.5); }
+:root[data-theme="dark"] .tools-settings:active { filter: brightness(1.12); }
+
+/* Tool-Ebene: gleicher Grund wie die Seite, bis das iframe geladen ist.
+   color-scheme hell, sonst malt der Browser das noch leere iframe weiß. */
+:root[data-theme="dark"] .tool-frame { background: var(--bg); }
+:root[data-theme="dark"] .tool-frame iframe,
+:root[data-theme="dark"] .score-preview { color-scheme: light; }
+:root[data-theme="dark"] .tool-frame-close { background: var(--surface); border-color: var(--line); color: var(--muted); }
+
+/* Serious: Stellen mit fester Farbe */
+:root[data-theme="dark"][data-design="serious"] .app-nav,
+:root[data-theme="dark"][data-design="serious"] #player-foot { background: var(--surface); }
+:root[data-theme="dark"][data-design="serious"] #btn-rec-global { background: var(--surface-2); }
+:root[data-theme="dark"][data-design="serious"] .searchbar .search-input {
+  box-shadow: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 24 24' fill='none' stroke='%23bdb7cd' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='M21 21l-4.35-4.35'/%3E%3C/svg%3E");
+}
+:root[data-theme="dark"][data-design="serious"] .player-foot-expand { background: var(--surface-2); color: var(--text); box-shadow: 0 2px 8px rgba(0,0,0,.4); }
+:root[data-theme="dark"][data-design="serious"] .player-foot--compact .player-foot-expand { background: var(--surface-2); box-shadow: none; }
+:root[data-theme="dark"][data-design="serious"] .player-foot--compact .seek-knob { box-shadow: 0 0 0 3px var(--sc-ink); }
+/* Stimmfarbe als große Fläche: etwas gedämpft, die Schrift darauf bleibt dunkel. */
+:root[data-theme="dark"][data-design="serious"] #player > .player-head { background: color-mix(in srgb, var(--sc-voice) 86%, #17151f); color: #17151f; }
+:root[data-theme="dark"][data-design="serious"] #player > .player-head #btn-song-search,
+:root[data-theme="dark"][data-design="serious"] .queue-head { background: rgba(255,255,255,.4); }
+:root[data-theme="dark"][data-design="serious"] .lyrics-present-fab { background: var(--sc-ink); }
+:root[data-theme="dark"][data-design="serious"] .lyrics-present-fab:active { background: #fff; }
+:root[data-theme="dark"][data-design="serious"] .md-editor-bar { box-shadow: 0 1px 0 var(--line); }
 </style>
 </head>
 
@@ -4642,8 +4894,9 @@ input[type="checkbox"] {
 <div id="boot-error" hidden>
   <div>
     <h1>Die App konnte nicht geladen werden</h1>
-    <p>Bitte die Seite neu laden. Hilft das nicht, die App einmal mit
-       bestehender Internetverbindung neu öffnen.</p>
+    <p>Die App sucht gerade selbst nach einer reparierten Fassung und startet
+       dann neu. Passiert nichts, bitte später mit Internetverbindung noch
+       einmal öffnen.</p>
     <p>Bleibt es dabei: <button type="button" class="btn btn--primary" id="boot-error-reset">Offline-Kopie neu laden</button><br>
        Deine Songs, Aufnahmen und Einstellungen bleiben dabei erhalten.</p>
   </div>
@@ -4651,6 +4904,7 @@ input[type="checkbox"] {
 
 <!-- Meldungen und Sicherheitsabfragen -->
 <div class="banners" id="banners" role="status" aria-live="polite"></div>
+<div class="banners banners--brief" id="toasts" role="status" aria-live="polite"></div>
 
 <div class="overlay" id="overlay" hidden role="dialog" aria-modal="true" aria-labelledby="dlg-title">
   <div class="dialog">
@@ -4832,9 +5086,6 @@ input[type="checkbox"] {
   </div>
 
   <div class="player-foot">
-    <p class="small" id="pl-dirty" style="margin:0 0 8px; color: var(--warn-fg)" hidden data-i18n="playlists.dirty">
-      Nicht gespeicherte Änderungen.
-    </p>
     <div style="display:flex; gap:8px">
       <button class="btn btn--danger" id="btn-pl-delete" type="button" style="flex:1" data-i18n="playlists.deleteBtn">Löschen</button>
       <button class="btn btn--primary" id="btn-pl-save" type="button" style="flex:1" disabled data-i18n="playlists.saveBtn">Speichern</button>
@@ -4843,7 +5094,7 @@ input[type="checkbox"] {
 </section>
 
 <!-- Player: eigene Vollbild-Ansicht über der Bibliothek. -->
-<section class="player" id="player" hidden aria-labelledby="player-title">
+<section class="player" id="player" role="main" hidden aria-labelledby="player-title">
   <div class="player-head">
     <span aria-hidden="true"></span>
     <div class="player-head-title">
@@ -4853,11 +5104,8 @@ input[type="checkbox"] {
     <!-- Song online suchen (siehe openSongSearch): kurzer Tipp nutzt den
          Standarddienst aus den Einstellungen, langes Halten fragt einmalig
          nach einem anderen Dienst (siehe Pointer-Handler weiter unten). -->
-    <button class="icon-btn" id="btn-song-search" type="button" aria-label="Song online suchen" data-i18n-aria="player.songSearchAria" hidden>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="11" cy="11" r="7"/>
-        <path d="M21 21l-4.35-4.35"/>
-      </svg>
+    <button class="icon-btn" id="btn-song-search" type="button" aria-label="Menü für diesen Song" aria-haspopup="menu" data-i18n-aria="player.songMenuAria" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
     </button>
   </div>
 
@@ -4937,7 +5185,7 @@ input[type="checkbox"] {
       <div class="loop-controls">
         <button class="btn" id="btn-loop-a" type="button" aria-pressed="false"><span data-i18n="player.loopStart">Start</span><span class="loop-time sc-only" id="loop-time-a"></span></button>
         <button class="btn" id="btn-loop-b" type="button" aria-pressed="false"><span data-i18n="player.loopEnd">Ende</span><span class="loop-time sc-only" id="loop-time-b"></span></button>
-        <button class="loop-switch" id="btn-loop-toggle" type="button" role="switch" aria-checked="false" aria-pressed="false" aria-label="Loop" data-i18n-aria="player.loopAria" disabled>
+        <button class="loop-switch" id="btn-loop-toggle" type="button" role="switch" aria-checked="false" aria-label="Loop" data-i18n-aria="player.loopAria" disabled>
           <span class="loop-switch-knob"></span>
         </button>
         <button class="btn icon-only" id="btn-loop-save" type="button" disabled aria-label="Abschnitt speichern" data-i18n-aria="player.loopSaveAria">
@@ -5000,6 +5248,14 @@ input[type="checkbox"] {
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v4h-4"/><path d="M10 9.5v5l4-2.5z" fill="currentColor"/></svg>
               </button>
             </div>
+          </div>
+          <!-- Song und Aufnahme in einem Schritt (siehe startSingAlong). -->
+          <div class="rc-sing rc-only-idle" id="rec-sing">
+            <button class="btn btn--primary" id="btn-rec-sing" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21M9 21h6"/></svg>
+              <span data-i18n="rec.singBtn">Mitsingen</span>
+            </button>
+            <p class="rc-status" data-i18n="rec.singHint">Lied und Aufnahme starten zusammen. Mit Kopfhörern hörst du später nur deine Stimme.</p>
           </div>
         </div>
 
@@ -5215,7 +5471,7 @@ input[type="checkbox"] {
           <path d="M6 6v12M8 12l7-6v12z"/>
         </svg>
       </button>
-      <button class="tbtn" id="btn-back10" type="button" aria-label="10 Sekunden zurück" data-i18n-aria="player.back10Aria">−10 s</button>
+      <button class="tbtn" id="btn-back10" type="button" aria-label="−10 s, 10 Sekunden zurück" data-i18n-aria="player.back10Aria">−10 s</button>
       <button class="tbtn tbtn--play" id="btn-play" type="button" aria-label="Abspielen" data-i18n-aria="player.playAria">
         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" id="icon-play"><path d="M8 5.5v13l11-6.5z"/></svg>
         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" id="icon-pause" style="display:none"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>
@@ -5258,8 +5514,8 @@ input[type="checkbox"] {
         </svg>
       </button>
     </div>
-    <!-- Nur Serious Cartoonist, nur im Lyrics-Reiter: klappt die Steuerung auf
-         eine Zeile ein bzw. wieder aus (siehe updateFooterCompact). -->
+    <!-- Klappt die Steuerung auf eine Zeile ein bzw. wieder aus; in Serious nur
+         im Lyrics-Reiter (siehe updateFooterCompact). -->
     <button class="player-foot-expand" id="btn-foot-expand" type="button" aria-expanded="false" aria-label="Alle Steuerelemente zeigen" data-i18n-aria="player.footExpandAria" hidden>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>
     </button>
@@ -5364,8 +5620,7 @@ input[type="checkbox"] {
     <div class="card">
       <h2 data-i18n="lightshow.syncTitle">Zeit synchronisieren</h2>
       <p class="small muted" style="margin:8px 0 0" data-i18n="lightshow.syncInfo">
-        Vor dem Auftritt einmal mit der PTB-Serverzeit synchronisieren. Alle
-        Lichtshows verwenden anschließend diese korrigierte Uhrzeit.
+        Ganz am Anfang einmal die Uhr dieses Handys mit dem PTB-Zeitserver abgleichen. Die ermittelte Korrektur gilt danach für Vorschauen und Shows.
       </p>
       <button class="btn btn--primary btn--block" id="btn-lightshow-sync" type="button" style="margin-top:12px" data-i18n="lightshow.syncBtn">
         Mit Serverzeit synchronisieren
@@ -5417,12 +5672,10 @@ input[type="checkbox"] {
 
     <div class="card">
       <p class="small muted" style="margin:0" data-i18n="lightshow.seizureWarning">
-        Die Shows arbeiten mit hellen, wechselnden Flächen. Wer lichtempfindlich
-        ist oder zu Anfällen neigt, macht besser nicht mit oder wählt „Sternenmeer".
+        Die Shows arbeiten mit hellen, wechselnden Flächen. Wer lichtempfindlich ist oder zu Anfällen neigt, macht besser nicht mit oder wählt „Sternenmeer“.
       </p>
       <p class="small muted" id="lightshow-motion-hint" style="margin:8px 0 0" hidden data-i18n="lightshow.reducedMotionHint">
-        Dieses Gerät bevorzugt weniger Bewegung — „Sternenmeer" ist deshalb
-        vorausgewählt. Die anderen Shows lassen sich trotzdem starten.
+        Dieses Gerät bevorzugt weniger Bewegung — „Sternenmeer“ ist deshalb vorausgewählt. Die anderen Shows lassen sich trotzdem starten.
       </p>
     </div>
   </div>
@@ -5831,9 +6084,7 @@ input[type="checkbox"] {
       <div class="card">
         <h2><svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg><span data-i18n="settings.voice.title">Stimme</span></h2>
         <p class="small muted" style="margin-top:0" data-i18n="settings.voices.hint">
-          Mehrfachauswahl möglich, für alle, die zwischen Stimmen wechseln.
-          Bestimmt, welche Spuren beim Import vorausgewählt sind und welche
-          Stimme der Player zuerst zeigt.
+          Bestimmt, welche Spuren beim Import vorausgewählt sind und welche Stimme der Player zuerst zeigt.
         </p>
         <div class="chip-grid chip-grid--lg voice-pill-picker" id="voice-picker"></div>
       </div>
@@ -5877,8 +6128,8 @@ input[type="checkbox"] {
           </span>
         </div>
         <div class="setting-detail" id="search-hint-detail" hidden>
-          <p data-i18n="settings.personal.searchHint">Dienst für das Lupen-Symbol im Player. Langes Halten fragt einmalig nach einem anderen Dienst.</p>
-          <p data-i18n="settings.personal.searchPrivacyHint">Beim Antippen der Lupe im Player gehen Songtitel (und, falls hinterlegt, der Interpret) an den hier gewählten Dienst.</p>
+          <p data-i18n="settings.personal.searchHint">Dienst für „Online suchen“ im Menü des Songs. Langes Halten auf den Menüknopf fragt einmalig nach einem anderen Dienst.</p>
+          <p data-i18n="settings.personal.searchPrivacyHint">Bei „Online suchen“ gehen Songtitel (und, falls hinterlegt, der Interpret) an den hier gewählten Dienst.</p>
         </div>
       </div>
 
@@ -5893,6 +6144,17 @@ input[type="checkbox"] {
             </span>
           </div>
           <div class="routine-toggle design-picker" id="design-picker" role="group" aria-label="Design" data-i18n-aria="settings.personal.designAria"></div>
+
+          <div class="setting-item">
+            <span class="setting-main">
+              <span class="setting-label" data-i18n="settings.personal.dark">Dunkles Design</span>
+              <span class="setting-sub" id="dark-toggle-hint" data-i18n="settings.personal.darkHint">wechselt mit dem Handy</span>
+            </span>
+            <button class="switch" id="btn-dark-toggle" type="button" role="switch" aria-checked="true"
+                    aria-label="Dunkles Design" data-i18n-aria="settings.personal.dark" aria-describedby="dark-toggle-hint">
+              <span class="switch-knob"></span>
+            </button>
+          </div>
 
           <div class="setting-item">
             <span class="setting-main">
@@ -5982,7 +6244,7 @@ input[type="checkbox"] {
         </div>
         <div class="setting-detail" id="normalization-hint-detail" hidden>
           <p data-i18n="settings.normalization.hint">
-            Gleicht Lautstärkeunterschiede zwischen Aufnahmen aus. Die Dynamik innerhalb einer Aufnahme bleibt erhalten.
+            Gleicht Lautstärkeunterschiede zwischen Aufnahmen aus.
           </p>
           <p class="small muted" id="normalization-status" style="margin:0 0 10px" hidden
              data-i18n="settings.normalization.unavailable">
@@ -6006,7 +6268,7 @@ input[type="checkbox"] {
             <ul id="normalization-details-list" style="list-style:none;padding:0;margin:8px 0 0"></ul>
             <button id="normalization-details-more" class="btn btn--ghost" type="button" hidden></button>
             <button id="normalization-clear-all" class="btn btn--ghost" type="button" style="margin-top:8px"
-                    data-i18n="settings.normalization.clearAll">Alle Informationen löschen</button>
+                    data-i18n="settings.normalization.clearAll">Neu analysieren</button>
           </details>
         </div>
 
@@ -6052,8 +6314,7 @@ input[type="checkbox"] {
           Dieses Gerät unterstützt HD nicht — Standard funktioniert trotzdem.
         </p>
         <p class="small muted" id="hd-webkit-hint" style="margin:0 0 10px" hidden data-i18n="settings.perf.webkitHint">
-          Safari kann langsames Audio noch fehlerhaft wiedergeben. Deshalb ist HD
-          dort vorerst aus; mit „Trotzdem versuchen" lässt es sich testen.
+          Safari kann langsames Audio noch fehlerhaft wiedergeben. Deshalb ist HD dort vorerst aus; mit „Trotzdem versuchen“ lässt es sich testen.
         </p>
         <div class="row" id="webkit-force-graph-row" hidden style="margin:0 0 10px">
           <span class="small" style="max-width:70%" data-i18n="settings.perf.webkitForceGraph">
@@ -6069,128 +6330,8 @@ input[type="checkbox"] {
           Klingt es abgehackt oder mit falscher Tonhöhe, war der Fehler noch nicht behoben — dann hier wieder ausschalten.
         </p>
 
-        <button class="setting-item setting-item--toggle" id="btn-hd-advanced-toggle" type="button"
-                aria-expanded="false" aria-controls="hd-advanced" hidden>
-          <span class="setting-main">
-            <span class="setting-label" data-i18n="settings.perf.advToggle">Zeitdehner einstellen</span>
-          </span>
-          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
-        </button>
-        <div id="hd-advanced" class="setting-panel" hidden>
-        <p class="small muted" style="margin:0 0 4px" data-i18n="settings.perf.advIntro">
-          Wirkt sofort, auch während der Wiedergabe. Zum Ausprobieren gedacht —
-          die Voreinstellungen sind bewusst so gewählt, wie sie sind.
-        </p>
-
-        <p class="small hd-group" data-i18n="settings.perf.advGroupSound">Klang</p>
-
-        <div class="row">
-          <span class="small" style="max-width:70%">
-            <span data-i18n="settings.perf.advFormantComp">Formantkorrektur</span>
-            <span class="muted" id="hd-formant-comp-std" data-i18n="settings.perf.advIsDefaultSuffix"> · ab Werk</span>
-          </span>
-          <button class="switch" id="hd-formant-comp" type="button" role="switch"
-                  aria-checked="false" aria-label="Formantkorrektur"
-                  data-i18n-aria="settings.perf.advFormantComp">
-            <span class="switch-knob"></span>
-          </button>
-        </div>
-        <p class="small muted" style="margin:6px 0 0" data-i18n="settings.perf.advFormantCompHint">
-          Sollte hier aus bleiben: das Resampling zieht Tonhöhe und Formanten
-          gemeinsam nach unten, das Hochschieben holt beide gemeinsam zurück.
-          Eingeschaltet klingt es dunkler, nicht besser.
-        </p>
-
-        <label class="small hd-field">
-          <span><span data-i18n="settings.perf.advFormantSemi">Formanten verschieben</span><output id="hd-formant-semi-out">0</output></span>
-          <input type="range" id="hd-formant-semi" min="-12" max="12" step="0.5" value="0">
-        </label>
-
-        <label class="small hd-field">
-          <span><span data-i18n="settings.perf.advFormantBase">Formant-Grundton</span><output id="hd-formant-base-out">automatisch</output></span>
-          <input type="range" id="hd-formant-base" min="0" max="500" step="10" value="0">
-        </label>
-
-        <label class="small hd-field">
-          <span><span data-i18n="settings.perf.advTonality">Grenze für Tonhaftigkeit</span><output id="hd-tonality-out">8000 Hz</output></span>
-          <input type="range" id="hd-tonality" min="1000" max="20000" step="500" value="8000">
-        </label>
-
-        <p class="small hd-group" data-i18n="settings.perf.advGroupCost">Rechenaufwand</p>
-
-        <p class="small muted" style="margin:0"><span id="hd-preset-std" data-i18n="settings.perf.advPresetIsDefault">Preset steht auf Voreinstellung</span></p>
-        <div class="preset-row" id="hd-preset" role="group" aria-label="Rechenaufwand" data-i18n-aria="settings.perf.advPresetAria" style="margin-top:6px">
-          <button class="preset" type="button" data-preset="default" aria-pressed="true" data-i18n="settings.perf.advPresetDefault">Standard</button>
-          <button class="preset" type="button" data-preset="cheaper" data-i18n="settings.perf.advPresetCheap">Sparsam</button>
-        </div>
-
-        <label class="small hd-field">
-          <span><span data-i18n="settings.perf.advBlock">Blocklänge</span><output id="hd-block-out">nach Voreinstellung</output></span>
-          <input type="range" id="hd-block" min="0" max="250" step="10" value="0">
-        </label>
-
-        <label class="small hd-field">
-          <span><span data-i18n="settings.perf.advInterval">Schrittweite</span><output id="hd-interval-out">automatisch</output></span>
-          <input type="range" id="hd-interval" min="0" max="120" step="5" value="0">
-        </label>
-
-        <div class="row" style="margin-top:14px">
-          <span class="small" style="max-width:70%">
-            <span data-i18n="settings.perf.advSplit">Rechnung über die Quanten verteilen</span>
-            <span class="muted" id="hd-split-std" data-i18n="settings.perf.advIsDefaultSuffix"> · ab Werk</span>
-          </span>
-          <button class="switch" id="hd-split" type="button" role="switch"
-                  aria-checked="false" aria-label="Rechnung verteilen"
-                  data-i18n-aria="settings.perf.advSplit">
-            <span class="switch-knob"></span>
-          </button>
-        </div>
-        <p class="small muted" style="margin:6px 0 0" id="hd-split-inactive" hidden data-i18n="settings.perf.advSplitInactive">
-          Wirkungslos, solange ein Preset gewählt ist: die Bibliothek bestimmt
-          dort Blocklänge und Schrittweite selbst. Eine eigene Blocklänge
-          einstellen, dann greift der Schalter.
-        </p>
-        <p class="small muted" style="margin:6px 0 0" data-i18n="settings.perf.advSplitHint">
-          Verteilt die Arbeit eines Analyseblocks über mehrere Render-Quanten.
-          Kostet gemessen keine Rechenzeit, nur ein Viertel mehr Latenz —
-          deshalb ab Werk an. Ausschalten macht die Wiedergabe direkter, aber
-          stoßweiser.
-        </p>
-        <p class="small muted" style="margin:6px 0 0" data-i18n="settings.perf.advCostHint">
-          Wirklich sparsamer wird es nur über die Schrittweite oder das Preset
-          „Sparsam": eine größere Schrittweite heißt weniger Analyseblöcke je
-          Sekunde. Die Blocklänge dagegen ändert am Rechenaufwand fast nichts,
-          sie bestimmt Frequenzauflösung und Latenz.
-        </p>
-
-        <p class="small muted" id="hd-semitones" style="margin:14px 0 0"></p>
-        <p class="small muted" id="hd-latency" style="margin:4px 0 0"></p>
-
-        <div style="display:flex; gap:8px; margin-top:12px">
-          <button class="btn" id="btn-hd-ab" type="button" style="flex:1"
-                  aria-pressed="false" data-i18n="settings.perf.advAb"
-                  data-i18n-aria="settings.perf.advAbAria" aria-label="Standard und eigene Einstellungen vergleichen">
-            A/B
-          </button>
-          <button class="btn" id="btn-hd-reset" type="button" style="flex:1" data-i18n="settings.perf.advReset">
-            Zurücksetzen
-          </button>
-          <button class="btn" id="btn-hd-copy" type="button" style="flex:1" data-i18n="settings.perf.advCopy">
-            Kopieren
-          </button>
-        </div>
-        <p class="small muted" id="hd-ab-hint" style="margin:6px 0 0" hidden data-i18n="settings.perf.advAbHint"></p>
-      </div>
       <p class="small muted" id="hd-load" style="margin:0 0 10px" hidden></p>
 
-        <button class="setting-item setting-item--toggle" id="btn-audio-rebuild" type="button">
-          <span class="setting-main">
-            <span class="setting-label" data-i18n="settings.perf.rebuildBtn">Tonausgabe neu aufbauen</span>
-            <span class="setting-sub" data-i18n="settings.perf.rebuildHint">Hilft bei abgehacktem Ton nach langer Hintergrundwiedergabe. Nur verwenden, wenn gerade nichts läuft.</span>
-          </span>
-          <span class="spinner" id="btn-audio-rebuild-spinner" hidden aria-hidden="true"></span>
-          <span class="setting-chevron" id="btn-audio-rebuild-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
-        </button>
 
       </div>
     </div>
@@ -6304,10 +6445,6 @@ input[type="checkbox"] {
           </span>
           <span class="setting-value" id="storage-text" data-i18n="settings.storage.measuring">wird ermittelt …</span>
         </div>
-        <p class="small muted" id="persist-text" style="margin:0 0 10px"></p>
-        <button class="btn btn--block" id="btn-persist" type="button" hidden data-i18n="settings.storage.persistBtn">
-          Dauerhafte Speicherung anfordern
-        </button>
 
         <button class="setting-item setting-item--toggle setting-row-toggle" type="button"
                 aria-expanded="false" aria-controls="panel-delete">
@@ -6324,10 +6461,10 @@ input[type="checkbox"] {
             <div>
               <button class="btn btn--danger btn--block" id="btn-drop-audio" type="button">
                 <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>
-                <span data-i18n="settings.data.dropAudioBtn">Nur Aufnahmen löschen</span>
+                <span data-i18n="settings.data.dropAudioBtn">Songs vom Handy löschen</span>
               </button>
               <p class="small muted" style="margin:4px 0 0" data-i18n="settings.data.dropAudioDesc">
-                Loops, Notizen, eigene Liedtexte und Setlisten bleiben erhalten und verbinden sich beim nächsten Import neu.
+                Löscht die Aufnahmen und Noten aller Songs. Deine eigenen RECs, Loops, Notizen, Liedtexte und Setlisten bleiben. Importierst du die Songs neu, ist alles wieder verbunden.
               </p>
             </div>
             <div>
@@ -6336,7 +6473,7 @@ input[type="checkbox"] {
                 <span data-i18n="settings.data.wipeBtn">Alles löschen</span>
               </button>
               <p class="small muted" style="margin:4px 0 0" data-i18n="settings.data.wipeDesc">
-                Entfernt zusätzlich Loops, Notizen, eigene Liedtexte und Setlisten.
+                Löscht auch deine RECs, Loops, Notizen, Liedtexte und Setlisten.
               </p>
             </div>
           </div>
@@ -6361,41 +6498,9 @@ input[type="checkbox"] {
           <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
         </button>
 
-        <button class="setting-item setting-item--toggle" id="btn-dropbox-open-settings" type="button">
-          <span class="setting-main">
-            <span class="setting-label" data-i18n="dropbox.openBtn">Dropbox öffnen</span>
-          </span>
-          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
-        </button>
 
-        <button class="setting-item setting-item--toggle" id="btn-dropbox-url" type="button">
-          <span class="setting-main">
-            <span class="setting-label" data-i18n="dropbox.linkLabel">Dropbox-Link</span>
-            <span class="setting-sub" id="dropbox-url-sub" style="overflow-wrap:anywhere"></span>
-            <span class="setting-sub" data-i18n="dropbox.localOnly">Nur auf diesem Gerät gespeichert, nicht in der Sicherung.</span>
-          </span>
-          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
-        </button>
 
-        <button class="setting-item setting-item--toggle" id="btn-dropbox-worker" type="button">
-          <span class="setting-main">
-            <span class="setting-label"><span data-i18n="sync.workerLabel">Abgleich-Server</span> <span class="badge badge--dev" data-i18n="sync.devBadge">In Entwicklung</span></span>
-            <span class="setting-sub" id="dropbox-worker-sub" style="overflow-wrap:anywhere"></span>
-            <span class="setting-sub" data-i18n="sync.workerSub">Für „Mit Dropbox abgleichen“. Die Adresse bekommst du vom Chor.</span>
-          </span>
-          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
-        </button>
 
-        <div class="setting-item" id="dropbox-sync-start-item">
-          <span class="setting-main">
-            <span class="setting-label" data-i18n="sync.startToggle">Beim Start nach neuen Songs sehen</span>
-            <span class="setting-sub" data-i18n="sync.startToggleSub">Meldet nur, was neu ist. Geladen wird erst, wenn du es auswählst.</span>
-          </span>
-          <button class="switch" id="btn-dropbox-sync-start" type="button" role="switch"
-                  aria-checked="false" aria-label="Beim Start nach neuen Songs sehen" data-i18n-aria="sync.startToggle">
-            <span class="switch-knob"></span>
-          </button>
-        </div>
 
         <button class="setting-item setting-item--toggle" id="btn-setup-again" type="button">
           <span class="setting-main">
@@ -6413,16 +6518,14 @@ input[type="checkbox"] {
       </div>
       <div id="bg-help" class="setting-panel" hidden>
         <p class="small muted" style="margin-top:0" data-i18n="settings.screen.bgHelpIntro">
-          Bricht die Wiedergabe ab, sobald du das Handy sperrst, liegt das
-          nicht an dieser App: Android entscheidet, ob eine Web-App im
-          Hintergrund weiterlaufen darf, und das steuern zwei
-          Systemeinstellungen — beide lassen sich nur von Hand ändern, keine
-          Website darf sie selbst setzen.
+          Bricht die Wiedergabe ab, sobald du das Handy sperrst? Das liegt an
+          zwei Einstellungen von Android. Du kannst sie nur selbst ändern, die
+          App darf es nicht.
         </p>
         <ol class="steps small">
           <li data-i18n-html="settings.screen.step1">Android-Einstellungen → <strong>Apps</strong> → deinen Browser
-            öffnen (z. B. <strong>Vanadium</strong> oder
-            <strong>Chrome</strong> — die App, in der du „Zum Startbildschirm
+            öffnen (z. B. <strong>Chrome</strong> oder
+            <strong>Samsung Internet</strong> — die App, in der du „Zum Startbildschirm
             hinzufügen“ verwendet hast).</li>
           <li data-i18n-html="settings.screen.step2"><strong>Akku</strong> → <strong>Nicht eingeschränkt</strong>
             wählen. Sonst beendet Android den Browser im Hintergrund, sobald
@@ -6431,13 +6534,6 @@ input[type="checkbox"] {
             verlangt dafür eine sichtbare Benachrichtigung — ohne sie darf
             keine Web-App im Hintergrund weiterspielen.</li>
         </ol>
-        <p class="small muted" style="margin:10px 0 0" data-i18n-html="settings.screen.grapheneNote">
-          Ohne Google-Play-Dienste — etwa auf GrapheneOS — legt „Zum
-          Startbildschirm hinzufügen“ meist nur eine Verknüpfung an, kein
-          eigenes App-Symbol mit eigenen Berechtigungen. Die beiden
-          Einstellungen betreffen dann den Browser selbst, nicht ein eigenes
-          „BVG“-Symbol.
-        </p>
         <p class="small" id="notif-state" style="margin:14px 0 0"></p>
         <button class="btn btn--block" id="btn-notify-request" type="button" style="margin-top:8px" data-i18n="settings.screen.notifyBtn">
           Benachrichtigungen für diese Seite erlauben
@@ -6447,19 +6543,25 @@ input[type="checkbox"] {
 
     <div class="card">
       <h2><svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7.5" r=".6" fill="currentColor" stroke="none"/></svg><span data-i18n="settings.about.title">Über die App</span></h2>
-      <div class="stack small muted">
-        <div class="row">
-          <span data-i18n="settings.about.version">Version</span>
-          <span><span id="app-version">–</span> · <button type="button" id="btn-force-update" class="link-btn" data-i18n="settings.about.forceUpdate">Aktualisieren</button> · <button type="button" id="btn-rebuild-offline" class="link-btn" data-i18n="settings.about.rebuildOffline">Offline-Kopie neu laden</button></span>
+      <div class="setting-list">
+        <div class="setting-item">
+          <span class="setting-main"><span class="setting-label" data-i18n="settings.about.version">Version</span></span>
+          <span class="small"><span id="app-version">–</span> · <button type="button" id="btn-force-update" class="link-btn" data-i18n="settings.about.forceUpdate">Aktualisieren</button></span>
         </div>
-        <div class="row"><span data-i18n="settings.about.offline">Offline verfügbar</span><span id="offline-state">–</span></div>
-        <p style="margin-left:12px" data-i18n="settings.about.privacy">
-          Die App selbst stellt keine automatischen Netzwerkanfragen und sendet keine
-          Daten — alles bleibt auf diesem Gerät. Nutzt man die optionale Liedsuche
-          (Lupe im Player), gehen Songtitel und ggf. Interpret an den dort gewählten
-          externen Dienst (Tidal, Spotify, Deezer, YouTube oder Google).
-        </p>
-        <p class="small" style="margin-top:18px"><strong data-i18n="settings.about.librariesTitle">Lizenzen / Danke</strong></p>
+        <button class="setting-item setting-item--toggle setting-row-toggle" type="button"
+                aria-expanded="false" aria-controls="panel-privacy">
+          <span class="setting-main"><span class="setting-label" data-i18n="settings.about.privacyTitle">Datenschutz</span></span>
+          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+        <div class="setting-panel small muted" id="panel-privacy" hidden>
+        <p style="margin:0" data-i18n="settings.about.privacy">Deine Songs, Aufnahmen, Notizen und Einstellungen bleiben auf diesem Gerät — die App sendet keine Inhalte. Beim Öffnen fragt der Browser bei GitHub Pages (wo die App liegt) nach einer neuen Version; dabei sieht GitHub wie bei jedem Webseitenaufruf IP-Adresse und Zeitpunkt, aber keine Inhalte. Nur auf deinen Tipp hin: Die Liedsuche („Online suchen“ im Menü des Songs) schickt Songtitel und ggf. Interpret an den gewählten Dienst (Tidal, Spotify, Deezer, YouTube oder Google; bei YouTube und Google zusätzlich das Wort „Musik“), und der Zeitabgleich der Lichtshow fragt die Atomuhr der PTB (uhr.ptb.de) nach der Uhrzeit.</p>
+        </div>
+        <button class="setting-item setting-item--toggle setting-row-toggle" type="button"
+                aria-expanded="false" aria-controls="panel-licenses">
+          <span class="setting-main"><span class="setting-label" data-i18n="settings.about.librariesTitle">Lizenzen / Danke</span></span>
+          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+        <div class="setting-panel small muted" id="panel-licenses" hidden>
         <p class="small" style="margin-top:4px" data-i18n="settings.about.thanksIntro">Die Klänge und einige Bausteine dieser App stammen von anderen – danke! Werk, Urheber, Quelle und Lizenz:</p>
         <ul class="steps small" id="about-licenses" style="list-style: disc; margin:0">
           <li data-i18n-html="settings.about.fluidr3">Bass, Streicher, Gitarre, Chor und Bläser: <strong>FluidR3 GM</strong> von Frank Wen, als Einzeltöne von Benjamin Gleitzman (<a href="https://github.com/gleitz/midi-js-soundfonts" target="_blank" rel="noopener noreferrer">midi-js-soundfonts</a>) — Lizenz <a href="https://creativecommons.org/licenses/by/3.0/" target="_blank" rel="noopener noreferrer">CC BY 3.0</a>; für die App gekürzt und neu kodiert.</li>
@@ -6469,7 +6571,172 @@ input[type="checkbox"] {
           <li data-i18n-html="settings.about.stretch">Verlangsamung im Modus „HD“: <strong>signalsmith-stretch</strong> von Geraint Luff / Signalsmith Audio Ltd. (<a href="https://signalsmith-audio.co.uk/code/stretch/" target="_blank" rel="noopener noreferrer">signalsmith-audio.co.uk</a>) — <a href="https://github.com/bokajsukriz/choirapp/blob/main/LICENSE-signalsmith-stretch.txt" target="_blank" rel="noopener noreferrer">MIT</a>.</li>
           <li data-i18n-html="settings.about.licenses">Alle Lizenztexte, Herkunft und Änderungen: <a href="https://github.com/bokajsukriz/choirapp/blob/main/THIRD-PARTY.md" target="_blank" rel="noopener noreferrer">THIRD-PARTY.md</a> und <a href="https://github.com/bokajsukriz/choirapp/blob/main/samples/LIZENZ.md" target="_blank" rel="noopener noreferrer">samples/LIZENZ.md</a>.</li>
         </ul>
+        </div>
       </div>
+    </div>
+
+    <!-- Selten Gebrauchtes und Technisches an einer Stelle, ganz unten und zugeklappt. -->
+    <div class="card" id="settings-debug-card">
+      <h2><svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.1L3.6 17a2 2 0 0 0 2.9 2.9l5.6-5.7a4 4 0 0 0 5.1-5.4l-2.4 2.4-2.4-.4-.4-2.4z"/></svg><span class="card-title-sub"><span data-i18n="settings.debug.title">Für die Fehlersuche</span><small data-i18n="settings.debug.sub">nur wenn etwas nicht klappt</small></span></h2>
+      <div class="setting-list">
+        <button class="setting-item setting-item--toggle" id="btn-audio-rebuild" type="button">
+          <span class="setting-main">
+            <span class="setting-label" data-i18n="settings.perf.rebuildBtn">Tonausgabe neu aufbauen</span>
+            <span class="setting-sub" data-i18n="settings.perf.rebuildHint">Bei Audioproblemen probieren.</span>
+          </span>
+          <span class="spinner" id="btn-audio-rebuild-spinner" hidden aria-hidden="true"></span>
+          <span class="setting-chevron" id="btn-audio-rebuild-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+        <button class="setting-item setting-item--toggle" id="btn-hd-advanced-toggle" type="button"
+                aria-expanded="false" aria-controls="hd-advanced" hidden>
+          <span class="setting-main">
+            <span class="setting-label" data-i18n="settings.perf.advToggle">Zeitdehner einstellen</span>
+          </span>
+          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+        <div id="hd-advanced" class="setting-panel" hidden>
+        <p class="small muted" style="margin:0 0 4px" data-i18n="settings.perf.advIntro">
+          Wirkt sofort, auch während der Wiedergabe. Zum Ausprobieren gedacht —
+          die Voreinstellungen sind bewusst so gewählt, wie sie sind.
+        </p>
+
+        <p class="small hd-group" data-i18n="settings.perf.advGroupSound">Klang</p>
+
+        <div class="row">
+          <span class="small" style="max-width:70%">
+            <span data-i18n="settings.perf.advFormantComp">Formantkorrektur</span>
+            <span class="muted" id="hd-formant-comp-std" data-i18n="settings.perf.advIsDefaultSuffix"> · ab Werk</span>
+          </span>
+          <button class="switch" id="hd-formant-comp" type="button" role="switch"
+                  aria-checked="false" aria-label="Formantkorrektur"
+                  data-i18n-aria="settings.perf.advFormantComp">
+            <span class="switch-knob"></span>
+          </button>
+        </div>
+        <p class="small muted" style="margin:6px 0 0" data-i18n="settings.perf.advFormantCompHint">
+          Sollte hier aus bleiben: das Resampling zieht Tonhöhe und Formanten
+          gemeinsam nach unten, das Hochschieben holt beide gemeinsam zurück.
+          Eingeschaltet klingt es dunkler, nicht besser.
+        </p>
+
+        <label class="small hd-field">
+          <span><span data-i18n="settings.perf.advFormantSemi">Formanten verschieben</span><output id="hd-formant-semi-out">0</output></span>
+          <input type="range" id="hd-formant-semi" min="-12" max="12" step="0.5" value="0">
+        </label>
+
+        <label class="small hd-field">
+          <span><span data-i18n="settings.perf.advFormantBase">Formant-Grundton</span><output id="hd-formant-base-out">automatisch</output></span>
+          <input type="range" id="hd-formant-base" min="0" max="500" step="10" value="0">
+        </label>
+
+        <label class="small hd-field">
+          <span><span data-i18n="settings.perf.advTonality">Grenze für Tonhaftigkeit</span><output id="hd-tonality-out">8000 Hz</output></span>
+          <input type="range" id="hd-tonality" min="1000" max="20000" step="500" value="8000">
+        </label>
+
+        <p class="small hd-group" data-i18n="settings.perf.advGroupCost">Rechenaufwand</p>
+
+        <p class="small muted" style="margin:0"><span id="hd-preset-std" data-i18n="settings.perf.advPresetIsDefault">Preset steht auf Voreinstellung</span></p>
+        <div class="preset-row" id="hd-preset" role="group" aria-label="Rechenaufwand" data-i18n-aria="settings.perf.advPresetAria" style="margin-top:6px">
+          <button class="preset" type="button" data-preset="default" aria-pressed="true" data-i18n="settings.perf.advPresetDefault">Standard</button>
+          <button class="preset" type="button" data-preset="cheaper" data-i18n="settings.perf.advPresetCheap">Sparsam</button>
+        </div>
+
+        <label class="small hd-field">
+          <span><span data-i18n="settings.perf.advBlock">Blocklänge</span><output id="hd-block-out">nach Voreinstellung</output></span>
+          <input type="range" id="hd-block" min="0" max="250" step="10" value="0">
+        </label>
+
+        <label class="small hd-field">
+          <span><span data-i18n="settings.perf.advInterval">Schrittweite</span><output id="hd-interval-out">automatisch</output></span>
+          <input type="range" id="hd-interval" min="0" max="120" step="5" value="0">
+        </label>
+
+        <div class="row" style="margin-top:14px">
+          <span class="small" style="max-width:70%">
+            <span data-i18n="settings.perf.advSplit">Rechnung über die Quanten verteilen</span>
+            <span class="muted" id="hd-split-std" data-i18n="settings.perf.advIsDefaultSuffix"> · ab Werk</span>
+          </span>
+          <button class="switch" id="hd-split" type="button" role="switch"
+                  aria-checked="false" aria-label="Rechnung verteilen"
+                  data-i18n-aria="settings.perf.advSplit">
+            <span class="switch-knob"></span>
+          </button>
+        </div>
+        <p class="small muted" style="margin:6px 0 0" id="hd-split-inactive" hidden data-i18n="settings.perf.advSplitInactive">
+          Wirkungslos, solange ein Preset gewählt ist: die Bibliothek bestimmt
+          dort Blocklänge und Schrittweite selbst. Eine eigene Blocklänge
+          einstellen, dann greift der Schalter.
+        </p>
+        <p class="small muted" style="margin:6px 0 0" data-i18n="settings.perf.advSplitHint">
+          Verteilt die Arbeit eines Analyseblocks über mehrere Render-Quanten.
+          Kostet gemessen keine Rechenzeit, nur ein Viertel mehr Latenz —
+          deshalb ab Werk an. Ausschalten macht die Wiedergabe direkter, aber
+          stoßweiser.
+        </p>
+        <p class="small muted" style="margin:6px 0 0" data-i18n="settings.perf.advCostHint">Wirklich sparsamer wird es nur über die Schrittweite oder das Preset „Sparsam“: eine größere Schrittweite heißt weniger Analyseblöcke je Sekunde. Die Blocklänge dagegen ändert am Rechenaufwand fast nichts, sie bestimmt Frequenzauflösung und Latenz.</p>
+
+        <p class="small muted" id="hd-semitones" style="margin:14px 0 0"></p>
+        <p class="small muted" id="hd-latency" style="margin:4px 0 0"></p>
+
+        <div style="display:flex; gap:8px; margin-top:12px">
+          <button class="btn" id="btn-hd-ab" type="button" style="flex:1"
+                  aria-pressed="false" data-i18n="settings.perf.advAb"
+                  data-i18n-aria="settings.perf.advAbAria" aria-label="Standard und eigene Einstellungen vergleichen">
+            A/B
+          </button>
+          <button class="btn" id="btn-hd-reset" type="button" style="flex:1" data-i18n="settings.perf.advReset">
+            Zurücksetzen
+          </button>
+          <button class="btn" id="btn-hd-copy" type="button" style="flex:1" data-i18n="settings.perf.advCopy">
+            Kopieren
+          </button>
+        </div>
+        <p class="small muted" id="hd-ab-hint" style="margin:6px 0 0" hidden data-i18n="settings.perf.advAbHint"></p>
+      </div>
+        <button class="setting-item setting-item--toggle" id="btn-dropbox-open-settings" type="button">
+          <span class="setting-main">
+            <span class="setting-label" data-i18n="dropbox.openBtn">Dropbox öffnen</span>
+          </span>
+          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+        <button class="setting-item setting-item--toggle" id="btn-dropbox-url" type="button">
+          <span class="setting-main">
+            <span class="setting-label" data-i18n="dropbox.linkLabel">Dropbox-Link</span>
+            <span class="setting-sub" id="dropbox-url-sub" style="overflow-wrap:anywhere"></span>
+            <span class="setting-sub" data-i18n="dropbox.localOnly">Nur auf diesem Gerät gespeichert, nicht in der Sicherung.</span>
+          </span>
+          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+        <button class="setting-item setting-item--toggle" id="btn-dropbox-worker" type="button">
+          <span class="setting-main">
+            <span class="setting-label"><span data-i18n="sync.workerLabel">Abgleich-Server</span> <span class="badge badge--dev" data-i18n="sync.devBadge">In Entwicklung</span></span>
+            <span class="setting-sub" id="dropbox-worker-sub" style="overflow-wrap:anywhere"></span>
+            <span class="setting-sub" data-i18n="sync.workerSub">Für „Mit Dropbox abgleichen“. Die Adresse bekommst du vom Chor.</span>
+          </span>
+          <span class="setting-chevron" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>
+        </button>
+        <div class="setting-item" id="dropbox-sync-start-item">
+          <span class="setting-main">
+            <span class="setting-label" data-i18n="sync.startToggle">Beim Start nach neuen Songs sehen</span>
+            <span class="setting-sub" data-i18n="sync.startToggleSub">Meldet nur, was neu ist. Geladen wird erst, wenn du es auswählst.</span>
+          </span>
+          <button class="switch" id="btn-dropbox-sync-start" type="button" role="switch"
+                  aria-checked="false" aria-label="Beim Start nach neuen Songs sehen" data-i18n-aria="sync.startToggle">
+            <span class="switch-knob"></span>
+          </button>
+        </div>
+        <div class="setting-item">
+          <span class="setting-main">
+            <span class="setting-label" data-i18n="settings.about.offline">Offline verfügbar</span>
+          </span>
+          <span class="small"><span id="offline-state">–</span> · <button type="button" id="btn-rebuild-offline" class="link-btn" data-i18n="settings.about.rebuildOffline">Offline-Kopie neu laden</button></span>
+        </div>
+      </div>
+        <p class="small muted" id="persist-text" style="margin:14px 0 10px"></p>
+        <button class="btn btn--block" id="btn-persist" type="button" hidden data-i18n="settings.storage.persistBtn">
+          Dauerhafte Speicherung anfordern
+        </button>
 
       <p class="section-title" data-i18n="settings.about.errorLogTitle">Fehlerprotokoll</p>
       <p class="small muted" id="error-log-hint" style="margin-top:0" data-i18n="settings.about.errorLogHint">
@@ -6579,6 +6846,13 @@ input[type="checkbox"] {
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" class="mini-icon-pause" style="display:none"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>
   </button>
 </div>
+
+<!-- Aufnahme im Player läuft weiter, während man woanders ist (siehe updateRecBar). -->
+<button class="rec-bar" id="rec-bar" type="button" hidden>
+  <span class="rec-bar-dot" aria-hidden="true"></span>
+  <strong id="rec-bar-text"></strong>
+  <span class="rec-bar-go" data-i18n="rec.barOpen">Zur Aufnahme</span>
+</button>
 
 <nav class="app-nav" id="nav" aria-label="Hauptnavigation" data-i18n-aria="nav.mainAria">
   <button class="nav-btn" type="button" data-view="songs" aria-current="page">

@@ -12,7 +12,7 @@
 // weiter unten erhöhen — nicht nur bei index.html/sw.js/manifest.json (siehe
 // die ausführlichere Failsafe-Regel in CLAUDE.md). Daraus leitet sich der
 // Cache-Name ab; ein neuer Name = frischer Shell-Cache.
-const SW_VERSION = 'v594';
+const SW_VERSION = 'v606';
 const CACHE_NAME = `chor-app-shell-${SW_VERSION}`;
 // Samples (echte Instrumente in „Einsatz finden“, Klavier für Übungen und
 // piano.html, ./samples/*.mp3): eigener
@@ -20,6 +20,13 @@ const CACHE_NAME = `chor-app-shell-${SW_VERSION}`;
 // gebunden — sonst lüde jedes App-Update ≈ 2,9 MB neu. Ändern sich die
 // Dateien in samples/, diese Nummer erhöhen (activate räumt den alten weg).
 const SAMPLES_CACHE = 'chor-samples-v6'; // v6: ride-bell entfernt, v5: Chor 3,1 s (Loop), v4: + Chor/Bass/Gitarre tiefer, ride/tamb/shaker; v3: Klavier = Salamander Grand Piano (samples/salamander/)
+// Notausschalter: Fassungen, die im Umlauf sind und nicht starten. Normal leer.
+// Stünde hier z. B. ['v600'], übernähme eine neue Fassung bei allen, die noch
+// auf v600 sind, sofort und lüde offene Seiten neu — ohne Tipp auf
+// „Aktualisieren". Nur im Notfall füllen: das bricht dort auch eine laufende
+// Aufnahme ab. Wer eine andere Fassung hat, merkt davon nichts.
+const RECALL = [];
+let recalled = false;
 const SAMPLES_PATH = new URL('./samples/', self.location.href).pathname;
 
 // Alle Pfade relativ, weil die App unter einem Unterpfad liegt
@@ -31,8 +38,10 @@ const SAMPLES_PATH = new URL('./samples/', self.location.href).pathname;
 // erfolgreiche Installation, und activate() löschte danach den alten,
 // vollständigen Cache). Fehlt eine davon, darf dieser Cache weder als fertig
 // gelten noch einen älteren, funktionierenden Stand ersetzen.
+//
+// './' steht absichtlich nicht hier: Seitenaufrufe beantwortet der
+// fetch-Handler immer mit ./index.html, der Eintrag lüde sie nur doppelt.
 const SHELL_REQUIRED = [
-  './',
   './index.html',
   './app.js',
   './lightshow.js',
@@ -59,6 +68,7 @@ const SHELL_REQUIRED = [
 // ohne sie fällt Serious offline auf die System-Schrift zurück.
 const SHELL_OPTIONAL = [
   './boot-guard.js',
+  './theme-start.css', // app.js legt hier ggf. eine angepasste Fassung ab (syncThemeStart)
   './lame.min.js',
   './harmony.js',
   './piano-samples.js',
@@ -104,7 +114,12 @@ self.addEventListener('install', (event) => {
         await caches.delete(CACHE_NAME);
         throw new Error(`Pflichtdateien fehlen im Shell-Cache: ${missing.map((r) => r.path).join(', ')}`);
       }
-      // Kein automatisches skipWaiting: Der Nutzer entscheidet über den
+      const older = (await caches.keys()).filter((n) => n.startsWith('chor-app-shell-') && n !== CACHE_NAME);
+      if (older.some((n) => RECALL.includes(n.slice('chor-app-shell-'.length)))) {
+        recalled = true;
+        await self.skipWaiting();
+      }
+      // Sonst kein automatisches skipWaiting: Der Nutzer entscheidet über den
       // Banner „Neue Version verfügbar", damit kein Neuladen mitten im
       // Abspielen oder Importieren passiert.
     })()
@@ -132,6 +147,9 @@ self.addEventListener('activate', (event) => {
           .map((n) => caches.delete(n))
       );
       await self.clients.claim();
+      if (recalled) {
+        for (const client of await self.clients.matchAll({ type: 'window' })) client.navigate(client.url).catch(() => {});
+      }
     })()
   );
 });

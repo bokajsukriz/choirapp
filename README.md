@@ -3,7 +3,7 @@
 Installierbare, rein lokale Progressive-Web-App zum Üben mit den
 Übe-Aufnahmen des Chores BVG. Kein Backend, kein Konto, keine Telemetrie —
 Inhalte (Songs, Aufnahmen, Notizen, Einstellungen) verlassen nie das Gerät.
-Nutzt man die optionale Liedsuche (Lupe im Player), gehen Songtitel und ggf.
+Nutzt man die optionale Liedsuche („Online suchen“ im Menü des Songs), gehen Songtitel und ggf.
 Interpret an den gewählten externen Dienst — siehe
 [Externe Liedsuche](#externe-liedsuche); dasselbe gilt für den optionalen
 Liedtext-Abruf bei LRCLIB im Lyrics-Reiter. Der Internetzeit-Abgleich der
@@ -78,7 +78,9 @@ befüllt).
 - **Dateien im Ordner:** jede Sicherung ist eine neue Datei
   `chor-app-sicherung-JJJJ-MM-TT-hhmmss.json`; erst wenn sie vollständig
   geschrieben und ihre Größe geprüft ist, räumt `autoBackupRotation()` ältere
-  ab. Es bleiben der neueste Stand und der neueste von einem früheren Tag.
+  ab. Es bleiben der neueste Stand, der neueste von einem früheren Tag und je
+  einer aus einer früheren Woche und einem früheren Monat (über 300 MB nur die
+  ersten beiden), dazu 60 Tage lang der neueste mit mehr RECs als jetzt.
   Gelöscht werden nur Dateien, die diese Installation selbst geschrieben hat
   (`settings.autoBackupFiles`) — so überschreibt nach einem Datenverlust
   keine fast leere neue Sicherung die alte. Leere eigene Dateien (abgebrochener
@@ -100,6 +102,18 @@ befüllt).
   abgeschlossen — neu installiert oder alle Daten weg), fragt
   `startFirstRun()` vor der Ersteinrichtung „Sicherung wiederherstellen“ oder
   „Neu starten“. Eingespielt wird immer zusammenführend (`restoreBackup()`).
+- **Zusammenführen** heißt: Fehlendes kommt dazu, nichts wird ersetzt. Erst
+  Texte, Loops, Setlisten und Einstellungen, dann eigene PDFs und RECs, zuletzt
+  die Songdateien — wird der Speicher voll, fehlt nur neu Importierbares.
+  Doppelt ist ein REC mit gleichem Aufnahmezeitpunkt und gleicher Größe, ein
+  Loop an gleicher Stelle, eine Setliste mit gleichem Namen und gleichen
+  Liedern (sonst „Name (2)“). Einem Song mit Audio werden fehlende Stimmen und
+  Noten ergänzt. Einstellungen gelten auf einem benutzten Gerät nur, wo noch
+  die Voreinstellung steht.
+- **Beschädigtes** kostet nur den einen Eintrag und wird in der Meldung
+  gezählt. Lässt sich beim Sichern eine Datei nicht lesen, entsteht die
+  Sicherung ohne sie und nennt ihren Namen. Eine abgeschnittene Datei wird
+  eingespielt, soweit sie lesbar ist (`repairTruncatedJson()`).
 - **Von Hand sichern** (Einstellungen → Sicherung erstellen, dort wo die
   automatische nicht geht: iOS, Firefox): fester Dateiname
   `chor-app-sicherung.json`, damit wiederholtes Sichern in denselben Ordner
@@ -111,11 +125,11 @@ befüllt).
 
 ## Externe Liedsuche
 
-Die Lupe im Player öffnet eine Suche nach dem aktuellen Song bei einem
-selbst gewählten externen Dienst (Tidal, Spotify, Deezer, YouTube oder
+„Online suchen“ im Menü des Songs (Knopf oben rechts im Player) öffnet eine
+Suche nach dem aktuellen Song bei einem selbst gewählten externen Dienst (Tidal, Spotify, Deezer, YouTube oder
 Google, einstellbar in den Einstellungen). Dabei gehen Songtitel und, falls
 hinterlegt, der Interpret als Suchanfrage an den gewählten Dienst — sonst
-nichts. Das passiert ausschließlich bei aktivem Antippen der Lupe, nie
+nichts. Das passiert ausschließlich bei aktivem Antippen, nie
 automatisch im Hintergrund. Vor der allerersten Nutzung weist die App
 einmalig aktiv darauf hin (kein sich selbst wegklickender Hinweis, sondern
 ein Dialog mit echter Wahl).
@@ -124,7 +138,7 @@ Im Lyrics-Reiter öffnet die Lupe in der Leiste (`#btn-lyrics-search`) ein
 Menü mit zwei Wegen:
 
 - **„Bei Google suchen“** öffnet Google mit „<Interpret> <Titel> lyrics“ —
-  immer Google, unabhängig vom Standarddienst der Lupe im Player-Kopf. Vor dem
+  immer Google, unabhängig vom Standarddienst der Liedsuche im Player. Vor dem
   ersten Mal einmaliger Hinweis (`settings.lyricsSearchNoticeShown`).
 - **„Liedtext von LRCLIB laden“** fragt die freie Liedtext-Datenbank
   [LRCLIB](https://lrclib.net) direkt aus dem Browser ab
@@ -375,8 +389,11 @@ Gerät).
 - `app.js` — die gesamte Logik und die Selbsttests, als ES-Modul geladen;
   bewusst weiterhin eine einzige Datei ohne Bundler.
 - `boot-guard.js` — zeigt eine Fehlermeldung, falls `app.js` nicht lädt
-  (Netzwerkfehler, korrupter Cache) — sonst bliebe nur die leere, aber
-  vollständige Oberfläche stehen.
+  oder der Start scheitert — sonst bliebe nur die leere, aber vollständige
+  Oberfläche stehen. Sucht dann selbst nach einer neuen Fassung, übernimmt sie
+  und lädt einmal neu.
+- `theme-start.css` — dunkel oder hell beim allerersten Bild (siehe „Dunkles
+  Design“).
 - `sw.js` — Service Worker (App-Shell-Cache, Offline-Betrieb).
 - `fonts/bricolage-grotesque-latin.woff2` — Schrift „Bricolage Grotesque“
   (OFL 1.1, siehe `THIRD-PARTY.md`) für das Design „Serious Cartoonist“;
@@ -563,6 +580,9 @@ Gerät).
   selbst, nicht auf der Tools-Seite). Ablage
   `licks` (`window.parent.chorToolStorage`), Fortschrittsbereich `licks`.
   Prüfung: `licks.selfCheck()` in der Konsole des iframes.
+- Piano, Metronom und Tuner folgen der App-Sprache (`?lang=en|pl`, gesetzt in
+  `openToolFrame()`); die Texte stehen je Seite in einer Tabelle `TEXTS`. Alle
+  anderen Tool-Seiten sind deutsch.
 - `metronom.html` — Metronom (Betonung je Schlag; Taktart, Unterteilung und
   Klang als Dropdowns in einer Zeile — der Klang umfasst die Drumloops der
   Taktart, `LOOPS`, mit echten Schlagzeug-Samples aus `samples/drums/`, Fill
@@ -731,6 +751,30 @@ nach einer neuen Aufnahme „Danach verwenden als“ Pad · im Groove · nur spe
   „Sample fehlt auf diesem Gerät“. „Alle Daten löschen“ (`DB.wipe`) leert beide
   Stores und nimmt die Samples mit.
 
+## Wenn ein Update kaputt ist
+
+1. Korrigieren (oder den letzten guten Stand zurückholen), `SW_VERSION`
+   **erhöhen** — nie auf eine alte Nummer zurück — und veröffentlichen.
+2. Startet die App bei jemandem nicht, übernimmt `boot-guard.js` die neue
+   Fassung beim nächsten Öffnen mit Internet von selbst. Die Daten in IndexedDB
+   bleiben dabei unberührt.
+3. Startet die App, ist aber sonst unbrauchbar, erscheint wie immer „Neue
+   Version verfügbar“. Muss sie ohne Zutun ersetzt werden, die kaputte Fassung
+   in `RECALL` in `sw.js` eintragen: Wer genau die hat, bekommt die neue sofort.
+
+## Automatische Prüfung
+
+Jeder Pull Request läuft durch `.github/workflows/pruefung.yml` (nichts davon
+gehört zur ausgelieferten App). Dieselben Schritte lokal, mit Node und
+Playwright:
+
+- `node werkzeug/version.mjs origin/main` — wurde eine Datei der App-Shell
+  geändert, ohne `SW_VERSION` zu erhöhen?
+- `node werkzeug/pruefen.mjs` — startet die App, wertet alle Selbsttests aus,
+  startet sie offline neu und öffnet die Tool-Seiten.
+- `node werkzeug/sicherung-test.mjs` — Sicherung hin und zurück mit erfundenen
+  Daten, auch beschädigt und abgeschnitten.
+
 ## Selbsttests
 
 `runSelfTests()` (synchron) und `runAsyncSelfTests()` (asynchron, prüft die
@@ -768,6 +812,9 @@ lassen sich nur manuell im Browser prüfen.
 
 ## Mitsingen und aufnehmen zugleich
 
+Der Knopf „Mitsingen“ im REC-Reiter startet Song und Aufnahme zusammen
+(`startSingAlong()`); beide enden mit dem Song oder mit „Stopp“.
+
 REC (im Player unter „Loops") und die Wiedergabe laufen unabhängig
 nebeneinander: Der Song kann weiterlaufen, während man sich dazu aufnimmt.
 Wie gut das klingt, entscheidet allerdings das Betriebssystem, nicht die App.
@@ -800,6 +847,23 @@ Drei Punkte dazu:
   Aufnahme und legt es zum Anker (`anchor.lat`); den Rest stellt der
   Versatz-Regler nach Gehör ein. Er gilt geräteweit, weil die Latenz am
   Gerät und am Kopfhörer hängt, nicht am Lied.
+
+## Aufnahme und Zwischenspeicher
+
+Eine laufende Aufnahme landet alle 5 s stückweise in der Datenbank
+(`recDraft`, `recDraftChunk`, `createRecDraft()`). Beendet das System die App,
+bietet der nächste Start den REC an (`offerRecDrafts()`: anhören und speichern,
+verwerfen, später). Gelöscht wird der Zwischenspeicher erst mit dem Speichern
+oder Verwerfen; in die Sicherung kommt er nicht. Eine Sperre je Aufnahme
+verhindert, dass ein zweiter Tab sie als „gefunden“ anbietet.
+
+Meldet der Browser einen Fehler oder fällt das Mikrofon weg, bleibt das bis
+dahin Aufgenommene als Take stehen (`interruptRecording()`). Liefert das
+Mikrofon länger als 1 s nichts, erscheint ein Hinweis.
+
+Ein Update wird nicht übernommen, solange eine Aufnahme, ein Import, eine
+Wiederherstellung oder der Notizen-Editor offen ist (`reloadWouldLose()`); der
+Hinweis kommt danach wieder.
 
 ## Aufnahmen importieren
 
@@ -997,17 +1061,58 @@ Akzent-Variablen (`--accent`, `--accent-foreground`, `--accent-ink`,
 Serious-Regeln stehen gesammelt am Ende des `<style>`-Blocks in `index.html`
 und beginnen mit `:root[data-design="serious"]`; Konfetti ändert sich dadurch
 nicht. Nur für Serious gedachtes Markup (Titel über der Suche, Beschriftung am
-Import-Knopf, Mini-Player, Chevron im Lyrics-Fuß) ist in Konfetti per CSS
+Import-Knopf, Mini-Player) ist in Konfetti per CSS
 ausgeblendet. Die Setlisten-Zeile hängt `applyDesign()` bei Serious in den
 farbigen Player-Kopf um; `--sc-voice` (Farbe der gewählten Stimme) setzt
 `updateSeriousVoiceColor()`.
+
+### Dunkles Design
+
+Beide Designs haben eine dunkle Fassung. Sie folgt der Handy-Einstellung
+(`prefers-color-scheme`), auch im laufenden Betrieb; der Schalter „Dunkles
+Design“ (`darkWithPhone`) stellt auf „immer hell“. Steht das Handy zum ersten
+Mal auf Dunkel, fragt die App einmal nach (`darkModeAsked`), aber nicht während
+Einrichtung, Aufnahme, Import oder über einem anderen Dialog. Die Entscheidung
+trifft `themeDecision()`.
+
+`applyDesign()` setzt `data-theme` am `<html>`. Die dunklen Farben stehen
+gesammelt am Ende des `<style>`-Blocks in `index.html`, für die Tool-Seiten am
+Ende von `ueben.css` und für das Groove Lab am Ende seines Stil-Blocks. Neue
+Regeln brauchen dort nichts, solange sie die Farbvariablen nutzen. Notenblätter,
+Druck, Textanzeige für andere und Lichtshow bleiben, wie sie sind.
+
+IndexedDB ist beim ersten Bild noch nicht gelesen. Damit trotzdem nichts
+aufblitzt, richtet sich `theme-start.css` zuerst nach dem Handy, und
+`boot-guard.js` setzt danach `data-theme`. Bei „immer hell“ legt
+`syncThemeStart()` im Shell-Cache eine Fassung dieser Datei ab, die nie auf
+Dunkel schaltet.
+
+## Bedienung: Meldungen, Zurück, Leisten
+
+- **Meldungen** (`banner()`): Fehler bleiben oben stehen, bis man sie schließt.
+  Kurze Bestätigungen erscheinen unten in `#toasts` und verschwinden nach 3 s,
+  mit Knopf („Rückgängig“) nach 8 s. `placeToasts()` hält sie über Leisten und
+  Plus-Knopf.
+- **Zurück-Taste:** Ein offenes Fenster oder Menü schließt zuerst
+  (`watchBackKey()`, `CloseWatcher`; ohne diese Schnittstelle fängt der
+  `popstate`-Handler den Schritt ab). Was „zurück“ in einem Fenster heißt, sagt
+  `openModal(…, { onBack })`.
+- **Setliste:** Änderungen werden beim Verlassen gespeichert
+  (`saveDraftOnLeave()`), die Meldung bietet „Rückgängig“ an.
+- **Laufende Aufnahme:** Außerhalb der Aufnahme-Ansicht zeigt `#rec-bar` die
+  Dauer und führt zurück (`updateRecBar()`).
+- **Bedienleiste im Player:** Ein Pfeil klappt sie auf eine Zeile ein und auf.
+  Auf niedrigen Bildschirmen ist sie von selbst eingeklappt, bei „Serious“ im
+  Lyrics-Reiter immer (`updateFooterCompact()`).
+- **Menü des Songs:** online suchen, umbenennen, exportieren, löschen
+  (`openSongMenu()`).
 
 ## Wichtige Regel für Änderungen
 
 Bei jeder Änderung an einer der in `SHELL_REQUIRED`/`SHELL_OPTIONAL` in
 `sw.js` gelisteten Dateien — aktuell `index.html`, `app.js`, `lightshow.js`,
 `strings.js`, `zip-reader.js`, `groove-lab.js`, `signalsmith-stretch.js`,
-`boot-guard.js`, `lame.min.js`, `manifest.json`, den Icons, den Tool-Seiten (`uebe-lab.html`, `einsingen.html`,
+`boot-guard.js`, `theme-start.css`, `lame.min.js`, `manifest.json`, den Icons, den Tool-Seiten (`uebe-lab.html`, `einsingen.html`,
 `piano.html`, `licks.html`, `metronom.html`) und `sw.js`
 selbst — muss `SW_VERSION` in `sw.js` erhöht werden. Ohne das bekommt
 niemand das Update, weil der Shell-Cache unter dem alten Namen bestehen
@@ -1060,7 +1165,6 @@ Verfügung) — offen, bis das nachgeholt ist.
 - **Keine vollständige Modularisierung.** `app.js` ist weiterhin eine
   einzelne Datei ohne Bundler oder `package.json` — nur aus `index.html`
   ausgelagert, damit die CSP oben überhaupt möglich wurde.
-- **Keine CI.** Kein automatisierter Headless-Browser-Testlauf.
 
 ## Third-Party
 

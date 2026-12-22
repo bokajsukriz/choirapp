@@ -9,6 +9,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
 <title>Ausbildung</title>
+<!-- Dunkel oder hell wie die App, schon vor dem ersten Bild (Farben: Ende von ueben.css). -->
+<script>try { document.documentElement.dataset.theme = window.parent.document.documentElement.dataset.theme || 'light'; } catch { /* eigenständig geöffnet */ }</script>
 <!-- In der App eingebettet: nichts zeigen, bis der gespeicherte Stand geladen
      und die Ansicht gewählt ist (unbooted() hebt es auf). Schon hier im Kopf,
      sonst malt der Browser beim Nachladen von harmony.js/piano-samples.js
@@ -1397,6 +1399,81 @@
 (function () {
   'use strict';
 
+  /* ------------------------------------------------------------------------
+     SPRACHE: die der App (?lang=…, siehe openToolFrame in app.js), ohne
+     Angabe Deutsch. Schlüssel ist der deutsche Text, Werte [Englisch, Polnisch].
+     ------------------------------------------------------------------------ */
+  // Übersetzt ist nur der Tuner (?mode=tuner); alle Übungen bleiben deutsch.
+  const LANG = (() => {
+    const q = new URLSearchParams(location.search);
+    return q.get('mode') === 'tuner' && ['en', 'pl'].find((l) => l === q.get('lang')) || 'de';
+  })();
+  const TEXTS = {
+    'Zurück': ['Back', 'Wstecz'],
+    'Tools': ['Tools', 'Narzędzia'],
+    'Singen': ['Singing', 'Śpiew'],
+    'Tuner und Tonumfang': ['Tuner and vocal range', 'Stroik i skala głosu'],
+    'Tonhöhen-Verlauf der letzten Sekunden': ['Pitch over the last few seconds', 'Wysokość dźwięku z ostatnich sekund'],
+    'Zielton wählen': ['Choose a target note', 'Wybierz dźwięk docelowy'],
+    'Kammerton a′': ['Concert pitch A4', 'Kamerton a′'],
+    'Kammerton in Hertz': ['Concert pitch in hertz', 'Kamerton w hercach'],
+    'Mein Tonumfang': ['My vocal range', 'Moja skala głosu'],
+    'Zurücksetzen': ['Reset', 'Zresetuj'],
+    'Tiefster Ton': ['Lowest note', 'Najniższy dźwięk'],
+    'Höchster Ton': ['Highest note', 'Najwyższy dźwięk'],
+    'Min. 1 Sek. halten. Einsingen bleibt zwei Halbtöne innerhalb dieser Grenze.': ['Hold for at least 1 second. Warm-ups stay two semitones inside these limits.', 'Przytrzymaj co najmniej 1 sekundę. Rozśpiewka zostaje dwa półtony wewnątrz tych granic.'],
+    'Deine Lage im Chor': ['Where you fit in the choir', 'Twoje miejsce w chórze'],
+    'Das Mikrofon wird nur live ausgewertet, nichts wird aufgenommen, gespeichert oder gesendet.': ['The microphone is only analysed live; nothing is recorded, saved or sent.', 'Dźwięk z mikrofonu jest analizowany tylko na żywo; nic nie jest nagrywane, zapisywane ani wysyłane.'],
+    'Das Mikrofon ist hier nicht verfügbar. Öffne die App in einem aktuellen Chrome oder Safari.': ['The microphone is not available here. Open the app in a current version of Chrome or Safari.', 'Mikrofon jest tu niedostępny. Otwórz aplikację w aktualnym Chrome lub Safari.'],
+    'Das Mikro des Kopfhörers wird benutzt – andere Apps klingen solange dumpfer.': ['The headphone microphone is in use – other apps sound duller meanwhile.', 'Używany jest mikrofon słuchawek – inne aplikacje brzmią w tym czasie gorzej.'],
+    'Der Zugriff aufs Mikrofon wurde nicht erlaubt. Erlaube ihn in den Einstellungen des Browsers und versuche es noch einmal.': ['Microphone access was not allowed. Allow it in the browser settings and try again.', 'Brak zgody na użycie mikrofonu. Zezwól na niego w ustawieniach przeglądarki i spróbuj ponownie.'],
+    'Es wurde kein Mikrofon gefunden.': ['No microphone was found.', 'Nie znaleziono mikrofonu.'],
+    'Das Mikrofon ließ sich nicht starten. Schließe andere Apps, die es benutzen, und versuche es noch einmal.': ['The microphone could not be started. Close other apps that use it and try again.', 'Nie udało się uruchomić mikrofonu. Zamknij inne aplikacje, które go używają, i spróbuj ponownie.'],
+    'Singe einen Ton …': ['Sing a note …', 'Zaśpiewaj dźwięk …'],
+    'Zu tief — {note} liegt höher': ['Too low — {note} is higher', 'Za nisko — {note} jest wyżej'],
+    'Zu hoch — {note} liegt tiefer': ['Too high — {note} is lower', 'Za wysoko — {note} jest niżej'],
+    'Sauber!': ['In tune!', 'Czysto!'],
+    'etwas zu tief': ['a little too low', 'trochę za nisko'],
+    'etwas zu hoch': ['a little too high', 'trochę za wysoko'],
+    'Cent': ['cents', 'centów'],
+    'Sopran': ['Soprano', 'Sopran'],
+    'Alt': ['Alto', 'Alt'],
+    'Tenor': ['Tenor', 'Tenor'],
+    'Bass': ['Bass', 'Bas'],
+    'Dein Umfang {low} bis {high}': ['Your range {low} to {high}', 'Twoja skala od {low} do {high}'],
+    'Prozent': ['per cent', 'procent'],
+    'Die vier Stimmlagen; dein Umfang ist noch nicht gemessen': ['The four voice types; your range has not been measured yet', 'Cztery głosy; twoja skala nie została jeszcze zmierzona'],
+    'passt': ['fits', 'pasuje'],
+    'Dein Umfang': ['Your range', 'Twoja skala'],
+    'Sing einen tiefen und einen hohen Ton, um dich einzuordnen.': ['Sing a low and a high note to see where you fit.', 'Zaśpiewaj niski i wysoki dźwięk, aby zobaczyć swoje miejsce.'],
+    'Fürs Einsingen zählt er ab {n} Halbtönen Spanne.': ['For warm-ups it counts from a span of {n} semitones.', 'Do rozśpiewki liczy się od rozpiętości {n} półtonów.'],
+    'Gespeichert: {low} – {high}. Gilt in allen Übe-Tools.': ['Saved: {low} – {high}. Applies in all practice tools.', 'Zapisano: {low} – {high}. Obowiązuje we wszystkich narzędziach do ćwiczeń.'],
+    'Konnte nicht gespeichert werden.': ['Could not be saved. Sing the notes again.', 'Nie udało się zapisać. Zaśpiewaj dźwięki jeszcze raz.'],
+    'Zurückgesetzt – das Einsingen nimmt wieder den Standardumfang deiner Stimme.': ['Reset – warm-ups use the standard range of your voice again.', 'Zresetowano – rozśpiewka znów używa standardowej skali twojego głosu.'],
+    'Konnte nicht zurückgesetzt werden.': ['Could not be reset. Try again.', 'Nie udało się zresetować. Spróbuj ponownie.'],
+    'Ziel': ['Target', 'Cel'],
+    'Zielton': ['Target note', 'Dźwięk docelowy'],
+    'gewählt – nochmal antippen: frei stimmen': ['selected – tap again to tune freely', 'wybrany – dotknij ponownie, aby stroić dowolnie'],
+    'Mikrofon aus': ['Microphone off', 'Mikrofon wyłączony'],
+    'Mikrofon hört nichts': ['Microphone hears nothing', 'Mikrofon nic nie słyszy'],
+    'Mikrofon hört dich': ['Microphone hears you', 'Mikrofon cię słyszy'],
+    'Mikrofon zu laut': ['Microphone too loud', 'Mikrofon: za głośno'],
+    'ausschalten': ['turn off', 'wyłącz'],
+    'einschalten': ['turn on', 'włącz'],
+  };
+  const tr = (de) => (LANG === 'de' ? de : TEXTS[de]?.[LANG === 'en' ? 0 : 1] ?? de);
+  if (LANG !== 'de') {
+    document.documentElement.lang = LANG;
+    document.title = tr(document.title);
+    const root = document.querySelector('[data-exview="voice"]');
+    const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const text = walk.currentNode.data.trim();
+      if (text && !walk.currentNode.parentElement.closest('script, style')) walk.currentNode.data = walk.currentNode.data.replace(text, () => tr(text));
+    }
+    for (const attr of ['aria-label', 'title']) root.querySelectorAll(`[${attr}]`).forEach((el) => el.setAttribute(attr, tr(el.getAttribute(attr))));
+  }
+
   if (new URLSearchParams(location.search).has('embedded')) document.documentElement.classList.add('is-embedded');
   // is-booting (eingebettet bis zum geladenen Stand unsichtbar): siehe <head>.
   // Eigener runder Zurück-Knopf (ueben.css): eingebettet schließt der Knopf im
@@ -1429,7 +1506,9 @@
   // Tonnamen, Akkordformen, Umfänge und Satz aus harmony.js (gemeinsam mit
   // Groove Lab, Einsingen und Piano).
   const H = window.ChorHarmony;
-  const { spell, noteLabel, spellCheck } = H;
+  const { spellCheck } = H;
+  const spell = (pc, keyRoot, mode, lang = LANG) => H.spell(pc, keyRoot, mode, lang);
+  const noteLabel = (midi, keyRoot, mode, lang = LANG) => H.noteLabel(midi, keyRoot, mode, lang);
   // Gemeinsames Stimmprofil der App (nur eingebettet, gleiche Herkunft):
   // Stimmlage und gemessener Umfang für alle Übe-Tools, siehe app.js.
   const profileApi = (() => {
@@ -9850,7 +9929,7 @@
     if (voice.analyser) { if (voice.consumer === consumer) return true; micOff(); }
     const gen = voice.micGen = (voice.micGen || 0) + 1;
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-      voice.error = 'Das Mikrofon ist hier nicht verfügbar — der Browser erlaubt es nur über HTTPS (oder localhost).';
+      voice.error = tr('Das Mikrofon ist hier nicht verfügbar. Öffne die App in einem aktuellen Chrome oder Safari.');
       err.textContent = voice.error;
       return false;
     }
@@ -9866,7 +9945,7 @@
       // Bluetooth in den Telefonie-Modus: einmalig und dezent darauf hinweisen.
       if (streamIsHeadset(stream) && !headsetHintShown) {
         headsetHintShown = true;
-        err.textContent = 'Das Mikro des Kopfhörers wird benutzt – andere Apps klingen solange dumpfer.';
+        err.textContent = tr('Das Mikro des Kopfhörers wird benutzt – andere Apps klingen solange dumpfer.');
         err.classList.add('is-hint');
       }
       voice.source = engine.ctx.createMediaStreamSource(stream);
@@ -9882,9 +9961,9 @@
       voiceLoop();
       return true;
     } catch (e) {
-      voice.error = e?.name === 'NotAllowedError' ? 'Der Zugriff aufs Mikrofon wurde nicht erlaubt.'
-        : e?.name === 'NotFoundError' ? 'Es wurde kein Mikrofon gefunden.'
-        : 'Das Mikrofon konnte nicht gestartet werden.';
+      voice.error = e?.name === 'NotAllowedError' ? tr('Der Zugriff aufs Mikrofon wurde nicht erlaubt. Erlaube ihn in den Einstellungen des Browsers und versuche es noch einmal.')
+        : e?.name === 'NotFoundError' ? tr('Es wurde kein Mikrofon gefunden.')
+        : tr('Das Mikrofon ließ sich nicht starten. Schließe andere Apps, die es benutzen, und versuche es noch einmal.');
       err.textContent = voice.error;
       if (e?.name === 'NotAllowedError') onMicDenied();
       micOff();
@@ -10021,11 +10100,11 @@
     const z = gaugeZone(range), zl = `${z.left}%`, zw = `${z.width}%`;
     if (zone.style.left !== zl) { zone.style.left = zl; zone.style.width = zw; }
     $('.gauge-min').textContent = `−${range}`;
-    $('.gauge-max').textContent = `+${range} Cent`;
+    $('.gauge-max').textContent = `+${range} ${tr('Cent')}`;
     if (midi === null) {
       if (!noteEl.classList.contains('is-idle')) noteEl.classList.add('is-idle');
       if (!voice.analyser) noteEl.textContent = '–';
-      $('.tuner-hz').textContent = voice.analyser ? 'Singe einen Ton …' : '';
+      $('.tuner-hz').textContent = voice.analyser ? tr('Singe einen Ton …') : '';
       setClass(needle, 'gauge-needle is-idle');
       msg.textContent = '';
       setClass(msg, 'tuner-msg');
@@ -10042,14 +10121,14 @@
       noteEl.textContent = noteLabel(nearest);
     }
     if (noteEl.classList.contains('is-idle')) noteEl.classList.remove('is-idle');
-    $('.tuner-hz').textContent = `${freq ? freq.toFixed(1) : '–'} Hz · ${cents >= 0 ? '+' : '−'}${Math.abs(Math.round(cents))} Cent`;
+    $('.tuner-hz').textContent = `${freq ? freq.toFixed(1) : '–'} Hz · ${cents >= 0 ? '+' : '−'}${Math.abs(Math.round(cents))} ${tr('Cent')}`;
     const abs = Math.abs(cents);
     const kind = abs <= TUNER_OK_CENTS ? 'ok' : abs <= 25 ? 'near' : 'off';
     setClass(needle, `gauge-needle is-${kind}`);
     needle.style.left = `${50 + clamp(cents / range, -1, 1) * 50}%`;
     setClass(msg, `tuner-msg is-${kind}`);
-    if (voice.useTarget && abs > 60) msg.textContent = cents < 0 ? `Zu tief — ${spell(voice.target)} liegt höher` : `Zu hoch — ${spell(voice.target)} liegt tiefer`;
-    else msg.textContent = kind === 'ok' ? 'Sauber!' : cents < 0 ? 'etwas zu tief' : 'etwas zu hoch';
+    if (voice.useTarget && abs > 60) msg.textContent = tr(cents < 0 ? 'Zu tief — {note} liegt höher' : 'Zu hoch — {note} liegt tiefer').replace('{note}', spell(voice.target));
+    else msg.textContent = tr(kind === 'ok' ? 'Sauber!' : cents < 0 ? 'etwas zu tief' : 'etwas zu hoch');
   }
 
   /** Verlaufslinie: Halbton-Raster um die zuletzt gesungene Lage (bzw. den
@@ -10078,7 +10157,7 @@
       g.lineWidth = isTarget ? 2 : 1;
       g.beginPath(); g.moveTo(34, y(m)); g.lineTo(w, y(m)); g.stroke();
       if (isC || isTarget || [4, 7].includes(mod(m, 12))) {
-        g.fillStyle = isTarget ? '#2f9e5b' : css.getPropertyValue('--muted');
+        g.fillStyle = isTarget ? css.getPropertyValue('--good') : css.getPropertyValue('--muted');
         g.fillText(noteLabel(m), 6, y(m));
       }
     }
@@ -10105,8 +10184,15 @@
   const rangeCover = (r, low, high) => Math.max(0, Math.min(r.ceil, high) - Math.max(r.floor, low)) / (r.ceil - r.floor);
   /** Umfang in Oktaven, z. B. „1,8 Oktaven (21 Halbtöne)“. */
   function octaveText(span) {
-    const oct = (span / 12).toLocaleString('de-DE', { maximumFractionDigits: 1 });
-    return `<b>${oct} ${span === 12 ? 'Oktave' : 'Oktaven'}</b> (${span} Halbtöne)`;
+    const octaves = Math.round(span / 1.2) / 10;
+    // Mehrzahlform nach der Sprachregel; Bruchzahlen haben im Polnischen eine eigene (other).
+    const word = (n, forms) => forms[new Intl.PluralRules(LANG).select(n)] || forms.other;
+    const [oct, semi] = {
+      de: [{ one: 'Oktave', other: 'Oktaven' }, { one: 'Halbton', other: 'Halbtöne' }],
+      en: [{ one: 'octave', other: 'octaves' }, { one: 'semitone', other: 'semitones' }],
+      pl: [{ one: 'oktawa', few: 'oktawy', many: 'oktaw', other: 'oktawy' }, { one: 'półton', few: 'półtony', other: 'półtonów' }],
+    }[LANG];
+    return `<b>${octaves.toLocaleString(LANG)} ${word(octaves, oct)}</b> (${span} ${word(span, semi)})`;
   }
   /** Kachel „Deine Lage im Chor“: Sopran bis Bass als Balken, dein Umfang als Rahmen. */
   function renderVoiceMap() {
@@ -10123,19 +10209,19 @@
     const dist = (k) => Math.abs((R[k].floor + R[k].ceil) / 2 - (voice.low + voice.high) / 2);
     const better = (k, a) => cover[k] > cover[a] + 1e-9 || (Math.abs(cover[k] - cover[a]) <= 1e-9 && dist(k) < dist(a));
     const best = has ? parts.reduce((a, k) => (better(k, a) ? k : a), parts[0]) : null;
-    const rows = parts.map((k) => `<div class="vr-row"><span class="vr-name">${R[k].name}</span><div class="vr-bar${k === best ? ' is-best' : ''}" style="left:${x(R[k].floor)}%;width:${x(R[k].ceil) - x(R[k].floor)}%"></div>${has ? `<span class="vr-pct">${Math.round(cover[k] * 100)} %</span>` : ''}</div>`).join('');
+    const rows = parts.map((k) => `<div class="vr-row"><span class="vr-name">${tr(R[k].name)}</span><div class="vr-bar${k === best ? ' is-best' : ''}" style="left:${x(R[k].floor)}%;width:${x(R[k].ceil) - x(R[k].floor)}%"></div>${has ? `<span class="vr-pct">${Math.round(cover[k] * 100)} %</span>` : ''}</div>`).join('');
     const band = has ? `<div class="vr-band" style="left:${x(voice.low)}%;width:${x(voice.high) - x(voice.low)}%"></div>` : '';
     const ticks = [];
     for (let m = Math.ceil(lo); m <= hi; m++) if ([0, 7].includes(mod(m, 12))) ticks.push(`<span style="left:${x(m)}%">${noteLabel(m)}</span>`);
     host.innerHTML = `<div class="vr-chart">${rows}${band}</div><div class="vr-axis" aria-hidden="true">${ticks.join('')}</div>`;
     host.setAttribute('role', 'img');
     host.setAttribute('aria-label', has
-      ? `Dein Umfang ${noteLabel(voice.low)} bis ${noteLabel(voice.high)}: ${parts.map((k) => `${R[k].name} ${Math.round(cover[k] * 100)} Prozent`).join(', ')}`
-      : 'Die vier Stimmlagen; dein Umfang ist noch nicht gemessen');
-    $('.vr-fit').textContent = best ? `passt: ${R[best].name}` : '';
+      ? `${tr('Dein Umfang {low} bis {high}').replace('{low}', noteLabel(voice.low)).replace('{high}', noteLabel(voice.high))}: ${parts.map((k) => `${tr(R[k].name)} ${Math.round(cover[k] * 100)} ${tr('Prozent')}`).join(', ')}`
+      : tr('Die vier Stimmlagen; dein Umfang ist noch nicht gemessen'));
+    $('.vr-fit').textContent = best ? `${tr('passt')}: ${tr(R[best].name)}` : '';
     $('.vr-octaves').innerHTML = has
-      ? `Dein Umfang: ${octaveText(voice.high - voice.low)}`
-      : 'Sing einen tiefen und einen hohen Ton, um dich einzuordnen.';
+      ? `${tr('Dein Umfang')}: ${octaveText(voice.high - voice.low)}`
+      : tr('Sing einen tiefen und einen hohen Ton, um dich einzuordnen.');
   }
   const canSaveRange = () => voice.low !== null && voice.high !== null && voice.high - voice.low >= RANGE_SAVE_MIN;
   /** Heutiges Datum (lokal) als JJJJ-MM-TT. */
@@ -10151,12 +10237,12 @@
   async function saveRange() {
     const out = $('[data-range-save-status]');
     if (!profileApi || selfTesting) return;
-    if (!canSaveRange()) { out.textContent = voice.low === null ? '' : `Fürs Einsingen zählt er ab ${RANGE_SAVE_MIN} Halbtönen Spanne.`; return; }
+    if (!canSaveRange()) { out.textContent = voice.low === null ? '' : tr('Fürs Einsingen zählt er ab {n} Halbtönen Spanne.').replace('{n}', RANGE_SAVE_MIN); return; }
     try {
       await profileApi.set({ low: voice.low, high: voice.high, measuredAt: todayIso() });
-      out.textContent = `Gespeichert: ${noteLabel(voice.low)} – ${noteLabel(voice.high)}. Gilt in allen Übe-Tools.`;
+      out.textContent = tr('Gespeichert: {low} – {high}. Gilt in allen Übe-Tools.').replace('{low}', noteLabel(voice.low)).replace('{high}', noteLabel(voice.high));
     } catch {
-      out.textContent = 'Konnte nicht gespeichert werden.';
+      out.textContent = tr('Konnte nicht gespeichert werden.');
     }
   }
   async function resetRange() {
@@ -10167,7 +10253,7 @@
     const out = $('[data-range-save-status]');
     out.textContent = '';
     if (!profileApi) return;
-    try { await profileApi.set({ low: null, high: null, measuredAt: null }); out.textContent = 'Zurückgesetzt – das Einsingen nimmt wieder den Standardumfang deiner Stimme.'; } catch { out.textContent = 'Konnte nicht zurückgesetzt werden.'; }
+    try { await profileApi.set({ low: null, high: null, measuredAt: null }); out.textContent = tr('Zurückgesetzt – das Einsingen nimmt wieder den Standardumfang deiner Stimme.'); } catch { out.textContent = tr('Konnte nicht zurückgesetzt werden.'); }
   }
 
   /** Zielton: eine Oktave (C bis H) – die Oktave zählt nicht (Abweichung modulo 12). */
@@ -10183,11 +10269,11 @@
     const pc = mod(voice.target, 12);
     const name = noteLabel(TARGET_BASE + pc).replace(/\d|[,′']/g, '');
     $('.tuner-target').hidden = !voice.useTarget;
-    $('.tuner-target').textContent = `Ziel: ${name.charAt(0).toUpperCase()}${name.slice(1)}`;
+    $('.tuner-target').textContent = `${tr('Ziel')}: ${name.charAt(0).toUpperCase()}${name.slice(1)}`;
     for (const k of host.children) {
       const on = voice.useTarget && Number(k.dataset.pc) === pc;
       k.setAttribute('aria-pressed', String(on));
-      k.setAttribute('aria-label', `Zielton ${k.textContent}${on ? ' (gewählt – nochmal antippen: frei stimmen)' : ''}`);
+      k.setAttribute('aria-label', `${tr('Zielton')} ${k.textContent}${on ? ` (${tr('gewählt – nochmal antippen: frei stimmen')})` : ''}`);
     }
   }
   /** Taste: Zielton wählen und anspielen; dieselbe Taste noch einmal = frei stimmen. */
@@ -12383,7 +12469,7 @@
       st.state = state;
       el.classList.toggle('is-open', open);
       el.classList.toggle('is-hot', hot);
-      el.setAttribute('aria-label', { off: 'Mikrofon aus', quiet: 'Mikrofon hört nichts', on: 'Mikrofon hört dich', hot: 'Mikrofon zu laut' }[state] + (consumer === 'tuner' ? (open ? ' – ausschalten' : ' – einschalten') : ''));
+      el.setAttribute('aria-label', tr({ off: 'Mikrofon aus', quiet: 'Mikrofon hört nichts', on: 'Mikrofon hört dich', hot: 'Mikrofon zu laut' }[state]) + (consumer === 'tuner' ? ` – ${tr(open ? 'ausschalten' : 'einschalten')}` : ''));
       if (consumer === 'tuner') el.setAttribute('aria-pressed', String(open));
     }
     const h = 12 * Math.min(1, lv / .9);
@@ -12396,7 +12482,7 @@
   const singReplayHtml = (btns) => `<div class="replay-row">${btns.map(([act, label]) => `<button type="button" class="k-btn k-btn--hear" data-sing="${act}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h3l5-4v14l-5-4H4Z"/><path d="M16 9a4 4 0 0 1 0 6"/></svg>${label}</button>`).join('')}</div>`;
 
   function renderSing() {
-    $('[data-exview="voice"] .mode-title').textContent = modeName('voice', sing.mode);
+    $('[data-exview="voice"] .mode-title').textContent = tr(modeName('voice', sing.mode));
     const tuner = sing.mode === 'tuner';
     $$('[data-sing-only]').forEach((el) => { el.hidden = (el.dataset.singOnly === 'tuner') !== tuner; });
     if (tuner) return;
@@ -20205,16 +20291,22 @@
   /** Tuner als Werkzeug (Tools-Kachel, ?mode=tuner): Zurück schließt das
    *  Tool statt zur Singen-Übersicht zu führen; das Mikrofon startet gleich. */
   let tunerTool = false;
+  let tunerMicDue = false; // erst nach setTab() einschalten: das gibt das Mikrofon beim Reiterwechsel frei
+  function startTunerMic() {
+    if (!tunerMicDue) return;
+    tunerMicDue = false;
+    if (!voice.analyser) micOn('tuner');
+  }
   function enterTunerTool() {
     tunerTool = true;
     const back = $('[data-exview="voice"] .back-btn');
     if (window.parent !== window) {
       back.removeAttribute('data-back');
       back.setAttribute('data-close-tool', '');
-      back.setAttribute('aria-label', 'Zurück'); back.title = 'Zurück';
+      back.setAttribute('aria-label', tr('Zurück')); back.title = tr('Zurück');
     }
-    $('[data-exview="voice"] .ex-area').textContent = 'Tools';
-    if (!voice.analyser) micOn('tuner');
+    $('[data-exview="voice"] .ex-area').textContent = tr('Tools');
+    tunerMicDue = true;
   }
   function applyModeParam(p) {
     if (!p || quickRun) return;
@@ -20313,14 +20405,14 @@
     $('.tab-bar').hidden = true;
     document.body.classList.add('is-area-only');
     $('header h1').textContent = AREA_NAMES[areaOnly];
-    document.title = AREA_NAMES[areaOnly];
+    document.title = tr(AREA_NAMES[areaOnly]);
   }
   loadPracticed();
   applyAreaOnly();
   const unbooted = () => document.documentElement.classList.remove('is-booting');
   if (!storage) { applyQuickParams(quickParams); applyModeParam(modeParams); applyGroovesParam(); }
   setTab(state.tab);
-  if (!storage) { baselineLevels(); unbooted(); }
+  if (!storage) { startTunerMic(); baselineLevels(); unbooted(); }
   if (storage) {
     Promise.all([Promise.resolve(storage.load(STORAGE_ID)), Promise.resolve(storage.load(CALIBRATION_ID)).catch(() => null)]).then(([data, cal]) => {
       if (run.playing || ear.task || voice.analyser) { baselineLevels(); unbooted(); return; }
@@ -20333,9 +20425,10 @@
       applyModeParam(modeParams);
       applyGroovesParam();
       setTab(state.tab);
+      startTunerMic();
       baselineLevels();
       unbooted();
-    }).catch(() => { applyAreaOnly(); applyQuickParams(quickParams); applyModeParam(modeParams); applyGroovesParam(); setTab(state.tab); baselineLevels(); unbooted(); });
+    }).catch(() => { applyAreaOnly(); applyQuickParams(quickParams); applyModeParam(modeParams); applyGroovesParam(); setTab(state.tab); startTunerMic(); baselineLevels(); unbooted(); });
   }
 })();
 </script>

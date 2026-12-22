@@ -40,7 +40,7 @@ nachfragen und auf die Öffentlichkeit des Repos hinweisen.
 **Vor jedem Commit prüfen:** wurde eine der folgenden Dateien geändert?
 
 `index.html`, `app.js`, `lightshow.js`, `strings.js`, `zip-reader.js`,
-`groove-lab.js`, `harmony.js`, `piano-samples.js`, `ueben.css`, `signalsmith-stretch.js`, `boot-guard.js`, `lame.min.js`,
+`groove-lab.js`, `harmony.js`, `piano-samples.js`, `ueben.css`, `theme-start.css`, `signalsmith-stretch.js`, `boot-guard.js`, `lame.min.js`,
 `uebe-lab.html`, `einsingen.html`, `piano.html`, `licks.html`, `metronom.html`, `manifest.json`, `icon-192.png`, `icon-512.png`, `sw.js` selbst
 
 (maßgeblich ist immer `SHELL_REQUIRED`/`SHELL_OPTIONAL` in `sw.js` — dort
@@ -59,8 +59,11 @@ gegen diese Liste prüfen.
 
 - Keine neuen Abhängigkeiten, kein Bundler, keine Build-Pipeline einführen —
   bewusste Design-Entscheidung (siehe README).
-- Selbsttests laufen im Browser über `runSelfTests()` in `app.js` (kein
-  separater Testrunner, kein CI). Reine Funktionen wie `lightshowFrame()`
+- Selbsttests laufen im Browser über `runSelfTests()` in `app.js`. Vor jedem
+  Push `node werkzeug/pruefen.mjs` und `node werkzeug/version.mjs origin/main`
+  ausführen, bei Änderungen an der Sicherung auch
+  `node werkzeug/sicherung-test.mjs` — dieselben Schritte laufen bei jedem Pull
+  Request (`.github/workflows/pruefung.yml`). Reine Funktionen wie `lightshowFrame()`
   lassen sich aber per `node --input-type=module -e "import ... from
   './lightshow.js'"` isoliert und schnell prüfen, ohne den Browser zu
   starten — bei `lightshow.js`-Änderungen zuerst so gegenprüfen (Determinismus,
