@@ -67,8 +67,8 @@ Wiederherstellen an. Ein Startprotokoll (`bvg-start-log`, 30 Starts: Zahlen,
 Zusagen des Browsers, Fehlernamen) hängt am kopierten Fehler- und
 Diagnoseprotokoll. „Alle Daten löschen“ entfernt auch beides.
 
-**Datenumzug** (`askDataMove()`, `runRequestedDataMove()`): Auf Knopfdruck in
-den Einstellungen zieht der ganze Bestand in den dauerhaften Bucket
+**Datenumzug** (`askDataMove()`, `runRequestedDataMove()`): Nach Zustimmung
+(beim Start oder in den Einstellungen) zieht der ganze Bestand in den dauerhaften Bucket
 `chor-daten` um, den Chromium beim Aufräumen auslässt. Er läuft nach einem
 Neustart, bevor etwas anderes schreibt: alles kopieren, jede Datei per
 Prüfsumme vergleichen, dann den Vermerk `dataMove` im Bucket setzen. Erst
@@ -78,6 +78,11 @@ gelöscht, wenn die App aus dem Bucket gestartet ist. Während des Umzugs liegen
 die Daten also doppelt. Lässt sich der Bucket später einmal nicht öffnen,
 meldet die App das, statt mit einer leeren Hauptdatenbank weiterzumachen.
 „Alle Daten löschen“ leert den Bucket, behält aber den Vermerk.
+Ohne gespeicherte Dateien (neu angefangen) zieht `startInBucket()` beim Start
+still um. Sonst bietet `careForStorage()` den Umzug an: nach „Später“ wieder
+nach 7 Tagen, höchstens dreimal, und nur, wenn der Browser die Speicherung
+zugesagt hat. Browser ohne Storage Buckets bekommen stattdessen einmal einen
+Hinweis, wenn die Zusage fehlt (`hintKeepData()`).
 
 **Schutzkopie** (`syncSafetyCopy()`): Chromium räumt bei Platzmangel auf Android
 auch eine als dauerhaft zugesagte Datenbank, einen dauerhaften Storage Bucket
@@ -119,7 +124,9 @@ befüllt).
   hat (`backupFingerprint()`: dieselbe Sicherung im Trockenlauf, Ton nur als
   Kennung + Größe, SHA-256), höchstens alle 5 min (große Sicherungen
   seltener, beim Verlassen kleine schon nach 1 min; `autoBackupDue()`), nach
-  einem Fehlschlag erst wieder nach 15 min. Die Datei wird direkt in den
+  einem Fehlschlag erst wieder nach 15 min. Liegen die Daten im geschützten
+  Speicher (`calmBackups()`), höchstens alle 7 Tage; haben sich nur
+  Einstellungen oder Übe-Fortschritt geändert, erst nach 30. Die Datei wird direkt in den
   Ordner gestreamt (`sink` in `buildBackupParts()`), nie im Ganzen im Speicher.
 - **Dateien im Ordner:** jede Sicherung ist eine neue Datei
   `chor-app-sicherung-JJJJ-MM-TT-hhmmss.json`; erst wenn sie vollständig

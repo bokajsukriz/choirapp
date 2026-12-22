@@ -1485,6 +1485,9 @@ const DEFAULT_SETTINGS = {
   lastBackupAt: null,
   repeatMode: 'next',         // 'song' | 'next' (frühere 'off'-Sicherungen zählen als 'next')
   lastVoice: null,            // zuletzt bewusst gewählte Stimme
+  moveOfferCount: 0,          // wie oft der Umzug in den geschützten Speicher angeboten wurde (moveOfferDue)
+  moveOfferAt: null,
+  keepHintShown: false,       // Hinweis auf fehlende Speicherzusage gezeigt? (hintKeepData)
   voicesReread: false,        // Stimmen mit Klammerzusatz im Dateinamen nachgelesen? (rereadStoredVoices)
   channelMode: 'off',         // 'off' | 'mono' | 'swap' — Fahrradfahren-Modus (ein Ohrstöpsel)
   normalizationEnabled: false, // gleicht importierte Stimmen im vorhandenen Web-Audio-Graphen an
@@ -1585,6 +1588,7 @@ const DEFAULT_SETTINGS = {
   autoBackupFolder: '',          // Name des Ordners, nur zur Anzeige
   autoBackupAt: null,            // letzte erfolgreich geschriebene Sicherung
   autoBackupSig: null,           // Fingerabdruck der Daten darin (backupFingerprint)
+  autoBackupContentSig: null,    // derselbe ohne Einstellungen und Übe-Fortschritt
   autoBackupBytes: 0,            // ihre Größe
   autoBackupFiles: [],           // [{ name, at }] selbst geschriebene Dateien, die noch liegen
   autoBackupMissing: [],         // Namen der Dateien, die sich bei der letzten Sicherung nicht lesen ließen
@@ -2964,9 +2968,9 @@ function initSafetyCopy() {
    DATENUMZUG in den dauerhaften Speicher
 
    Den eigenen Storage Bucket nimmt Chromium vom Aufräumen aus, die
-   Hauptdatenbank trotz Zusage nicht. Der Umzug startet nur auf Knopfdruck
-   (Einstellungen) und läuft beim folgenden Neustart, bevor irgendetwas anderes
-   schreibt. Reihenfolge: alles kopieren und jede Datei per Prüfsumme
+   Hauptdatenbank trotz Zusage nicht. Der Umzug startet nur nach Zustimmung
+   (außer bei leerer App) und läuft beim folgenden Neustart, bevor irgendetwas
+   anderes schreibt. Reihenfolge: alles kopieren und jede Datei per Prüfsumme
    vergleichen → Vermerk im Bucket setzen, erst damit gilt er → neu starten →
    läuft die App aus dem Bucket, alte Datenbank und Schutzkopie löschen. Bei
    jedem Fehler davor bleibt die Hauptdatenbank gültig und unverändert.
@@ -3074,6 +3078,46 @@ async function storedBytes() {
     ? [...(r.tracks || []), ...(r.scores || [])].reduce((m, x) => m + (x.size || 0), 0) : r.size || 0), 0);
 }
 
+/** Kopieren, prüfen, Vermerk setzen. Bei einem Fehler verschwindet der Bucket wieder. */
+async function moveIntoBucket(onProgress) {
+  let to = null;
+  try {
+    const from = await openDB();
+    await deleteDataBucket(); // Rest eines abgebrochenen Versuchs
+    const bucket = await navigator.storageBuckets.open(DATA_BUCKET, { persisted: true });
+    dataBucket = bucket;
+    if (!await bucket.persisted() && !await bucket.persist().catch(() => false)) throw new DataMoveError('notKept');
+    to = await openDbAt(bucket.indexedDB);
+    const stats = await copyAllData(from, to, onProgress);
+    await strictPut(to, 'meta', [{ key: DATA_MOVE_KEY, doneAt: new Date().toISOString(), ...stats }]);
+    to.close();
+  } catch (err) {
+    to?.close();
+    await deleteDataBucket().catch((e) => console.warn('[umzug] aufräumen', e));
+    throw err;
+  }
+}
+
+/**
+ * Solange noch keine Datei gespeichert ist, zieht die App ohne Rückfrage um:
+ * Wer neu anfängt, ist von Beginn an im geschützten Speicher. Sagt der Browser
+ * ihn noch nicht zu, bleibt es beim alten Ort; später fragt careForStorage().
+ */
+async function startInBucket() {
+  if (dataHome === 'bucket' || !navigator.storageBuckets || dataLoss || settingsLoadFailed || storageUnavailable) return;
+  if ((await keysAt(await openDB(), 'files')).length || await otherWindowsOpen()) return;
+  // Liegt noch die Schutzkopie eines früheren Bestands da, bleibt sie erreichbar:
+  // Aus dem geschützten Speicher heraus böte die App sie nicht mehr an.
+  const kept = await peekSafetyCopy();
+  if (kept && kept.line !== (await DB.metaGet(DATA_LINE_KEY))?.id) return;
+  if (!await requestPersistence()) return;
+  await moveIntoBucket(() => {});
+  try { localStorage.setItem(DATA_HOME_KEY, 'bucket'); } catch { /* der Vermerk im Bucket genügt */ }
+  await closeDataHome();
+  await openDB();
+  noteStartLog({ home: dataHome });
+}
+
 /** Beim Start, wenn angefordert. Lädt nach Erfolg neu; sonst geht der Start normal weiter. */
 async function runRequestedDataMove() {
   try {
@@ -3081,23 +3125,12 @@ async function runRequestedDataMove() {
     sessionStorage.removeItem(MOVE_REQUEST_FLAG); // nie in einer Schleife
   } catch { return; }
   if (dataHome === 'bucket' || !navigator.storageBuckets || dataLoss || settingsLoadFailed || storageUnavailable) return;
-  let progress = null, to = null;
+  let progress = null;
   try {
     progress = showBackupProgressDialog(await storedBytes(), { title: t('move.runningTitle'), text: t('move.runningText') });
-    await withScreenAwake(async () => {
-      const from = await openDB();
-      await deleteDataBucket(); // Rest eines abgebrochenen Versuchs
-      const bucket = await navigator.storageBuckets.open(DATA_BUCKET, { persisted: true });
-      dataBucket = bucket;
-      if (!await bucket.persisted() && !await bucket.persist().catch(() => false)) throw new DataMoveError('notKept');
-      to = await openDbAt(bucket.indexedDB);
-      const stats = await copyAllData(from, to, (n) => progress.update(n));
-      await strictPut(to, 'meta', [{ key: DATA_MOVE_KEY, doneAt: new Date().toISOString(), ...stats }]);
-    });
+    await withScreenAwake(() => moveIntoBucket((n) => progress.update(n)));
   } catch (err) {
-    to?.close();
     progress?.close();
-    await deleteDataBucket().catch((e) => console.warn('[umzug] aufräumen', e));
     const reason = isDiskFullError(err) ? 'full' : err?.reason;
     noteStartLog({ moveError: reason || err?.name || 'Error' });
     // Bei vollem Gerät ergänzt bannerError() den Hinweis dazu selbst.
@@ -3107,7 +3140,6 @@ async function runRequestedDataMove() {
   }
   try { localStorage.setItem(DATA_HOME_KEY, 'bucket'); sessionStorage.setItem(MOVED_FLAG, '1'); } catch { /* der Vermerk im Bucket genügt */ }
   tellOtherWindows({ type: 'moved' });
-  to.close();
   await closeDataHome();
   location.reload();
   await new Promise(() => {}); // bis zum Neuladen nichts mehr starten
@@ -3147,20 +3179,25 @@ $('#btn-data-move').addEventListener('click', () => {
   askDataMove().catch((err) => bannerError(t('move.failed'), 'DATA-MOVE', err));
 });
 
-async function askDataMove() {
+/** @param {boolean} [auto] beim Start von selbst gefragt (careForStorage) */
+async function askDataMove({ auto = false } = {}) {
   const say = (text) => choiceDialog({ title: t('move.title'), text, options: [{ value: null, label: t('common.understood'), primary: true }], cancelLabel: null });
   if (dataHome === 'bucket') { await say(t('move.explainOn')); return; }
-  if (recorderBusy() || recUnsavedTake || normalizationImportActive || restoreRunning || autoBackup.running) { await say(t('move.busy')); return; }
+  if (moveMustWait()) { await say(t('move.busy')); return; }
   if (await otherWindowsOpen()) { await say(t('move.otherWindows')); return; }
-  const choice = await choiceDialog({
-    title: t('move.askTitle'),
-    text: t('move.askText').replace('{size}', fmtBytes(await storedBytes() + MOVE_SPARE_BYTES)),
-    options: [
-      { value: 'move', label: t('move.start'), primary: true },
-      { value: 'backup', label: t('move.backupFirst') },
-    ],
-  });
-  if (choice === 'backup') { await quickBackup(); return; }
+  let choice;
+  do {
+    choice = await choiceDialog({
+      title: t(auto ? 'move.offerTitle' : 'move.askTitle'),
+      text: `${auto ? `${t('move.offerText')} ` : ''}${t('move.askText').replace('{size}', fmtBytes(await storedBytes() + MOVE_SPARE_BYTES))}`,
+      options: [
+        { value: 'move', label: t('move.start'), primary: true },
+        { value: 'backup', label: t('move.backupFirst') },
+      ],
+      cancelLabel: t(auto ? 'common.later' : 'common.cancel'),
+    });
+    if (choice === 'backup') await quickBackup();
+  } while (choice === 'backup');
   if (choice !== 'move') return;
   if (Audio.playing) audioPause();
   // Erst die Schutzkopie auf Stand: Sie fängt auf, falls das Gerät dabei voll läuft.
@@ -3168,6 +3205,62 @@ async function askDataMove() {
   if (safetyCopy.status !== 'ok') { await say(`${t('move.copyFirst')} ${safetyCopyText()}`); return; }
   sessionStorage.setItem(MOVE_REQUEST_FLAG, '1');
   location.reload();
+}
+
+const moveMustWait = () => recorderBusy() || recUnsavedTake || normalizationImportActive || restoreRunning || autoBackup.running;
+
+/* ---- Beim Start: Umzug anbieten bzw. auf die fehlende Zusage hinweisen ---- */
+
+const MOVE_OFFER_DAYS = 7;
+const MOVE_OFFER_MAX = 3;
+const STORAGE_CARE_DELAY_MS = 5000;
+
+/** Umzug anbieten? Rein (Selbsttest). Nach „Später“ eine Woche Ruhe, nach dreimal ganz. */
+function moveOfferDue({ count, lastAt, now }) {
+  if ((count || 0) >= MOVE_OFFER_MAX) return false;
+  const last = Date.parse(lastAt || '');
+  return !Number.isFinite(last) || now - last >= MOVE_OFFER_DAYS * 864e5;
+}
+
+/**
+ * Einmal je Start, sobald nichts anderes im Weg ist. Mit Storage Buckets
+ * (Chromium): Umzug anbieten. Ohne: einmal je Gerät darauf hinweisen, wenn der
+ * Browser die Daten nicht dauerhaft zugesagt hat; altes Chromium hält sich
+ * daran bei vollem Gerät nicht und bekommt den Hinweis immer.
+ */
+async function careForStorage(persistRequest) {
+  if (storageUnavailable || settingsLoadFailed || dataLoss || dataHome === 'bucket') return;
+  const persisted = await persistRequest;
+  const canMove = !!navigator.storageBuckets;
+  const outdated = !canMove && IS_ANDROID && /Chrome\/\d/.test(navigator.userAgent);
+  if (canMove ? !persisted : (settings.keepHintShown || (persisted && !outdated))) return;
+  const free = () => !darkAskBlocked() && !moveMustWait() && !Audio.playing && safetyCopy.status !== 'frozen';
+  do await new Promise((ok) => setTimeout(ok, STORAGE_CARE_DELAY_MS)); while (!free());
+  if (!dataTotal(await dataCounts())) return;
+  if (!canMove) { await hintKeepData(outdated); return; }
+  if (dataHome === 'bucket' || await otherWindowsOpen()) return;
+  if (!moveOfferDue({ count: settings.moveOfferCount, lastAt: settings.moveOfferAt, now: Date.now() })) return;
+  await saveSettings({ moveOfferCount: (settings.moveOfferCount || 0) + 1, moveOfferAt: new Date().toISOString() });
+  await askDataMove({ auto: true });
+}
+
+async function hintKeepData(outdated) {
+  await saveSettings({ keepHintShown: true });
+  const canAsk = !outdated && !!navigator.storage?.persist;
+  const choice = await choiceDialog({
+    title: t('keep.title'),
+    text: t(outdated ? 'keep.textUpdate' : isIOSDevice && !isStandalone() ? 'keep.textIos' : 'keep.text'),
+    options: [
+      canAsk && { value: 'allow', label: t('keep.allow'), primary: true },
+      { value: 'backup', label: t('backup.backupNow'), primary: !canAsk },
+    ].filter(Boolean),
+    cancelLabel: t('common.later'),
+  });
+  if (choice === 'backup') { await quickBackup(); return; }
+  if (choice !== 'allow') return;
+  const ok = await requestPersistence();
+  renderStorage().catch(() => {});
+  banner(t(ok ? 'msg.persistGranted' : IS_ANDROID ? 'keep.deniedAndroid' : 'msg.persistDenied'), ok ? { kind: 'ok' } : { kind: 'error', timeout: 0 });
 }
 
 /* ==========================================================================
@@ -24467,18 +24560,26 @@ function autoBackupRotation(files, fresh) {
   };
 }
 
+// Im geschützten Speicher räumt der Browser nicht mehr auf. Die Sicherung ist
+// dann nur noch für ein verlorenes Handy da und kommt seltener.
+const CALM_BACKUP_DAYS = 7;
+const CALM_PRACTICE_DAYS = 30;   // nur Einstellungen oder Übe-Fortschritt geändert
+const calmBackups = () => dataHome === 'bucket';
+
 /**
  * Ist eine automatische Sicherung fällig? Rein (Selbsttest). Große
  * Sicherungen (mit Song-Audio) kommen seltener: je 10 MB eine Minute
  * Abstand, mindestens 5 Minuten, höchstens 6 Stunden. Beim Verlassen der App
  * reicht bei kleinen Sicherungen eine Minute Abstand — da ist der Moment,
  * in dem frische Änderungen am ehesten verloren gingen.
+ * `calm`: Liegen die Daten im geschützten Speicher, genügt einmal pro Woche.
  */
-function autoBackupDue({ reason, lastAt, bytes, now }) {
+function autoBackupDue({ reason, lastAt, bytes, now, calm = false }) {
   if (reason === 'manual') return true;
   const last = Date.parse(lastAt || '');
   if (!Number.isFinite(last)) return true;
   const since = now - last;
+  if (calm) return since >= CALM_BACKUP_DAYS * 864e5;
   const gap = Math.min(6 * 3600e3, Math.max(5 * 60e3, ((bytes || 0) / (10 * 1024 * 1024)) * 60e3));
   if (reason === 'hidden' && (bytes || 0) < 50 * 1024 * 1024) return since >= 60e3;
   return since >= gap;
@@ -24586,7 +24687,7 @@ async function runAutoBackup(reason) {
 }
 
 // Was ein anderer Tab inzwischen gesichert hat, steht nur in der Datenbank.
-const AUTO_BACKUP_SETTING_KEYS = ['autoBackupEnabled', 'autoBackupScope', 'autoBackupFolder', 'autoBackupAt', 'autoBackupSig', 'autoBackupBytes', 'autoBackupFiles', 'autoBackupMissing'];
+const AUTO_BACKUP_SETTING_KEYS = ['autoBackupEnabled', 'autoBackupScope', 'autoBackupFolder', 'autoBackupAt', 'autoBackupSig', 'autoBackupContentSig', 'autoBackupBytes', 'autoBackupFiles', 'autoBackupMissing'];
 
 async function runAutoBackupLocked(reason) {
   if (autoBackup.running) return 'busy';
@@ -24609,7 +24710,7 @@ async function autoBackupPass(reason) {
     // Nicht mitten in eine Aufnahme oder Wiedergabe hinein: Kodieren und
     // Schreiben großer Dateien kann auf schwachen Geräten den Ton stören.
     if (recMediaRecorder?.state === 'recording' || (Audio.el && !Audio.el.paused)) return 'later';
-    if (!autoBackupDue({ reason, lastAt: settings.autoBackupAt, bytes: settings.autoBackupBytes, now: Date.now() })) return 'later';
+    if (!autoBackupDue({ reason, lastAt: settings.autoBackupAt, bytes: settings.autoBackupBytes, now: Date.now(), calm: calmBackups() })) return 'later';
     // Nach einem Fehlschlag (Speicher voll …) nicht alle zwei Minuten
     // dieselbe große Datei anfangen.
     if (autoBackup.failedAt && Date.now() - autoBackup.failedAt < AUTO_BACKUP_RETRY_MS) return 'later';
@@ -24630,7 +24731,10 @@ async function autoBackupPass(reason) {
     if (permission !== 'granted' && manual) permission = await dir.requestPermission(mode);
     const opts = autoBackupScope();
     const sig = await backupFingerprint(opts);
-    if (!manual && sig === settings.autoBackupSig) {
+    const contentSig = calmBackups() ? await backupFingerprint({ ...opts, settings: false, practice: false }) : null;
+    const onlyPractice = calmBackups() && contentSig === settings.autoBackupContentSig
+      && Date.now() - Date.parse(settings.autoBackupAt) < CALM_PRACTICE_DAYS * 864e5;
+    if (!manual && (sig === settings.autoBackupSig || onlyPractice)) {
       autoBackup.needsPermission = false;
       outcome = 'unchanged';
       return outcome;
@@ -24655,7 +24759,7 @@ async function autoBackupPass(reason) {
     const at = new Date().toISOString();
     autoBackup.lastError = null;
     autoBackup.failedAt = 0;
-    await saveSettings({ autoBackupAt: at, autoBackupSig: sig, autoBackupBytes: bytes, autoBackupFiles: files, autoBackupMissing: missing.slice(0, 50), lastBackupAt: at });
+    await saveSettings({ autoBackupAt: at, autoBackupSig: sig, autoBackupContentSig: contentSig, autoBackupBytes: bytes, autoBackupFiles: files, autoBackupMissing: missing.slice(0, 50), lastBackupAt: at });
     dlog('autoBackup:done', { reason, bytes });
     closeBanner?.(); closeBanner = null;
     const doneText = t('autoBackup.done').replace('{folder}', settings.autoBackupFolder).replace('{size}', fmtBytes(bytes));
@@ -24694,6 +24798,7 @@ async function autoBackupPass(reason) {
 let autoBackupAsked = false;
 async function renewAutoBackupPermission() {
   if (autoBackupAsked || !settings.autoBackupEnabled || !autoBackupSupported()) return;
+  if (calmBackups() && !autoBackupDue({ reason: 'start', lastAt: settings.autoBackupAt, now: Date.now(), calm: true })) return;
   try {
     const dir = await autoBackupDirHandle();
     if (!dir || await dir.queryPermission({ mode: 'readwrite' }) !== 'prompt') return;
@@ -24784,7 +24889,7 @@ async function adoptAutoBackupDir(dir, scope) {
     autoBackupEnabled: true,
     autoBackupScope: scope,
     autoBackupFolder: dir.name,
-    autoBackupSig: null,
+    autoBackupSig: null, autoBackupContentSig: null,
     // Nur im selben Ordner kennt diese Installation ihre Dateien noch.
     autoBackupFiles: sameDir ? (settings.autoBackupFiles || []) : [],
   });
@@ -24846,7 +24951,7 @@ async function openAutoBackupSettings() {
   }
   const choice = await choiceDialog({
     title: t('autoBackup.manageTitle'),
-    text: autoBackupStatusText(),
+    text: `${calmBackups() ? `${t('autoBackup.weekly')} ` : ''}${autoBackupStatusText()}`,
     options: [
       { value: 'now', label: autoBackup.needsPermission ? t('autoBackup.allow') : t('autoBackup.backupNow'), primary: true },
       { value: 'scope', label: t('autoBackup.changeScope') },
@@ -24860,10 +24965,10 @@ async function openAutoBackupSettings() {
     const result = await showBackupOptionsDialog({ auto: true, initial: autoBackupScope() });
     if (!result) return;
     const { estimatedBytes, ...scope } = result;
-    await saveSettings({ autoBackupScope: scope, autoBackupSig: null });
+    await saveSettings({ autoBackupScope: scope, autoBackupSig: null, autoBackupContentSig: null });
     await runAutoBackup('manual');
   } else if (choice === 'off') {
-    await saveSettings({ autoBackupEnabled: false, autoBackupSig: null });
+    await saveSettings({ autoBackupEnabled: false, autoBackupSig: null, autoBackupContentSig: null });
     autoBackup.needsPermission = false;
     autoBackup.lastError = null;
     renderAutoBackupUi();
@@ -26297,10 +26402,13 @@ let autoBackupHintDismissed = false;
  * der letzten Sicherung neu ist). Eine Aufnahme lässt sich nicht nachspielen —
  * die reicht allein; sonst ab drei Loops/Notizen/Liedtexten oder, sobald
  * irgendetwas ungesichert ist, nach einer Woche. Am Tag einer Sicherung nie.
+ * `calm` (geschützter Speicher): immer erst nach einer Woche, ohne Sicherung
+ * gerechnet ab dem ältesten ungesicherten Eintrag (`oldestDays`).
  */
 const BACKUP_REMINDER_DAYS = 7;
-function backupReminderDue({ days, workCount, recCount }) {
+function backupReminderDue({ days, workCount, recCount, calm = false, oldestDays = 0 }) {
   if (workCount < 1) return false;
+  if (calm) return (days ?? oldestDays) >= BACKUP_REMINDER_DAYS;
   if (days !== null && days > BACKUP_REMINDER_DAYS) return true;
   if (days !== null && days < 1) return false; // heute schon gesichert
   return recCount >= 1 || workCount >= 3;
@@ -26358,23 +26466,24 @@ async function updateBackupReminder() {
   const lastMs = settings.lastBackupAt ? Date.parse(settings.lastBackupAt) : NaN;
   // Nur, was seit der letzten Sicherung neu oder geändert ist — sonst
   // erinnerte die Seite jede Woche an längst Gesichertes.
-  const unsaved = (r) => {
-    if (!Number.isFinite(lastMs)) return true;
+  const changedAt = (r) => {
     const at = r.updatedAt ?? r.createdAt;
-    const ms = typeof at === 'number' ? at : Date.parse(at);
-    return Number.isFinite(ms) && ms > lastMs;
+    return typeof at === 'number' ? at : Date.parse(at);
   };
+  const unsaved = (r) => !Number.isFinite(lastMs) || changedAt(r) > lastMs;
   const hasText = (note) => !!(note.text || '').trim();
   const recCount = recordings.filter(unsaved).length;
-  const workCount = recCount + loops.filter(unsaved).length
-    + notes.filter((n) => hasText(n) && unsaved(n)).length
-    + lyrics.filter((n) => hasText(n) && unsaved(n)).length;
-  if (!backupReminderDue({ days, workCount, recCount })) { box.hidden = true; return; }
+  const work = [...recordings, ...loops, ...notes.filter(hasText), ...lyrics.filter(hasText)].filter(unsaved);
+  const workCount = work.length;
+  const calm = calmBackups();
+  const oldest = Math.min(...work.map(changedAt).filter(Number.isFinite), Date.now());
+  const oldestDays = Math.floor((Date.now() - oldest) / 864e5);
+  if (!backupReminderDue({ days, workCount, recCount, calm, oldestDays })) { box.hidden = true; return; }
 
   box.textContent = '';
   box.append(
     hintText(days === null
-        ? t('backup.reminderUnsaved').replace('{count}', tPlural(workCount, 'count.ownItemOne', 'count.ownItemMany'))
+        ? t(calm ? 'backup.reminderUnsavedCalm' : 'backup.reminderUnsaved').replace('{count}', tPlural(workCount, 'count.ownItemOne', 'count.ownItemMany'))
         : tPlural(days, 'backup.reminderDaysOne', 'backup.reminderDaysMany')),
     el('div', { class: 'ink-card-actions' },
       el('button', { class: 'btn btn--primary', type: 'button', text: t('backup.backupNow'),
@@ -27242,6 +27351,11 @@ function runSelfTests() {
       [{ days: 3, workCount: 2, recCount: 0 }, false],
       [{ days: 8, workCount: 1, recCount: 0 }, true],
       [{ days: 40, workCount: 0, recCount: 0 }, false],
+      [{ days: 3, workCount: 9, recCount: 9, calm: true }, false],
+      [{ days: 7, workCount: 1, recCount: 0, calm: true }, true],
+      [{ days: 40, workCount: 0, recCount: 0, calm: true }, false],
+      [{ days: null, workCount: 9, recCount: 9, calm: true, oldestDays: 6 }, false],
+      [{ days: null, workCount: 1, recCount: 0, calm: true, oldestDays: 7 }, true],
     ];
     const bad = cases.filter(([input, want]) => backupReminderDue(input) !== want);
     if (bad.length) failed.push(`backupReminderDue falsch für ${JSON.stringify(bad.map(([i]) => i))}`);
@@ -27294,6 +27408,10 @@ function runSelfTests() {
         || !autoBackupDue({ reason: 'start', lastAt: null, bytes: 0, now: t0 }) || !due('manual', 0, 1e9)) {
       failed.push('autoBackupDue: falscher Abstand');
     }
+    const calm = (reason, days, lastAt = '2026-12-05T10:00:00.000Z') => autoBackupDue({ reason, lastAt, bytes: 1e6, now: t0 + days * 864e5, calm: true });
+    if (calm('hidden', 6.9) || calm('start', 1) || !calm('hidden', 7) || !calm('start', 0, null) || !calm('manual', 0)) failed.push('autoBackupDue: Wochenabstand');
+    const offer = (count, days) => moveOfferDue({ count, lastAt: days === null ? null : '2026-12-05T10:00:00.000Z', now: t0 + (days || 0) * 864e5 });
+    if (!offer(0, null) || offer(1, 6) || !offer(1, 7) || !offer(2, 30) || offer(3, 90)) failed.push('moveOfferDue: falscher Abstand');
   }
 
   // LICHTSHOW: lightshowFrame() ist rein (ohne DOM, ohne Date, ohne
@@ -34322,6 +34440,7 @@ async function boot() {
   });
   await rereadStoredVoices().catch((err) => logAppError('VOICES-REREAD', err));
   await runRequestedDataMove();
+  await startInBucket().catch((err) => logAppError('DATA-MOVE-EMPTY', err));
   // Must resolve — and flip normalizationCrashCheckPending, which gates
   // normalizationCanWork() — before any automatic analysis is scheduled.
   // Not awaited here: it runs its own (bounded, ~400 ms worst case)
@@ -34401,7 +34520,8 @@ async function boot() {
     // zurückgeholt werden soll.
     startFirstRun();
   } else {
-    requestPersistence(); // im Hintergrund, blockiert den Start nicht
+    // Im Hintergrund, blockiert den Start nicht.
+    careForStorage(requestPersistence()).catch((err) => logAppError('STORAGE-CARE', err));
     checkCompatWarning().catch((err) => console.error('[compat-warning]', err));
     scheduleDropboxQuietCheck(); // nur melden, nie laden (siehe dropboxQuietCheck)
   }
