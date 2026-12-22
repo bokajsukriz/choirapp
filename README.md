@@ -35,7 +35,8 @@ Alles bleibt auf dem Gerät:
   (Name, Art, Schnitt, Tonhöhe …). Details im Abschnitt „Groove Lab: Samples
   und Sampler“.
 - **`localStorage`** — Fehlerprotokoll (`bvg-error-log`) und Diagnose-Log
-  (`bvg-debug-log`), je bis zu einer festen Anzahl Einträge.
+  (`bvg-debug-log`), je bis zu einer festen Anzahl Einträge, dazu Merkhilfe und
+  Startprotokoll (siehe „Datenverlust erkennen“).
 - **Cache Storage** — die App-Shell (`index.html`, alle Skripte, `manifest.json`,
   Icons; maßgeblich ist `SHELL_REQUIRED`/`SHELL_OPTIONAL` in `sw.js`), verwaltet
   vom Service Worker.
@@ -51,6 +52,18 @@ Dropbox-Abgleichs samt Merkliste gelöschter Songs und den Zugriff auf den
 Sicherungsordner. Dateien in der Dropbox und im Sicherungsordner bleiben
 davon unberührt — die App liest in der Dropbox nur (über ZIP-Archive oder den
 Dropbox-Abgleich) und schreibt oder löscht dort nie etwas.
+
+**Datenverlust erkennen:** Räumt der Browser die Datenbank, sähe die App aus
+wie frisch installiert. In der Datenbank liegt deshalb eine Kennung
+(`dataLine`), im `localStorage` eine Merkhilfe (`bvg-data-memo`: nur Anzahlen
+und Zeitpunkte). Ist die Datenbank leer, die Kennung weg und die Merkhilfe
+nicht, sagt `offerDataLossRestore()` beim Start, was fehlt, und bietet das
+Wiederherstellen an. Ein Startprotokoll (`bvg-start-log`, 30 Starts: Zahlen,
+Zusagen des Browsers, Fehlernamen) hängt am kopierten Fehler- und
+Diagnoseprotokoll. „Alle Daten löschen“ entfernt auch beides.
+
+**Voller Speicher:** `isDiskFullError()` erkennt ihn für alle Schreibwege am
+Fehler; der geschätzte freie Platz taugt dafür nicht.
 
 ## Sicherung
 
@@ -88,7 +101,9 @@ befüllt).
   (Web Lock `chor-auto-backup`).
 - **Erlaubnis:** ob sie einen Neustart übersteht, entscheidet der Browser
   (Chrome am Desktop: installierte App oder „Bei jedem Besuch zulassen“; auf
-  Android nicht verlässlich dokumentiert). Fehlt sie, wartet die Sicherung —
+  Android verfällt sie bei fast jedem neuen Start). Nach dem Speichern eines
+  RECs oder Texts fragt die App einmal je Sitzung danach
+  (`renewAutoBackupPermission()`). Fehlt sie, wartet die Sicherung —
   nur wenn es Ungesichertes gibt — mit einem Hinweis auf der Songs-Seite
   (`#backup-reminder`, „Erlauben und sichern“) und in der Statuszeile; ebenso
   bei verschwundenem Ordner oder vollem Speicher.
@@ -100,8 +115,8 @@ befüllt).
   Wiederherstellen, den Leerzustand der Songliste und beim ersten Start:
   Ist die App ganz leer (keine Songs, keine RECs, Ersteinrichtung nicht
   abgeschlossen — neu installiert oder alle Daten weg), fragt
-  `startFirstRun()` vor der Ersteinrichtung „Sicherung wiederherstellen“ oder
-  „Neu starten“. Eingespielt wird immer zusammenführend (`restoreBackup()`).
+  `startFirstRun()` vor der Ersteinrichtung „Neu starten“ oder „Sicherung
+  wiederherstellen“. Eingespielt wird immer zusammenführend (`restoreBackup()`).
 - **Zusammenführen** heißt: Fehlendes kommt dazu, nichts wird ersetzt. Erst
   Texte, Loops, Setlisten und Einstellungen, dann eigene PDFs und RECs, zuletzt
   die Songdateien — wird der Speicher voll, fehlt nur neu Importierbares.
@@ -121,7 +136,9 @@ befüllt).
   der Songs-Seite (`backupReminderDue()`) zählt nur, was seit der letzten
   Sicherung neu ist: sofort ab einer Aufnahme oder drei Loops/Notizen/
   Liedtexten, sonst nach 7 Tagen, am Tag einer Sicherung nie. „Jetzt sichern“
-  öffnet direkt den Sicherungs-Dialog.
+  (`quickBackup()`) sichert ohne Rückfrage alles, was sich nicht neu
+  importieren lässt. Nach einem Download fragt die App, ob die Datei da ist —
+  erst dann gilt sie als Sicherung.
 
 ## Externe Liedsuche
 

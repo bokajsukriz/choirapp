@@ -351,7 +351,7 @@ function errorLogText() {
     const time = new Date(e.time).toLocaleString(currentLocale());
     const tech = [e.name, e.message].filter(Boolean).join(': ');
     return `${time} · ${e.code}${tech ? ` · ${tech}` : ''}`;
-  }).join('\n');
+  }).join('\n') + startLogText();
 }
 
 function renderErrorLog() {
@@ -444,7 +444,7 @@ function debugLogText() {
     const extra = Object.entries(rest).map(([k, v]) => `${k}=${v}`).join(' ');
     return `+${t}ms  ${event}${extra ? '  ' + extra : ''}`;
   });
-  return header + lines.join('\n');
+  return header + lines.join('\n') + startLogText();
 }
 
 function clearDebugLog() {
@@ -998,6 +998,7 @@ overlay.addEventListener('click', (e) => { if (e.target === overlay) closeDialog
 const DB_NAME    = 'chor-app';
 const DB_VERSION = 1;
 let dbPromise = null;
+let dbDataLoss = null; // 'total', wenn der Browser eine beschädigte Datenbank geleert hat
 
 /**
  * true, wenn der Browser IndexedDB gar nicht anbietet oder den Zugriff
@@ -1041,8 +1042,11 @@ function openDB() {
       return;
     }
 
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (e) => {
       const db = req.result;
+      // Chromium legt eine beschädigte Datenbank stillschweigend leer neu an
+      // und verrät es nur hier.
+      if (e.dataLoss && e.dataLoss !== 'none') dbDataLoss = e.dataLoss;
       if (!db.objectStoreNames.contains('files')) {
         db.createObjectStore('files', { keyPath: 'key' });
       }
@@ -1070,6 +1074,7 @@ function openDB() {
       // Neuladen (LOG-5).
       db.onclose = () => {
         dlog('db:closed', {});
+        noteStartLog({ dbClosed: true });
         if (dbPromise === thisOpen) dbPromise = null;
       };
       resolve(db);
@@ -1148,7 +1153,11 @@ function watchWrites(stores) {
 function rejectWithCause(t, reject) {
   let cause = null;
   t.onerror = (e) => { cause = cause || e.target?.error || null; };
-  t.onabort = () => reject(t.error || cause || new Error('Transaktion abgebrochen'));
+  t.onabort = () => {
+    const err = t.error || cause || new Error('Transaktion abgebrochen');
+    noteStartLog({ writeError: `${err.name}${isDiskFullError(err) ? ' (voll)' : ''}`, writeErrorAt: Date.now() });
+    reject(err);
+  };
 }
 
 /**
@@ -1411,6 +1420,7 @@ const DEFAULT_SETTINGS = {
   keepScreenOn: false,        // Bildschirm im Player nicht sperren lassen
   shuffleMode: false,         // zufälliges statt geordnetes „nächstes Lied"
   lastImportAt: null,         // Zeitpunkt des letzten erfolgreichen Imports
+  separateStorageSeen: false, // Hinweis „installierte App hat eigenen Speicher“ (iPhone) schon gezeigt
   debugLog: false,            // Diagnose-Log für schwer reproduzierbare Fehler (Beta)
   defaultPlayerTab: 'loops',  // Reiter, der beim Öffnen eines Songs zuerst erscheint
   accentColor: '#F868B0',     // Akzentfarbe — siehe ACCENT_PRESETS/applyAccentColor
@@ -2226,9 +2236,11 @@ async function writeSettingsPatch(patch) {
    ========================================================================== */
 
 /**
- * Bittet den Browser, die Daten dauerhaft zu behalten. Ohne das räumt iOS die
- * Daten einer Web-App nach 7 Tagen ohne Benutzung ab — bei 2 GB Aufnahmen ein
- * schmerzhafter Verlust.
+ * Bittet den Browser, die Daten dauerhaft zu behalten. Safari löscht Daten
+ * einer Seite, die sieben Tage nicht benutzt wurde — das betrifft die Seite im
+ * Browser, nicht die installierte App. Chrome räumt bei Platzmangel und lässt
+ * sich davon auf Android auch durch die Zusage nicht immer abhalten: Verlass
+ * ist nur auf eine Sicherung.
  */
 async function requestPersistence() {
   if (!navigator.storage || !navigator.storage.persist) return false;
@@ -2248,6 +2260,170 @@ async function storageInfo() {
     return { usage, quota };
   } catch {
     return null;
+  }
+}
+
+/* ==========================================================================
+   DATENVERLUST ERKENNEN
+
+   Räumt der Browser die Datenbank, sieht die App aus wie frisch installiert.
+   Damit sie das unterscheiden kann, liegt in der Datenbank eine Kennung und im
+   localStorage (den die Räumung stehen lässt) eine Merkhilfe: nur Anzahlen und
+   Zeitpunkte, keine Titel oder Namen. Anzahlen da, Kennung weg = Verlust.
+   Dazu ein kleines Startprotokoll, das den Ablauf hinterher erklärt.
+   ========================================================================== */
+
+const DATA_LINE_KEY = 'dataLine';          // Datensatz { key, id }: Kennung dieses Bestands
+const DATA_MEMO_KEY = 'bvg-data-memo';
+const START_LOG_KEY = 'bvg-start-log';
+const MAX_START_LOG = 30;
+const COUNTED_TYPES = { songs: 'song', recs: 'recording', loops: 'loop', notes: 'note', lyrics: 'lyricsNote', playlists: 'playlist' };
+
+/** Beim Start erkannter Verlust, { memo }; null, sobald entschieden ist, wie es weitergeht. */
+let dataLoss = null;
+
+function readLocalJson(key) {
+  try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
+}
+
+function writeLocalJson(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* voll oder privater Modus */ }
+}
+
+/** Die Merkhilfe, auf gültige Zahlen beschränkt; null, wenn es keine gibt. */
+function sanitizeDataMemo(raw) {
+  if (!isPlainObject(raw)) return null;
+  const memo = {};
+  for (const k of Object.keys(COUNTED_TYPES)) memo[k] = Number.isSafeInteger(raw[k]) && raw[k] > 0 ? raw[k] : 0;
+  memo.backupAt = typeof raw.backupAt === 'string' && !Number.isNaN(Date.parse(raw.backupAt)) ? raw.backupAt : null;
+  return memo;
+}
+
+function dataTotal(counts) {
+  return counts ? Object.keys(COUNTED_TYPES).reduce((n, k) => n + (counts[k] || 0), 0) : 0;
+}
+
+/** Ist der Bestand verloren gegangen? Rein (Selbsttest). */
+function isDataLoss({ memo, counts, hasLine, dbLoss }) {
+  if (dataTotal(counts)) return false;
+  return dbLoss === 'total' || (!hasLine && dataTotal(memo) > 0);
+}
+
+async function dataCounts() {
+  const out = {};
+  await withDb((db) => Promise.all(Object.entries(COUNTED_TYPES).map(async ([k, type]) => {
+    out[k] = await reqPromise(db.transaction('meta', 'readonly').objectStore('meta').index('type').count(IDBKeyRange.only(type)));
+  })));
+  return out;
+}
+
+/** „3 Songs, 7 RECs, 2 Notizen“ — nur, was es gibt. */
+function dataCountsText(counts) {
+  const words = {
+    songs: ['common.songOne', 'common.songMany'], recs: ['count.recOne', 'count.recMany'],
+    loops: ['count.loopOne', 'count.loopMany'], notes: ['count.noteOne', 'count.noteMany'],
+    lyrics: ['count.lyricsOne', 'count.lyricsMany'], playlists: ['count.playlistOne', 'count.playlistMany'],
+  };
+  return Object.entries(words).filter(([k]) => counts[k] > 0).map(([k, [one, many]]) => tPlural(counts[k], one, many)).join(', ');
+}
+
+/** Kennung dieses Bestands, bei Bedarf neu angelegt. */
+async function ensureDataLine() {
+  let id = null;
+  await tx('meta', 'readwrite', (meta) => {
+    meta.get(DATA_LINE_KEY).onsuccess = (e) => {
+      id = e.target.result?.id || null;
+      if (id) return;
+      id = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, '0')).join('');
+      meta.put({ key: DATA_LINE_KEY, id });
+    };
+  });
+  return id;
+}
+
+/** Beim Start: Verlust erkennen, sonst Kennung und Merkhilfe auf Stand bringen. */
+async function checkDataLine() {
+  try {
+    const [line, counts] = await Promise.all([DB.metaGet(DATA_LINE_KEY), dataCounts()]);
+    const memo = sanitizeDataMemo(readLocalJson(DATA_MEMO_KEY));
+    const lost = isDataLoss({ memo, counts, hasLine: !!line, dbLoss: dbDataLoss });
+    beginStartLog({ ...counts, dataLoss: dbDataLoss, lost });
+    if (lost) {
+      dataLoss = { memo: memo || {} };
+      logAppError('DATA-LOSS', new Error(`Datenbank leer, vorher ${dataTotal(memo)} Einträge`));
+      return;
+    }
+    await ensureDataLine();
+    saveDataMemo(counts);
+  } catch (err) {
+    console.warn('[daten] Prüfung beim Start', err);
+    beginStartLog({ readError: err?.name });
+  }
+}
+
+function saveDataMemo(counts) {
+  writeLocalJson(DATA_MEMO_KEY, { ...counts, backupAt: settings.lastBackupAt || null, at: new Date().toISOString() });
+}
+
+let dataMemoTimer = null;
+function updateDataMemoSoon() {
+  if (dataMemoTimer) return;
+  dataMemoTimer = setTimeout(async () => {
+    dataMemoTimer = null;
+    if (wipedElsewhere) return;
+    const counts = await dataCounts().catch(() => null);
+    // Nach einem Verlust die alten Zahlen behalten, bis hier wieder etwas liegt.
+    if (!counts || (dataLoss && !dataTotal(counts))) return;
+    if (dataLoss) await settleDataLoss();
+    saveDataMemo(counts);
+  }, 2000);
+}
+
+/** Entschieden (neu angefangen oder zurückgeholt): ab jetzt gilt dieser Bestand. */
+async function settleDataLoss() {
+  dataLoss = null;
+  await ensureDataLine();
+  saveDataMemo(await dataCounts());
+}
+
+/* Je Start eine Zeile: Zahlen, Zusagen des Browsers und Fehlernamen. */
+let startLogEntry = null;
+
+function beginStartLog(data) {
+  startLogEntry = { at: new Date().toISOString(), standalone: isStandalone(), ...data };
+  saveStartLog();
+  setTimeout(async () => {
+    const [persisted, info] = await Promise.all([
+      navigator.storage?.persisted?.().catch(() => null) ?? null, storageInfo(),
+    ]);
+    noteStartLog({ version: $('#app-version').textContent, persisted, usedMB: info ? Math.round(info.usage / 1e6) : null });
+  }, 6000);
+}
+
+function saveStartLog() {
+  const log = readLocalJson(START_LOG_KEY);
+  const older = (Array.isArray(log) ? log : []).filter((x) => isPlainObject(x) && x.at !== startLogEntry.at);
+  writeLocalJson(START_LOG_KEY, [startLogEntry, ...older].slice(0, MAX_START_LOG));
+}
+
+function noteStartLog(data) {
+  if (!startLogEntry || wipedElsewhere) return;
+  Object.assign(startLogEntry, data);
+  saveStartLog();
+}
+
+function startLogText() {
+  const log = readLocalJson(START_LOG_KEY);
+  if (!Array.isArray(log) || !log.length) return '';
+  return `\n\nStarts:\n${log.filter(isPlainObject).map(({ at, ...rest }) => `${at}  ${Object.entries(rest)
+    .filter(([, v]) => v !== null && v !== undefined && v !== false).map(([k, v]) => `${k}=${v}`).join(' ')}`).join('\n')}`;
+}
+
+function clearDataTraces() {
+  clearTimeout(dataMemoTimer);
+  startLogEntry = null;
+  for (const key of [DATA_MEMO_KEY, START_LOG_KEY]) {
+    try { localStorage.removeItem(key); } catch { /* z.B. privater Modus */ }
   }
 }
 
@@ -5711,6 +5887,7 @@ $('#btn-wipe').addEventListener('click', async () => {
     await DB.wipe();
     clearDebugLog();
     clearErrorLog();
+    clearDataTraces();
     try { sessionStorage.removeItem(COMPAT_UPDATE_FLAG); } catch { /* z.B. privater Modus */ }
     settings = { ...DEFAULT_SETTINGS };
     lastReport = null;
@@ -5779,6 +5956,7 @@ function onDataChanged(changes) {
     const type = c.store === 'meta' && (c.type || String(c.key ?? '').split(':')[0]);
     if (type && SHARED_TYPES.has(type)) otherWindowTypes.add(type);
   }
+  if (changes.some((c) => c.store === 'meta' && c.key !== DATA_LINE_KEY)) updateDataMemoSoon();
   // Gebündelt: ein Import schreibt in vielen kleinen Schritten.
   if (otherWindowTypes.size && !otherWindowTimer) {
     otherWindowTimer = setTimeout(() => {
@@ -10830,6 +11008,26 @@ function openImportView() {
   renderImportReport();
   renderImportStats();
   enterSubview($('#import-view'), $('#import-back'));
+  warnSeparateStorage().catch((err) => console.warn('[import] Hinweis', err));
+}
+
+/**
+ * Auf dem iPhone hat die installierte App ihren eigenen Speicher. Wer vor dem
+ * Installieren importiert, findet dort später nichts davon. Einmal je Gerät.
+ */
+async function warnSeparateStorage() {
+  if (!isIOSDevice || isStandalone() || settings.separateStorageSeen || storageUnavailable) return;
+  const hasData = dataTotal(await dataCounts()) > 0;
+  await saveSettings({ separateStorageSeen: true });
+  const ok = await confirmDialog({
+    title: t('ios.separateTitle'),
+    text: `${t('ios.separateStorage')} ${t(hasData ? 'ios.separateMove' : 'ios.separateFirst')}`,
+    okLabel: t(hasData ? 'backup.backupNow' : 'ios.separateShow'),
+    cancelLabel: t('ios.separateStay'),
+  });
+  if (!ok) return;
+  if (hasData) await quickBackup();
+  else openOnboarding();
 }
 
 function closeImportView() {
@@ -12565,7 +12763,9 @@ function showPlaceholderHint() {
   box.append(
     el('div', { style: 'display:flex; align-items:flex-start; gap:10px' },
       el('p', { class: 'grow', style: 'margin:0', text: t('player.placeholderHint') }),
-      closeBtn));
+      closeBtn),
+    el('button', { class: 'btn', type: 'button', style: 'margin-top:10px', text: t('player.repair'),
+      onclick: () => showView('import') }));
   box.hidden = false;
 }
 
@@ -14277,7 +14477,7 @@ async function storeTake(take, fileRec, recording) {
     // Der Entwurf belegt noch einmal denselben Platz. Einmal neu versuchen und
     // ihn in derselben Transaktion löschen: Scheitert auch das, bleibt er
     // erhalten und wird beim nächsten Start angeboten.
-    if (!take.draft || !/quota/i.test(`${err?.name} ${err?.message}`)) throw err;
+    if (!take.draft || !isDiskFullError(err)) throw err;
     const { id } = take.draft;
     await tx(['files', 'meta'], 'readwrite', (files, meta) => {
       meta.delete(recDraftRange(id)); meta.delete(`recDraft:${id}`);
@@ -15419,6 +15619,7 @@ async function onTakeSaveClick() {
       renderPendingTake();
     }
     banner(t('rec.saved'), { kind: 'ok' });
+    renewAutoBackupPermission();
     if (savingHost === 'recorder') {
       if (recorderOpen && recHost === 'recorder') history.back();
       if (playerSong?.id === song.id) await loadSongRecordings();
@@ -18276,6 +18477,7 @@ async function saveMarkdownEditor() {
     session.saving = false;
   }
   if (mdEditorSession === session) closeMarkdownEditor();
+  renewAutoBackupPermission();
 }
 
 /** Zurück-Geste bei offenem Editor: wie ✕. → true, wenn sie hier behandelt wurde. */
@@ -22249,7 +22451,16 @@ $('#btn-backup-export').addEventListener('click', async () => {
   const result = await showBackupOptionsDialog();
   if (!result) return;
   const { estimatedBytes, ...opts } = result;
+  await createManualBackup(opts, estimatedBytes);
+});
 
+/** „Jetzt sichern“: ohne Rückfrage alles, was sich nicht neu importieren lässt. */
+async function quickBackup() {
+  const est = await backupSizeEstimate();
+  await createManualBackup({ ...AUTO_BACKUP_DEFAULT_SCOPE, recordings: est.recCount > 0 }, est.textBytes + est.recAudioBytes);
+}
+
+async function createManualBackup(opts, estimatedBytes) {
   const showProgress = estimatedBytes > BACKUP_PROGRESS_THRESHOLD;
   const progress = showProgress ? showBackupProgressDialog(estimatedBytes) : null;
   const heavy = opts.songAudio || opts.recordings;
@@ -22270,9 +22481,20 @@ $('#btn-backup-export').addEventListener('click', async () => {
       try { await navigator.share({ files: [file], title: t('backup.shareTitle') }); shared = true; }
       catch (err) { if (err?.name === 'AbortError') return; }
     }
-    if (!shared) downloadBlob(new Blob(blobParts, { type: 'application/json' }), fileName);
+    const at = new Date().toISOString();
+    if (!shared) {
+      // Ob ein Download ankommt, erfährt die App nicht. Nur eine Sicherung, die
+      // es wirklich gibt, soll die Erinnerung stillen.
+      downloadBlob(new Blob(blobParts, { type: 'application/json' }), fileName);
+      const arrived = await confirmDialog({
+        title: t('backup.arrivedTitle'),
+        text: t('backup.arrivedText').replace('{file}', fileName),
+        okLabel: t('backup.arrivedYes'), cancelLabel: t('backup.arrivedNo'),
+      });
+      if (!arrived) { banner(t('backup.arrivedHelp'), { timeout: 12000 }); return; }
+    }
 
-    await saveSettings({ lastBackupAt: new Date().toISOString() });
+    await saveSettings({ lastBackupAt: at });
     renderBackupAge();
     updateBackupReminder();
     const parts = [];
@@ -22289,7 +22511,7 @@ $('#btn-backup-export').addEventListener('click', async () => {
     closeBanner?.();
     bannerError(t('backup.createFailed'), 'BACKUP-EXPORT', err);
   }
-});
+}
 
 $('#btn-backup-import').addEventListener('click', () => {
   startBackupRestore().catch((err) => bannerError(t('backup.restoreIncomplete'), 'BACKUP-RESTORE', err));
@@ -22711,6 +22933,29 @@ async function autoBackupPass(reason) {
   }
 }
 
+/**
+ * Gleich nach einem bewussten „Speichern“ die Ordner-Erlaubnis erneuern: Auf
+ * Android verfällt sie bei fast jedem App-Start, und fragen darf die App nur
+ * nach einem Fingertipp. Höchstens einmal je Sitzung, und nie im Weg.
+ */
+let autoBackupAsked = false;
+async function renewAutoBackupPermission() {
+  if (autoBackupAsked || !settings.autoBackupEnabled || !autoBackupSupported()) return;
+  try {
+    const dir = await autoBackupDirHandle();
+    if (!dir || await dir.queryPermission({ mode: 'readwrite' }) !== 'prompt') return;
+    if (navigator.userActivation && !navigator.userActivation.isActive) return;
+    autoBackupAsked = true;
+    if (await dir.requestPermission({ mode: 'readwrite' }) !== 'granted') return;
+    autoBackup.needsPermission = false;
+    renderAutoBackupUi();
+    updateBackupReminder();
+    await runAutoBackup('start');
+  } catch (err) {
+    console.warn('[auto-backup] Erlaubnis', err?.name);
+  }
+}
+
 function autoBackupErrorText(kind) {
   if (kind === 'permission') return t('autoBackup.failedPermission');
   if (kind === 'notFound') return t('autoBackup.failedNotFound').replace('{folder}', settings.autoBackupFolder || '');
@@ -22953,20 +23198,44 @@ async function startBackupRestore() {
  */
 async function startFirstRun() {
   try {
-    const [songs, recordings] = await Promise.all([DB.metaByType('song'), DB.metaByType('recording')]);
-    if (!songs.length && !recordings.length) {
-      const restore = await confirmDialog({
+    if (dataLoss) await offerDataLossRestore();
+    else if (!dataTotal(await dataCounts())) {
+      const choice = await choiceDialog({
         title: t('welcome.title'),
-        text: t('welcome.text'),
-        okLabel: t('welcome.restore'),
-        cancelLabel: t('welcome.fresh'),
+        text: `${t('welcome.text')}${isIOSDevice && isStandalone() ? ` ${t('welcome.textIos')}` : ''}`,
+        options: [
+          { value: 'fresh', label: t('welcome.fresh'), primary: true },
+          { value: 'restore', label: t('welcome.restore') },
+        ],
+        cancelLabel: null,
       });
-      if (restore) await startBackupRestore();
+      if (choice === 'restore') await startBackupRestore();
     }
   } catch (err) {
     logAppError('WILLKOMMEN', err);
   }
-  openOnboarding();
+  if (!settings.setupDoneAt) openOnboarding();
+}
+
+/** Der Browser hat die Daten gelöscht: sagen, was weg ist, und den Weg zurück anbieten. */
+async function offerDataLossRestore() {
+  const { memo } = dataLoss;
+  const list = dataCountsText(memo);
+  const text = [
+    t('loss.text'),
+    list ? t('loss.before').replace('{list}', list) : '',
+    memo.backupAt ? t('loss.backup').replace('{date}', new Date(memo.backupAt).toLocaleDateString(currentLocale(), { dateStyle: 'medium' })) : '',
+    t('loss.songs'),
+  ].filter(Boolean).join(' ');
+  const choice = await choiceDialog({
+    title: t('loss.title'), text,
+    options: [
+      { value: 'restore', label: t('welcome.restore'), primary: true },
+      { value: 'fresh', label: t('loss.fresh') },
+    ],
+    cancelLabel: t('common.later'),
+  });
+  if (choice === 'fresh' || (choice === 'restore' && await startBackupRestore())) await settleDataLoss();
 }
 
 function initAutoBackup() {
@@ -23495,7 +23764,13 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   const songAudioWithTracks = songAudioIn.filter((x) => Array.isArray(x?.tracks) && x.tracks.length).length;
   const ownScoresIn = songAudioIn.reduce((n, x) => n + (Array.isArray(x?.scores) ? x.scores.filter((sc) => sc?.own === true).length : 0), 0);
   const songMetaIn = Array.isArray(data.songs) ? data.songs : [];
-  const matched = loops.filter((l) => findSongByTitle(songs, l.songTitle ?? '')).length;
+  const foundIn = [
+    [songMetaIn.length, 'common.songOne', 'common.songMany'], [recordingsIn.length, 'count.recOne', 'count.recMany'],
+    [loops.length, 'count.loopOne', 'count.loopMany'], [notes.length, 'count.noteOne', 'count.noteMany'],
+    [lyricsNotes.length, 'count.lyricsOne', 'count.lyricsMany'], [playlists.length, 'count.playlistOne', 'count.playlistMany'],
+    [ownScoresIn, 'backup.createdOwnScoresOne', 'backup.createdOwnScoresMany'],
+  ].filter(([n]) => n).map(([n, one, many]) => tPlural(n, one, many));
+  if (songAudioWithTracks) foundIn.push(t('backup.restoreConfirmAudio').replace('{songs}', tPlural(songAudioWithTracks, 'common.songOne', 'common.songMany')));
 
   // Nur noch Zusammenführen — „Alles ersetzen" ist als Datenverlust-Falle
   // entfernt: wer wirklich bei null anfangen will, löscht vorher von Hand
@@ -23522,15 +23797,14 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     okLabel: t('rec.chain.importOk'),
   } : {
     title: t('backup.restoreConfirmTitle'),
-    text: t('backup.restoreConfirmFound').replace('{loops}', tPlural(loops.length, 'count.loopOne', 'count.loopMany')).replace('{notes}', tPlural(notes.length, 'count.noteOne', 'count.noteMany'))
-        .replace('{lyrics}', tPlural(lyricsNotes.length, 'count.lyricsOne', 'count.lyricsMany'))
-        .replace('{playlists}', tPlural(playlists.length, 'count.playlistOne', 'count.playlistMany'))
-        .replace('{recs}', recordingsIn.length ? t('backup.restoreConfirmRecs').replace('{recs}', tPlural(recordingsIn.length, 'count.recOne', 'count.recMany')) : '')
-        .replace('{audio}', (songAudioWithTracks ? t('backup.restoreConfirmAudio').replace('{songs}', tPlural(songAudioWithTracks, 'common.songOne', 'common.songMany')) : '')
-          + (!songAudioWithTracks && ownScoresIn ? t('backup.restoreConfirmOwnScores').replace('{scores}', tPlural(ownScoresIn, 'backup.createdOwnScoresOne', 'backup.createdOwnScoresMany')) : ''))
-        + ' '
-        + t('backup.restoreConfirmMatched').replace('{matched}', matched).replace('{unmatched}', loops.length - matched)
-        + (isPlainObject(data.practice) ? ` ${t('backup.restoreConfirmPractice')}` : ''),
+    text: [
+      foundIn.length ? t('backup.restoreConfirmFound').replace('{list}', foundIn.join(', ')) : '',
+      // Ohne Ton in der Datei ist das der wichtigste Satz: Sonst wirkt das
+      // Gerät nach dem Einspielen kaputt.
+      songMetaIn.length && !songAudioWithTracks ? t('backup.restoreConfirmNoAudio') : '',
+      isPlainObject(data.practice) ? t('backup.restoreConfirmPractice') : '',
+      t('backup.restoreConfirmKeep'),
+    ].filter(Boolean).join(' '),
     okLabel: t('common.merge'),
   });
   if (!ok) return false;
@@ -23814,7 +24088,8 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       songTitle: l.songTitle || '',      // bleibt erhalten, auch ohne Song
       name: l.name || 'Abschnitt',
       start: l.start, end: l.end,
-      createdAt: new Date().toISOString(),
+      // Zeitpunkt der Sicherung, nicht jetzt: der Loop ist ja gesichert.
+      createdAt: isoOrNow(data.exportedAt),
     });
     freshLoops++;
   }
@@ -24030,6 +24305,10 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   }
 
 
+  // Alles, was hier jetzt liegt, steht in der eingespielten Datei.
+  if (freshDevice && !pkg && !truncated && !Number.isNaN(Date.parse(data.exportedAt)) && !settings.lastBackupAt) {
+    await saveSettings({ lastBackupAt: data.exportedAt });
+  }
   await renderPlaylists();
   await renderSettings();
   if (truncated) banner(t('backup.restoreTruncated'), { kind: 'error', timeout: 0 });
@@ -24064,13 +24343,13 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   const nRecs = (n) => tPlural(n, 'count.recOne', 'count.recMany');
   const nSongs = (n) => tPlural(n, 'common.songOne', 'common.songMany');
   const nScores = (n) => tPlural(n, 'count.scoreOne', 'count.scoreMany');
-  banner(t('backup.restoreMain')
-      .replace('{loops}', nLoops(addedLoops))
-      .replace('{notes}', nNotes(addedNotes))
-      .replace('{playlists}', tPlural(addedPl, 'count.playlistOne', 'count.playlistMany'))
-    + (addedLyricsNotes ? t('backup.restoreLyrics').replace('{lyrics}', nLyrics(addedLyricsNotes)) : '')
-    + (addedRecordings ? t('backup.restoreRecs').replace('{recs}', nRecs(addedRecordings)) : '')
-    + (addedChains ? t('backup.restoreChains').replace('{chains}', tPlural(addedChains, 'rec.chain.countOne', 'rec.chain.countMany')) : '')
+  const addedList = [
+    [addedRecordings, nRecs], [addedLoops, nLoops], [addedNotes, nNotes], [addedLyricsNotes, nLyrics],
+    [addedPl, (n) => tPlural(n, 'count.playlistOne', 'count.playlistMany')],
+    [addedChains, (n) => tPlural(n, 'rec.chain.countOne', 'rec.chain.countMany')],
+  ].filter(([n]) => n).map(([n, text]) => text(n)).join(', ');
+  const needImport = songMetaIn.length > 0 && !songAudioWithTracks && songs.some((s) => !s.tracks?.length);
+  banner((addedList ? t('backup.restoreMain').replace('{list}', addedList) : t('backup.restoreNothing'))
     + (songsTouched.size ? t('backup.restoreSongs').replace('{songs}', nSongs(songsTouched.size)) : '')
     + (tracksRestored ? t('backup.restoreTracks').replace('{tracks}', tPlural(tracksRestored, 'count.trackOne', 'count.trackMany')) : '')
     + (scoresRestored ? t('backup.restoreScores').replace('{scores}', nScores(scoresRestored)) : '')
@@ -24085,8 +24364,9 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     + (discardedRecordings ? t('backup.restoreDiscardedRecs').replace('{recs}', nRecs(discardedRecordings)) : '')
     + (discardedTracks ? t('backup.restoreDiscardedTracks')
         .replace('{tracks}', tPlural(discardedTracks, 'count.trackOne', 'count.trackMany')) : '')
-    + (discardedScores ? t('backup.restoreDiscardedScores').replace('{scores}', nScores(discardedScores)) : ''),
-    { kind: 'ok' });
+    + (discardedScores ? t('backup.restoreDiscardedScores').replace('{scores}', nScores(discardedScores)) : '')
+    + (needImport ? ` ${t('backup.restoreImportSongs')}` : ''),
+    { kind: 'ok', ...(needImport ? { timeout: 0, action: { label: t('player.repair'), onClick: () => showView('import') } } : {}) });
   return true;
 }
 
@@ -24266,19 +24546,19 @@ async function updateBackupReminder() {
       text: days === null
         ? t('backup.reminderUnsaved').replace('{count}', tPlural(workCount, 'count.ownItemOne', 'count.ownItemMany'))
         : tPlural(days, 'backup.reminderDaysOne', 'backup.reminderDaysMany') }),
-    el('div', { style: 'display:flex; gap:8px' },
-      // Wo es geht, gleich die automatische Sicherung anbieten — dann kommt
-      // diese Erinnerung gar nicht erst wieder.
+    el('div', { style: 'display:flex; flex-wrap:wrap; gap:8px' },
+      el('button', { class: 'btn', type: 'button', text: t('backup.backupNow'),
+        onclick: () => {
+          box.hidden = true;
+          quickBackup().catch((err) => bannerError(t('backup.createFailed'), 'BACKUP-EXPORT', err));
+        } }),
       autoBackupSupported() && !settings.autoBackupEnabled
         ? el('button', { class: 'btn', type: 'button', text: t('autoBackup.setupTitle'),
           onclick: () => {
             box.hidden = true;
             setupAutoBackup().catch((err) => bannerError(t('autoBackup.failed'), 'AUTO-BACKUP', err));
           } })
-        : el('button', { class: 'btn', type: 'button', text: t('backup.backupNow'),
-          // Öffnet direkt den Sicherungs-Dialog — kein Umweg über die
-          // (zugeklappte) Einstellungs-Karte.
-          onclick: () => { box.hidden = true; $('#btn-backup-export').click(); } }),
+        : null,
       el('button', { class: 'btn', type: 'button', text: t('common.later'),
         onclick: () => { reminderDismissed = true; box.hidden = true; } })));
   box.hidden = false;
@@ -24288,9 +24568,10 @@ async function updateBackupReminder() {
    KOMPATIBILITÄTSHINWEIS — die App ist noch in Entwicklung; das Datenformat
    von Notizen/Liedtexten/Loops/RECs kann sich bis zur finalen Version noch
    ändern, sodass eine Übernahme beim Update nicht garantiert ist. Der
-   Hinweis erscheint bei der ersten Nutzung, nach einer Aktualisierung, die
+   Hinweis erscheint nach einer Aktualisierung, die
    das gespeicherte Datenformat ändert (DATA_VERSION, siehe unten), sowie nach
-   3, 7 und 30 Tagen — Tages-Schwellen je nur einmal
+   3, 7 und 30 Tagen — nicht gleich beim ersten Start, da gibt es noch nichts
+   zu verlieren — Tages-Schwellen je nur einmal
    (siehe settings.compatWarningsShown).
 
    Früher kam er nach JEDER Aktualisierung — bei mehreren Releases am Tag
@@ -24394,8 +24675,7 @@ function showCompatWarningDialog() {
 
 async function checkCompatWarning() {
   if (!settings.firstUseAt) {
-    await saveSettings({ firstUseAt: new Date().toISOString(), compatWarningsShown: [0] });
-    showCompatWarningDialog();
+    await saveSettings({ firstUseAt: new Date().toISOString(), compatWarningsShown: [] });
     return;
   }
 
@@ -25593,6 +25873,19 @@ function runSelfTests() {
     for (const e of [null, undefined, fehler('InvalidStateError', 'connection is closing'), fehler('AbortError', '')]) {
       if (isDiskFullError(e)) failed.push(`isDiskFullError: „${e?.name}“ fälschlich als voller Speicher erkannt`);
     }
+  }
+
+  checks++;
+  {
+    const memo = sanitizeDataMemo({ songs: 3, recs: 'x', loops: -1, notes: 2, titel: 'nein', backupAt: 'kein Datum' });
+    if (JSON.stringify(memo) !== '{"songs":3,"recs":0,"loops":0,"notes":2,"lyrics":0,"playlists":0,"backupAt":null}') failed.push(`sanitizeDataMemo: ${JSON.stringify(memo)}`);
+    for (const [args, expected] of [
+      [{ memo, counts: {}, hasLine: false }, true],                    // geräumt
+      [{ memo, counts: {}, hasLine: true }, false],                    // von Hand alles gelöscht
+      [{ memo: null, counts: {}, hasLine: false }, false],             // neu installiert
+      [{ memo: null, counts: {}, hasLine: true, dbLoss: 'total' }, true], // beschädigt
+      [{ memo, counts: { loops: 1 }, hasLine: false }, false],         // Bestand aus der Zeit vor der Kennung
+    ]) if (isDataLoss(args) !== expected) failed.push(`isDataLoss(${JSON.stringify(args)}) müsste ${expected} sein`);
   }
 
   // Umbenannter Song: unter dem früheren Titel weiter auffindbar, der genaue
@@ -30769,6 +31062,7 @@ function renderOnbInstall() {
   if (isIOSDevice) {
     host.append(el('div', { class: 'onb-note',
       text: t('onb.installIosNote') }));
+    host.append(el('div', { class: 'onb-note onb-note--warn', text: t('ios.separateStorage') }));
   }
 }
 
@@ -32005,6 +32299,7 @@ async function boot() {
   }
 
   await loadSettings();
+  if (!storageUnavailable && !settingsLoadFailed) await checkDataLine();
   dataFormatChanged = await runDataMigrations().catch((err) => {
     console.error('[data-migration]', err);
     return false;
@@ -32071,7 +32366,7 @@ async function boot() {
     // auf den Lesefehler samt Hintergrund-Neuversuch.
     requestPersistence();
     showSettingsLoadFailed();
-  } else if (!settings.setupDoneAt) {
+  } else if (!settings.setupDoneAt || dataLoss) {
     // Die Ersteinrichtung fragt die dauerhafte Speicherung selbst — mit
     // Fingertipp, was manche Browser voraussetzen. Der Kompatibilitätshinweis
     // kommt hier erst nach dem Schließen (closeOnboarding), damit er nicht
