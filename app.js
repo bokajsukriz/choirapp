@@ -23386,6 +23386,7 @@ const BACKUP_AUDIO_B64_MARKER_BYTES = new TextEncoder().encode(BACKUP_AUDIO_B64_
 const BACKUP_AUDIO_B64_PLACEHOLDER_PREFIX = '@B64#';
 /** Obergrenze für alles außer den ausgelagerten Audiodaten einer Sicherung. */
 const BACKUP_MAX_SKELETON_BYTES = 64 * 1024 * 1024;
+const BACKUP_MAX_UNREAD_IN_ROW = 3;
 const BACKUP_READ_CHUNK = 8 * 1024 * 1024;
 const JSON_QUOTE_BYTE = 0x22; // '"' — Base64 selbst enthält nie ein Anführungszeichen.
 
@@ -23559,7 +23560,7 @@ async function scanBackupFile(file, onProgress) {
   const spanOf = (placeholder) => {
     const idx = Number(String(placeholder).slice(BACKUP_AUDIO_B64_PLACEHOLDER_PREFIX.length));
     const span = Number.isInteger(idx) ? spans[idx] : null;
-    if (!span || span.end < 0) throw new Error('Beschädigte Sicherung: Audiodaten nicht gefunden.');
+    if (!span || span.end < 0) throw new BackupReadError('Beschädigte Sicherung: Audiodaten nicht gefunden.', 'backup.invalidFile');
     return span;
   };
   const isPlaceholder = (value) => String(value).startsWith(BACKUP_AUDIO_B64_PLACEHOLDER_PREFIX);
@@ -23575,7 +23576,10 @@ async function scanBackupFile(file, onProgress) {
       const parts = [];
       const step = (BASE64_CHUNK_BYTES / 3) * 4;
       for (let pos = start; pos < end; pos += step) {
-        parts.push(new Blob([base64ToBytes(await readTextBlob(file.slice(pos, Math.min(pos + step, end))))]));
+        const to = Math.min(pos + step, end);
+        const raw = await file.slice(pos, to).arrayBuffer();
+        if (raw.byteLength !== to - pos) throw new Error('Sicherung nur teilweise lesbar.');
+        parts.push(new Blob([base64ToBytes(new TextDecoder('latin1').decode(raw))]));
       }
       return new Blob(parts, { type: mimeType });
     },
@@ -24170,7 +24174,7 @@ function showProgressCard(title, text) {
       detail.textContent = detailText;
     },
     close() { if (open) layer.remove(); open = false; },
-    finish(message, action = null) {
+    finish(message, action = null, kind = 'ok') {
       if (!open) return;
       this.close();
       const full = progressWave();
@@ -24182,7 +24186,7 @@ function showProgressCard(title, text) {
       const ok = el('button', { class: 'btn btn--primary btn--block', type: 'button', text: t('common.ok'), onclick: done });
       const result = el('div', { class: 'overlay', 'aria-label': splitLead(message)[0] }, el('div', { class: 'dialog ink-card ink-card--window' },
         full.node,
-        el('div', { class: 'ink-card-result' }, cardBadge('ok'), cardText(message)),
+        el('div', { class: 'ink-card-result' }, cardBadge(kind), cardText(message)),
         action ? el('button', { class: 'btn btn--primary btn--block', type: 'button', text: action.label, onclick: () => { done(); action.onClick(); } }) : null,
         action ? el('button', { class: 'ink-card-quiet', type: 'button', text: t('common.ok'), onclick: done }) : ok));
       mountModal(result, { onEscape: done });
@@ -25517,7 +25521,7 @@ async function restoreBackup(data, audio = {}, opts = {}) {
   try {
     return await withScreenAwake(() => restoreBackupNow(data, counted, {
       ...opts, onStart,
-      onDone: (message, done) => (progress ? progress.finish(message, done.action) : banner(message, done)),
+      onDone: (message, done) => (progress ? progress.finish(message, done.action, done.kind) : banner(message, done)),
     }));
   } finally {
     progress?.close();
@@ -25634,13 +25638,30 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
 
   // Inhalt eines Eintrags als geprüfter Blob; null, wenn er fehlt, beschädigt
   // ist oder nicht zum Dateityp passt — das kostet dann nur diesen Eintrag.
+  // undefined, wenn das Gerät ihn nicht lesen konnte (etwa, weil es voll ist):
+  // Das liegt nicht an der Datei. Geht es mehrmals hintereinander schief,
+  // endet das Einspielen, statt den Rest der Sicherung zu überspringen.
+  let unread = 0, unreadInRow = 0, unreadError = null;
+  let saveRead = async () => {};
   const mediaBlob = async (entry, mimeType, kind) => {
-    try {
-      const blob = await resolveAudioBlob(entry.audioBase64, mimeType);
-      return blob.size && await validateImportedMediaBlob(blob, kind) ? blob : null;
-    } catch (err) {
-      console.warn('[backup] Eintrag nicht lesbar', err);
-      return null;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const blob = await resolveAudioBlob(entry.audioBase64, mimeType);
+        const fits = blob.size && await validateImportedMediaBlob(blob, kind);
+        unreadInRow = 0;
+        return fits ? blob : null;
+      } catch (err) {
+        console.warn('[backup] Eintrag nicht lesbar', err);
+        if (err?.name === 'InvalidCharacterError' || err instanceof BackupReadError) return null;
+        if (attempt < 2) { await new Promise((ok) => setTimeout(ok, 500)); continue; }
+        unread++;
+        unreadError = err;
+        if (++unreadInRow >= BACKUP_MAX_UNREAD_IN_ROW) {
+          await saveRead().catch(() => {}); // was schon gelesen ist, noch ablegen
+          throw err;
+        }
+        return undefined;
+      }
     }
   };
   const audioMime = (v, fallback) => (typeof v === 'string' && v.length <= 100 && v.startsWith('audio/') ? v : fallback);
@@ -25689,6 +25710,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       batch = new Map(); bytes = 0; count = 0; pendingSongs = [];
       dropSongCache();
     };
+    saveRead = flush;
     for (const s of songAudioIn) {
       const tracksIn = listOf(s?.tracks), scoresIn = listOf(s?.scores);
       if (!s || typeof s.title !== 'string' || !s.title.trim() || s.title.length > BACKUP_MAX_TITLE_LEN
@@ -25756,7 +25778,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
           if (present.has(x) || here.length >= wanted.get(voice)) continue;
           if (song.tracks.length >= BACKUP_MAX_TRACKS_PER_SONG) { discardedTracks++; continue; }
           const blob = await mediaBlob(x, audioMime(x.mimeType, 'audio/mpeg'), 'audio');
-          if (!blob) { discardedTracks++; continue; }
+          if (!blob) { if (blob === null) discardedTracks++; continue; }
           await place(blob, fileName, 'tracks', {
             voice, label: VOICE_LABEL[voice] || voice, durationSec: null, sourceRevision: newSourceRevision(),
           });
@@ -25777,7 +25799,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
         }
         if (song.scores.length >= BACKUP_MAX_SCORES_PER_SONG) { discardedScores++; continue; }
         const blob = await mediaBlob(sc, 'application/pdf', 'pdf');
-        if (!blob) { discardedScores++; continue; }
+        if (!blob) { if (blob === null) discardedScores++; continue; }
         await place(blob, fileName, 'scores', own ? { own: true } : {});
         got = true;
       }
@@ -26002,7 +26024,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       }
       const mimeType = r.mimeType || 'audio/webm';
       const blob = await mediaBlob(r, mimeType, 'audio');
-      if (!blob) { discardedRecordings++; continue; }
+      if (!blob) { if (blob === null) discardedRecordings++; continue; }
       // Ein Paket bringt seinen Song mit: ohne ihn bliebe das Paket unsichtbar
       // liegen. Wie beim Import einer einzelnen REC-Datei als Platzhalter.
       if (pkg && !song && r.songTitle) {
@@ -26054,6 +26076,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   }
 
   await restoreSongFiles(false);
+  if (pkg && unread) throw unreadError;
   // Was oben noch keinen Song hatte, kann durch die Songdateien einen haben.
   for (const reconnect of [reconnectPendingLoops, () => reconnectPendingByType('note'), () => reconnectPendingByType('lyricsNote'), reconnectPendingRecordings]) {
     relinked += await reconnect().catch((err) => { console.warn('[backup] verbinden', err); return 0; });
@@ -26139,7 +26162,10 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   ].filter(([n]) => n).map(([n, text]) => text(n)).join(', ');
   const needImport = songMetaIn.length > 0 && !songAudioWithTracks && songs.some((s) => !s.tracks?.length);
   const nothingNew = !addedList && !songsTouched.size && !tracksRestored && !scoresRestored && !practiceRestored.tools && !practiceRestored.progress;
-  onDone((addedList ? t('backup.restoreMain').replace('{list}', addedList) : nothingNew ? t('backup.restoreNothing') : '')
+  const discarded = discardedSongAudio + discardedRecordings + discardedTracks + discardedScores;
+  if (unread) logAppError('BACKUP-UNREAD', unreadError);
+  onDone((unread ? `${t('backup.restoreUnread').replace('{files}', tPlural(unread, 'count.fileOne', 'count.fileMany'))} ` : '')
+    + (addedList ? t('backup.restoreMain').replace('{list}', addedList) : nothingNew ? t('backup.restoreNothing') : '')
     + (songsTouched.size ? t('backup.restoreSongs').replace('{songs}', nSongs(songsTouched.size)) : '')
     + (tracksRestored ? t('backup.restoreTracks').replace('{tracks}', tPlural(tracksRestored, 'count.trackOne', 'count.trackMany')) : '')
     + (scoresRestored ? t('backup.restoreScores').replace('{scores}', nScores(scoresRestored)) : '')
@@ -26155,8 +26181,9 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     + (discardedTracks ? t('backup.restoreDiscardedTracks')
         .replace('{tracks}', tPlural(discardedTracks, 'count.trackOne', 'count.trackMany')) : '')
     + (discardedScores ? t('backup.restoreDiscardedScores').replace('{scores}', nScores(discardedScores)) : '')
+    + (discarded && !unread ? t('backup.restoreDiscardedHint') : '')
     + (needImport ? ` ${t('backup.restoreImportSongs')}` : ''),
-    { kind: 'ok', ...(needImport ? { timeout: 0, action: { label: t('player.repair'), onClick: () => showView('import') } } : {}) });
+    { kind: unread || discarded ? 'error' : 'ok', ...(unread || discarded ? { timeout: 0 } : {}), ...(needImport ? { timeout: 0, action: { label: t('player.repair'), onClick: () => showView('import') } } : {}) });
   return true;
 }
 

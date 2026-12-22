@@ -133,6 +133,34 @@ const laeufe = {
       const vorher = (await bestand()).recs[0].at(-1), { text } = await sichern({ recordings: true }); await __t.DB.metaDelete('recording:g'); await einspielen(text); return (await bestand()).recs[0]?.at(-1) === vorher;
     }), true, 'Große Datei kommt verändert zurück');
   },
+  // Das Handy ist voll: Dateien lassen sich vorübergehend nicht lesen.
+  async nichtLesbar() {
+    const p = await geraet(), alt = await p.evaluate(async () => {
+      for (const n of [1, 2, 3, 4, 5, 6]) {
+        const s = await __t.createPlaceholderSong(`Lied ${n}`), blob = ton(n + 1);
+        await __t.DB.metaPut({ ...s, tracks: [{ fileKey: await ablegen(blob, 'a'), fileName: 'Alt.wav', voice: 'ALT', label: 'Alt', size: blob.size }] });
+      }
+      return sichern({ songAudio: true });
+    });
+    // `kaputt(n)`: scheitert der n-te Leseversuch?
+    const lauf = async (seite, kaputt) => seite.evaluate(async ([text, quelle]) => {
+      const kaputt = new Function('n', `return ${quelle}`); let n = 0;
+      const { data, truncated, ...audio } = await __t.readBackupFile(new File([text], 'x.json')); const lesen = audio.resolveAudioBlob;
+      audio.resolveAudioBlob = (...a) => (kaputt(++n) ? Promise.reject(new DOMException('x', 'NotReadableError')) : lesen(...a));
+      document.querySelectorAll('.banner').forEach((x) => x.remove());
+      const abbruch = await __t.restoreBackup(data, audio, { truncated }).then(() => false, () => true);
+      return [abbruch, (await bestand()).songs.filter((s) => s[3].length).length, document.querySelector('#banners').innerText.replace(/\s+/g, ' ')];
+    }, [alt.text, kaputt]);
+    const [a, b, c] = await Promise.all([geraet(), geraet(), geraet()]);
+    await Promise.all([
+      (async () => { const [ab, n, text] = await lauf(a, 'n === 2'); gleich([ab, n, /Nicht gelesen|verworfen/.test(text)], [false, 6, false], `Einzelner Lesefehler wird wiederholt (${text})`); })(),
+      (async () => { const [ab, n, text] = await lauf(b, 'n === 2 || n === 3'); gleich([ab, n, /Nicht gelesen: 1 Datei\./.test(text), /beschädigt/.test(text)], [false, 5, true, false], `Eine Datei nicht lesbar (${text})`); })(),
+      (async () => {
+        const [ab, n] = await lauf(c, 'n > 2'); gleich([ab, n], [true, 2], 'Dauerhaft nicht lesbar: Abbruch, Gelesenes bleibt');
+        const [ab2, n2] = await lauf(c, 'false'); gleich([ab2, n2, await c.evaluate(() => bestand())], [false, 6, await p.evaluate(() => bestand())], 'Danach noch einmal einspielen: vollständig, nichts doppelt');
+      })(),
+    ]);
+  },
 };
 const t0 = Date.now();
 await Promise.all(Object.entries(laeufe).map(([name, f]) => f().catch((e) => fehler.push(`${name}: ${e.message.slice(0, 400)}`))));
