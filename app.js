@@ -341,16 +341,18 @@ function clearErrorLog() {
  */
 function bannerError(text, code, err, opts = {}) {
   logAppError(code, err);
+  if (isDiskFullError(err)) text = `${text} ${t('msg.diskFullHint')}`;
   return banner(`${text} (Code ${code})`, { ...opts, kind: 'error' });
 }
 
+/** Zum Weitergeben, deshalb ohne die Datei- und Songnamen, die in den Meldungen stecken können. */
 function errorLogText() {
   if (!errorLog.length) return 'Keine Fehler aufgezeichnet.';
   return errorLog.map((e) => {
     const time = new Date(e.time).toLocaleString(currentLocale());
-    const tech = [e.name, e.message].filter(Boolean).join(': ');
+    const tech = [e.name, redactErrorMessage(e.message)].filter(Boolean).join(': ');
     return `${time} · ${e.code}${tech ? ` · ${tech}` : ''}`;
-  }).join('\n');
+  }).join('\n') + startLogText();
 }
 
 function renderErrorLog() {
@@ -443,7 +445,7 @@ function debugLogText() {
     const extra = Object.entries(rest).map(([k, v]) => `${k}=${v}`).join(' ');
     return `+${t}ms  ${event}${extra ? '  ' + extra : ''}`;
   });
-  return header + lines.join('\n');
+  return header + lines.join('\n') + startLogText();
 }
 
 function clearDebugLog() {
@@ -997,6 +999,7 @@ overlay.addEventListener('click', (e) => { if (e.target === overlay) closeDialog
 const DB_NAME    = 'chor-app';
 const DB_VERSION = 1;
 let dbPromise = null;
+let dbDataLoss = null; // 'total', wenn der Browser eine beschädigte Datenbank geleert hat
 
 /**
  * true, wenn der Browser IndexedDB gar nicht anbietet oder den Zugriff
@@ -1040,8 +1043,11 @@ function openDB() {
       return;
     }
 
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (e) => {
       const db = req.result;
+      // Chromium legt eine beschädigte Datenbank stillschweigend leer neu an
+      // und verrät es nur hier.
+      if (e.dataLoss && e.dataLoss !== 'none') dbDataLoss = e.dataLoss;
       if (!db.objectStoreNames.contains('files')) {
         db.createObjectStore('files', { keyPath: 'key' });
       }
@@ -1069,6 +1075,7 @@ function openDB() {
       // Neuladen (LOG-5).
       db.onclose = () => {
         dlog('db:closed', {});
+        noteStartLog({ dbClosed: true });
         if (dbPromise === thisOpen) dbPromise = null;
       };
       resolve(db);
@@ -1115,16 +1122,69 @@ async function tx(storeNames, mode, fn) {
   return withDb((db) => txOn(db, storeNames, mode, fn));
 }
 
+/**
+ * Merkt sich, was eine Schreibtransaktion ändert, und meldet es nach ihrem
+ * Abschluss einmal an onDataChanged(). An dieser einen Stelle hängt alles, was
+ * vom Bestand abgeleitet ist, damit kein Aufrufer es vergessen kann.
+ */
+function watchWrites(stores) {
+  const changes = [];
+  const proto = IDBObjectStore.prototype;
+  for (const store of stores) {
+    const note = (op, method, keyOf) => {
+      store[method] = (...args) => {
+        changes.push({ store: store.name, op, ...keyOf(args[0]) });
+        return proto[method].apply(store, args);
+      };
+    };
+    const ofRecord = (r) => ({ key: r?.key, type: r?.type || null });
+    note('put', 'put', ofRecord);
+    note('put', 'add', ofRecord);
+    note('delete', 'delete', (key) => ({ key }));
+    note('clear', 'clear', () => ({}));
+  }
+  return () => { if (changes.length) onDataChanged(changes); };
+}
+
+/**
+ * Lehnt erst beim Abbruch ab und nennt den Grund. Im `error`-Ereignis ist
+ * `t.error` noch leer, nur die Anfrage selbst kennt ihn — so meldet Safari
+ * vollen Speicher.
+ */
+function rejectWithCause(t, reject) {
+  let cause = null;
+  t.onerror = (e) => { cause = cause || e.target?.error || null; };
+  t.onabort = () => {
+    const err = t.error || cause || new Error('Transaktion abgebrochen');
+    noteStartLog({ writeError: `${err.name}${isDiskFullError(err) ? ' (voll)' : ''}`, writeErrorAt: Date.now() });
+    reject(err);
+  };
+}
+
+/**
+ * Ist das Gerät voll? Nur Safari und das Öffnen der Datenbank melden das mit
+ * dem vorgesehenen Fehlernamen; Chromium nennt es beim Schreiben „Failed to
+ * write blobs“ oder nur im Text. Schätzungen des freien Platzes helfen nicht.
+ */
+function isDiskFullError(err) {
+  for (let e = err, n = 0; e && n < 4; e = e.cause, n++) {
+    if (e.name === 'QuotaExceededError') return true;
+    if (/NO_SPACE|failed to write blobs|full disk|disk (is )?full|no space left|not enough (disk |storage )?space/i.test(String(e.message || ''))) return true;
+  }
+  return false;
+}
+
 function txOn(db, storeNames, mode, fn) {
   const names = Array.isArray(storeNames) ? storeNames : [storeNames];
   return new Promise((resolve, reject) => {
     const t = db.transaction(names, mode);
+    const stores = names.map((n) => t.objectStore(n));
+    const written = mode === 'readwrite' ? watchWrites(stores) : null;
     let out;
-    t.oncomplete = () => resolve(out);
-    t.onerror    = () => reject(t.error);
-    t.onabort    = () => reject(t.error || new Error('Transaktion abgebrochen'));
+    t.oncomplete = () => { written?.(); resolve(out); };
+    rejectWithCause(t, reject);
     try {
-      out = fn(...names.map((n) => t.objectStore(n)), t);
+      out = fn(...stores, t);
     } catch (err) {
       try { t.abort(); } catch { /* bereits beendet */ }
       reject(err);
@@ -1361,6 +1421,7 @@ const DEFAULT_SETTINGS = {
   keepScreenOn: false,        // Bildschirm im Player nicht sperren lassen
   shuffleMode: false,         // zufälliges statt geordnetes „nächstes Lied"
   lastImportAt: null,         // Zeitpunkt des letzten erfolgreichen Imports
+  separateStorageSeen: false, // Hinweis „installierte App hat eigenen Speicher“ (iPhone) schon gezeigt
   debugLog: false,            // Diagnose-Log für schwer reproduzierbare Fehler (Beta)
   defaultPlayerTab: 'loops',  // Reiter, der beim Öffnen eines Songs zuerst erscheint
   accentColor: '#F868B0',     // Akzentfarbe — siehe ACCENT_PRESETS/applyAccentColor
@@ -2038,6 +2099,7 @@ function applySettingsSideEffects(patch) {
    in den Vordergrund kommt. Klappt es, werden die echten Einstellungen
    übernommen und der Hinweis verschwindet. */
 let closeSettingsLoadBanner = null;
+let diskFullAtStart = false;
 let settingsRetryTimer = null;
 /** Patches, die während settingsLoadFailed nur im Speicher landen konnten. */
 let pendingSettingsPatch = {};
@@ -2046,7 +2108,7 @@ const SETTINGS_RETRY_DELAYS_MS = [3000, 10000, 30000];
 function showSettingsLoadFailed() {
   if (!closeSettingsLoadBanner) {
     logAppError('SETTINGS-LOAD', new Error('settings read failed twice'));
-    closeSettingsLoadBanner = banner(t('msg.settingsLoadFailed'), {
+    closeSettingsLoadBanner = banner(t(diskFullAtStart ? 'msg.diskFull' : 'msg.settingsLoadFailed'), {
       kind: 'error',
       timeout: 0,
       action: { label: t('common.reload'), onClick: () => location.reload() },
@@ -2143,11 +2205,31 @@ async function saveSettings(patch) {
   }
   applySettingsSideEffects(patch);
   try {
-    await DB.metaPut(settings);
+    await writeSettingsPatch(patch);
   } catch (err) {
+    // Beim nächsten Speichern noch einmal mitgeben.
+    pendingSettingsPatch = { ...pendingSettingsPatch, ...patch };
     bannerError(t('msg.settingSaveFailed'), 'SETTINGS-SAVE', err);
   }
   return settings;
+}
+
+/**
+ * Nur die geänderten Felder auf den gespeicherten Datensatz anwenden, Lesen und
+ * Schreiben in einer Transaktion. Ein zweites offenes Fenster schriebe sonst
+ * seinen alten Gesamtstand über das, was hier gerade geändert wurde.
+ */
+async function writeSettingsPatch(patch) {
+  const retried = pendingSettingsPatch;
+  const all = { ...retried, ...patch };
+  await tx('meta', 'readwrite', (meta) => {
+    meta.get(SETTINGS_KEY).onsuccess = (e) => {
+      const stored = e.target.result;
+      meta.put({ ...(stored || settings), ...all, key: SETTINGS_KEY, type: 'settings' });
+    };
+  });
+  if (pendingSettingsPatch === retried) pendingSettingsPatch = {};
+  tellOtherWindows({ type: 'settings', patch: all });
 }
 
 /* ==========================================================================
@@ -2155,9 +2237,11 @@ async function saveSettings(patch) {
    ========================================================================== */
 
 /**
- * Bittet den Browser, die Daten dauerhaft zu behalten. Ohne das räumt iOS die
- * Daten einer Web-App nach 7 Tagen ohne Benutzung ab — bei 2 GB Aufnahmen ein
- * schmerzhafter Verlust.
+ * Bittet den Browser, die Daten dauerhaft zu behalten. Safari löscht Daten
+ * einer Seite, die sieben Tage nicht benutzt wurde — das betrifft die Seite im
+ * Browser, nicht die installierte App. Chrome räumt bei Platzmangel und lässt
+ * sich davon auf Android auch durch die Zusage nicht immer abhalten: Verlass
+ * ist nur auf eine Sicherung.
  */
 async function requestPersistence() {
   if (!navigator.storage || !navigator.storage.persist) return false;
@@ -2178,6 +2262,623 @@ async function storageInfo() {
   } catch {
     return null;
   }
+}
+
+/* ==========================================================================
+   DATENVERLUST ERKENNEN
+
+   Räumt der Browser die Datenbank, sieht die App aus wie frisch installiert.
+   Damit sie das unterscheiden kann, liegt in der Datenbank eine Kennung und im
+   localStorage (den die Räumung stehen lässt) eine Merkhilfe: nur Anzahlen und
+   Zeitpunkte, keine Titel oder Namen. Anzahlen da, Kennung weg = Verlust.
+   Dazu ein kleines Startprotokoll, das den Ablauf hinterher erklärt.
+   ========================================================================== */
+
+const DATA_LINE_KEY = 'dataLine';          // Datensatz { key, id }: Kennung dieses Bestands
+const DATA_MEMO_KEY = 'bvg-data-memo';
+const START_LOG_KEY = 'bvg-start-log';
+const MAX_START_LOG = 30;
+const COUNTED_TYPES = { songs: 'song', recs: 'recording', loops: 'loop', notes: 'note', lyrics: 'lyricsNote', playlists: 'playlist' };
+
+/** Beim Start erkannter Verlust, { memo }; null, sobald entschieden ist, wie es weitergeht. */
+let dataLoss = null;
+
+function readLocalJson(key) {
+  try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
+}
+
+function writeLocalJson(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* voll oder privater Modus */ }
+}
+
+/** Die Merkhilfe, auf gültige Zahlen beschränkt; null, wenn es keine gibt. */
+function sanitizeDataMemo(raw) {
+  if (!isPlainObject(raw)) return null;
+  const memo = {};
+  for (const k of Object.keys(COUNTED_TYPES)) memo[k] = Number.isSafeInteger(raw[k]) && raw[k] > 0 ? raw[k] : 0;
+  memo.backupAt = typeof raw.backupAt === 'string' && !Number.isNaN(Date.parse(raw.backupAt)) ? raw.backupAt : null;
+  return memo;
+}
+
+function dataTotal(counts) {
+  return counts ? Object.keys(COUNTED_TYPES).reduce((n, k) => n + (counts[k] || 0), 0) : 0;
+}
+
+/** Ist der Bestand verloren gegangen? Rein (Selbsttest). */
+function isDataLoss({ memo, counts, hasLine, dbLoss }) {
+  if (dataTotal(counts)) return false;
+  return dbLoss === 'total' || (!hasLine && dataTotal(memo) > 0);
+}
+
+async function dataCounts() {
+  const out = {};
+  await withDb((db) => Promise.all(Object.entries(COUNTED_TYPES).map(async ([k, type]) => {
+    out[k] = await reqPromise(db.transaction('meta', 'readonly').objectStore('meta').index('type').count(IDBKeyRange.only(type)));
+  })));
+  return out;
+}
+
+/** „3 Songs, 7 RECs, 2 Notizen“ — nur, was es gibt. */
+function dataCountsText(counts) {
+  const words = {
+    songs: ['common.songOne', 'common.songMany'], recs: ['count.recOne', 'count.recMany'],
+    loops: ['count.loopOne', 'count.loopMany'], notes: ['count.noteOne', 'count.noteMany'],
+    lyrics: ['count.lyricsOne', 'count.lyricsMany'], playlists: ['count.playlistOne', 'count.playlistMany'],
+  };
+  return Object.entries(words).filter(([k]) => counts[k] > 0).map(([k, [one, many]]) => tPlural(counts[k], one, many)).join(', ');
+}
+
+/** Kennung dieses Bestands, bei Bedarf neu angelegt. */
+async function ensureDataLine() {
+  let id = null;
+  await tx('meta', 'readwrite', (meta) => {
+    meta.get(DATA_LINE_KEY).onsuccess = (e) => {
+      id = e.target.result?.id || null;
+      if (id) return;
+      id = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, '0')).join('');
+      meta.put({ key: DATA_LINE_KEY, id });
+    };
+  });
+  return id;
+}
+
+/** Beim Start: Verlust erkennen, sonst Kennung und Merkhilfe auf Stand bringen. */
+async function checkDataLine() {
+  try {
+    const [line, counts] = await Promise.all([DB.metaGet(DATA_LINE_KEY), dataCounts()]);
+    const memo = sanitizeDataMemo(readLocalJson(DATA_MEMO_KEY));
+    // Nur bei leerem Bestand nachsehen: Liegt in der Schutzkopie noch etwas von
+    // einem anderen Bestand, ging auch dann etwas verloren, wenn die Merkhilfe fehlt.
+    const kept = dataTotal(counts) ? null : await peekSafetyCopy();
+    const copy = kept && kept.line !== line?.id ? copyCounts(kept.records) : null;
+    const lost = isDataLoss({ memo, counts, hasLine: !!line, dbLoss: dbDataLoss }) || dataTotal(copy) > 0;
+    beginStartLog({ ...counts, dataLoss: dbDataLoss, lost, copyKept: dataTotal(copy) || null });
+    if (lost) {
+      dataLoss = { memo: memo || {}, copy: dataTotal(copy) ? copy : null };
+      logAppError('DATA-LOSS', new Error(`Datenbank leer, vorher ${dataTotal(memo)} Einträge`));
+      return;
+    }
+    await ensureDataLine();
+    saveDataMemo(counts);
+  } catch (err) {
+    console.warn('[daten] Prüfung beim Start', err);
+    beginStartLog({ readError: err?.name });
+  }
+}
+
+function saveDataMemo(counts) {
+  writeLocalJson(DATA_MEMO_KEY, { ...counts, backupAt: settings.lastBackupAt || null, at: new Date().toISOString() });
+}
+
+let dataMemoTimer = null;
+function updateDataMemoSoon() {
+  if (dataMemoTimer) return;
+  dataMemoTimer = setTimeout(async () => {
+    dataMemoTimer = null;
+    if (wipedElsewhere) return;
+    const counts = await dataCounts().catch(() => null);
+    // Nach einem Verlust die alten Zahlen behalten, bis hier wieder etwas liegt.
+    if (!counts || (dataLoss && !dataTotal(counts))) return;
+    if (dataLoss) await settleDataLoss();
+    saveDataMemo(counts);
+  }, 2000);
+}
+
+/** Entschieden (neu angefangen oder zurückgeholt): ab jetzt gilt dieser Bestand. */
+async function settleDataLoss() {
+  dataLoss = null;
+  scheduleSafetyCopy(COPY_START_DELAY_MS);
+  await ensureDataLine();
+  saveDataMemo(await dataCounts());
+}
+
+/* Je Start eine Zeile: Zahlen, Zusagen des Browsers und Fehlernamen. */
+let startLogEntry = null;
+
+function beginStartLog(data) {
+  startLogEntry = { at: new Date().toISOString(), standalone: isStandalone(), ...data };
+  saveStartLog();
+  setTimeout(async () => {
+    const [persisted, info] = await Promise.all([
+      navigator.storage?.persisted?.().catch(() => null) ?? null, storageInfo(),
+    ]);
+    noteStartLog({ version: $('#app-version').textContent, persisted, copyPersisted: safetyCopy.isProtected, usedMB: info ? Math.round(info.usage / 1e6) : null });
+  }, 6000);
+}
+
+function saveStartLog() {
+  const log = readLocalJson(START_LOG_KEY);
+  const older = (Array.isArray(log) ? log : []).filter((x) => isPlainObject(x) && x.at !== startLogEntry.at);
+  writeLocalJson(START_LOG_KEY, [startLogEntry, ...older].slice(0, MAX_START_LOG));
+}
+
+function noteStartLog(data) {
+  if (!startLogEntry || wipedElsewhere) return;
+  Object.assign(startLogEntry, data);
+  saveStartLog();
+}
+
+function startLogText() {
+  const log = readLocalJson(START_LOG_KEY);
+  if (!Array.isArray(log) || !log.length) return '';
+  return `\n\nStarts:\n${log.filter(isPlainObject).map(({ at, ...rest }) => `${at}  ${Object.entries(rest)
+    .filter(([, v]) => v !== null && v !== undefined && v !== false).map(([k, v]) => `${k}=${v}`).join(' ')}`).join('\n')}`;
+}
+
+function clearDataTraces() {
+  clearTimeout(dataMemoTimer);
+  startLogEntry = null;
+  for (const key of [DATA_MEMO_KEY, START_LOG_KEY]) {
+    try { localStorage.removeItem(key); } catch { /* z.B. privater Modus */ }
+  }
+}
+
+/* ==========================================================================
+   SCHUTZKOPIE
+
+   Was sich nicht neu importieren lässt (RECs, Loops, Notizen, Liedtexte,
+   Setlisten, Übe-Programme, Einstellungen, eigene Noten, Songtitel), liegt
+   zusätzlich in einem eigenen, dauerhaften Storage Bucket. Den nimmt der
+   Browser beim Aufräumen aus, auch dort, wo er die Hauptdatenbank trotz
+   Zusage löscht. Gibt es nur in Chromium; sonst passiert hier nichts.
+
+   Regeln: Die Kopie läuft nach und hält nie etwas auf. Sie übernimmt nur vom
+   selben Bestand (gleiche Kennung, siehe ensureDataLine) — nach einem Verlust
+   bleibt sie stehen, bis jemand entscheidet. Was in der Hauptdatenbank fehlt,
+   ohne dass es hier gelöscht wurde, bleibt noch 30 Tage liegen.
+   ========================================================================== */
+
+const COPY_BUCKET = 'chor-kopie';
+const COPY_DB_NAME = 'chor-app-kopie';
+const COPY_STATE_KEY = 'copyState';
+const COPY_LOCK = 'chorapp-kopie';
+const COPY_TYPES = ['song', 'settings', 'note', 'lyricsNote', 'loop', 'playlist', 'routine', 'recChain', 'toolState', 'grooveLab', 'progress', 'recording', 'labSample'];
+const COPY_AUDIO_BUDGET = 500 * 1024 * 1024;
+const COPY_AUDIO_MAX = 200 * 1024 * 1024;     // je Datei: sie muss beim Kopieren ganz in den Arbeitsspeicher
+const COPY_KEEP_MISSING_MS = 30 * 864e5;
+const COPY_START_DELAY_MS = 20 * 1000;
+const COPY_DELAY_MS = 5 * 1000;
+const COPY_BUSY_DELAY_MS = 30 * 1000;
+
+const safetyCopy = {
+  // Bucket und Datenbankzugang müssen dauerhaft gehalten werden: Räumt der
+  // Browser das Bucket-Objekt aus dem Arbeitsspeicher, hängen Transaktionen.
+  bucket: null, idb: null, db: null,
+  isProtected: false,
+  status: 'off',        // 'off' | 'waiting' | 'ok' | 'failed' | 'frozen'
+  counts: null,         // was in einer eingefrorenen Kopie liegt
+  skipped: 0,           // RECs, die nicht hineinpassen
+  at: null,
+  dirty: new Set(), deleted: new Set(),
+  timer: null, running: false, stopped: false, dismissed: false,
+};
+
+/** Dateien, auf die ein Datensatz zeigt. */
+function copyFileKeys(rec) {
+  if (rec.type === 'recording') return [rec.fileKey].filter(Boolean);
+  if (rec.type === 'labSample') return [rec.key];
+  if (rec.type === 'song') return (rec.scores || []).map((s) => s.fileKey);
+  return [];
+}
+
+/**
+ * Was in die Kopie gehört: Songs ohne ihre Stimmen und importierten Noten, der
+ * Rest unverändert. Mit Ton nur, was ins Budget passt — eigene Noten zuerst,
+ * dann die neuesten RECs. Rein (Selbsttest).
+ */
+function copyRecords(main, budget = COPY_AUDIO_BUDGET, max = COPY_AUDIO_MAX) {
+  let left = budget;
+  let skipped = 0;
+  const fits = (size) => {
+    if (!(size <= max) || size > left) return false;
+    left -= size;
+    return true;
+  };
+  const plain = main.filter((r) => !['song', 'recording', 'labSample'].includes(r.type));
+  const songs = main.filter((r) => r.type === 'song').map((s) => {
+    const { replacedNotice, ...song } = s;
+    return { ...song, tracks: [], scores: (s.scores || []).filter((x) => x.own && fits(x.size || 0)) };
+  });
+  const audio = main.filter((r) => r.type === 'recording' || r.type === 'labSample')
+    .sort((a, b) => String(b.createdAt || b.updatedAt || '').localeCompare(String(a.createdAt || a.updatedAt || '')))
+    .filter((r) => {
+      if (fits(r.size || 0)) return true;
+      if (r.type === 'recording') skipped++;
+      return false;
+    });
+  return { records: [...plain, ...songs.filter((s) => !s.scores.length), ...songs.filter((s) => s.scores.length), ...audio], skipped };
+}
+
+/**
+ * Was zu tun ist, damit die Kopie zum Bestand passt. `deleted`: hier bewusst
+ * gelöschte Schlüssel; `missing`: seit wann etwas ohne Löschung fehlt. Rein
+ * (Selbsttest).
+ */
+function copyPlan({ main, copy, files, dirty = new Set(), deleted = new Set(), missing = {}, now }) {
+  const { records, skipped } = copyRecords(main);
+  const have = new Map(copy.map((r) => [r.key, r]));
+  const wanted = new Set(records.map((r) => r.key));
+  const inMain = new Set(main.map((r) => r.key));
+  const put = records.filter((r) => !have.has(r.key) || dirty.has(r.key)
+    || copyFileKeys(r).some((k) => !files.has(k)) || JSON.stringify(have.get(r.key)) !== JSON.stringify(r));
+  const remove = [];
+  const nextMissing = {};
+  for (const key of have.keys()) {
+    if (wanted.has(key)) continue;
+    const since = Number.isFinite(missing[key]) ? missing[key] : now;
+    if (inMain.has(key) || deleted.has(key) || now - since > COPY_KEEP_MISSING_MS) remove.push(key);
+    else nextMissing[key] = since;
+  }
+  return { put, remove, missing: nextMissing, skipped };
+}
+
+function copyCounts(records) {
+  return Object.fromEntries(Object.entries(COUNTED_TYPES).map(([k, type]) => [k, records.filter((r) => r.type === type).length]));
+}
+
+/** Öffnet die Kopie; null, wenn es keine gibt (oder der Browser sie nicht kann bzw. nicht zusagt). */
+let copyOpening = null;
+function openSafetyCopy({ create = false } = {}) {
+  if (safetyCopy.db) return Promise.resolve(safetyCopy.db);
+  copyOpening = (copyOpening || Promise.resolve()).catch(() => {}).then(async () => {
+    if (safetyCopy.db) return safetyCopy.db;
+    const api = navigator.storageBuckets;
+    if (!api) return null;
+    const exists = (await api.keys()).includes(COPY_BUCKET);
+    // Ohne Zusage des Browsers wäre es nur eine zweite Kopie, die mit
+    // aufgeräumt wird und Platz kostet.
+    if (!exists && !(create && await navigator.storage.persisted())) return null;
+    safetyCopy.bucket = await api.open(COPY_BUCKET, { persisted: true });
+    if (!await safetyCopy.bucket.persisted()) await safetyCopy.bucket.persist().catch(() => false);
+    safetyCopy.isProtected = await safetyCopy.bucket.persisted();
+    safetyCopy.idb = safetyCopy.bucket.indexedDB;
+    const db = await new Promise((resolve, reject) => {
+      const req = safetyCopy.idb.open(COPY_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore('files', { keyPath: 'key' });
+        req.result.createObjectStore('meta', { keyPath: 'key' });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error('Kopie blockiert'));
+    });
+    db.onclose = () => { if (safetyCopy.db === db) safetyCopy.db = null; };
+    db.onversionchange = () => { db.close(); if (safetyCopy.db === db) safetyCopy.db = null; };
+    safetyCopy.db = db;
+    return db;
+  });
+  return copyOpening;
+}
+
+function copyTx(db, mode, fn) {
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(['files', 'meta'], mode);
+    let cause = null;
+    t.oncomplete = () => resolve();
+    t.onerror = (e) => { cause = cause || e.target?.error; };
+    t.onabort = () => reject(t.error || cause || new Error('Transaktion abgebrochen'));
+    fn(t.objectStore('files'), t.objectStore('meta'));
+  });
+}
+
+/** Inhalt der Kopie ohne Dateien; null, wenn es keine gibt. */
+async function readSafetyCopy() {
+  const db = await openSafetyCopy();
+  if (!db) return null;
+  let all, fileKeys;
+  await copyTx(db, 'readonly', (files, meta) => {
+    meta.getAll().onsuccess = (e) => { all = e.target.result; };
+    files.getAllKeys().onsuccess = (e) => { fileKeys = e.target.result; };
+  });
+  const byKey = (key) => all.find((r) => r.key === key);
+  const records = all.filter((r) => r.key !== DATA_LINE_KEY && r.key !== COPY_STATE_KEY);
+  return { line: byKey(DATA_LINE_KEY)?.id || null, missing: byKey(COPY_STATE_KEY)?.missing || {}, records, files: new Set(fileKeys) };
+}
+
+/** Bestand und Kennung aus derselben Transaktion, damit beides zusammengehört. */
+async function readCopySource() {
+  let line = null;
+  const main = [];
+  await tx('meta', 'readonly', (meta) => {
+    meta.get(DATA_LINE_KEY).onsuccess = (e) => { line = e.target.result?.id || null; };
+    for (const type of COPY_TYPES) meta.index('type').getAll(IDBKeyRange.only(type)).onsuccess = (e) => { main.push(...e.target.result); };
+    meta.get(AUTO_BACKUP_DIR_KEY).onsuccess = (e) => { if (e.target.result) main.push(e.target.result); };
+  });
+  return { line, main };
+}
+
+/** Nichts davon soll Aufnahme, Wiedergabe oder Import stören. */
+function safetyCopyMustWait() {
+  return Audio.playing || !!audioPreview || recorderBusy() || normalizationImportActive || restoreRunning > 0 || autoBackup.running;
+}
+
+function scheduleSafetyCopy(delay = COPY_DELAY_MS) {
+  if (!navigator.storageBuckets || safetyCopy.stopped) return;
+  clearTimeout(safetyCopy.timer);
+  safetyCopy.timer = setTimeout(syncSafetyCopy, delay);
+}
+
+function noteCopyChanges(changes) {
+  let any = false;
+  for (const c of changes) {
+    if (c.store !== 'meta' || !c.key || c.key === DATA_LINE_KEY) continue;
+    if (c.op === 'delete') { safetyCopy.deleted.add(c.key); safetyCopy.dirty.delete(c.key); any = true; }
+    else if (COPY_TYPES.includes(c.type) || c.key === AUTO_BACKUP_DIR_KEY) { safetyCopy.dirty.add(c.key); safetyCopy.deleted.delete(c.key); any = true; }
+  }
+  if (any) scheduleSafetyCopy();
+}
+
+async function syncSafetyCopy() {
+  if (!navigator.storageBuckets || safetyCopy.running || safetyCopy.stopped || dataLoss || wipedElsewhere || settingsLoadFailed) return;
+  if (safetyCopyMustWait()) { scheduleSafetyCopy(COPY_BUSY_DELAY_MS); return; }
+  safetyCopy.running = true;
+  const { dirty, deleted } = safetyCopy;
+  safetyCopy.dirty = new Set();
+  safetyCopy.deleted = new Set();
+  let finished = false;
+  try {
+    finished = navigator.locks?.request
+      ? await navigator.locks.request(COPY_LOCK, { ifAvailable: true }, (lock) => (lock ? copyPass(dirty, deleted) : false))
+      : await copyPass(dirty, deleted);
+  } catch (err) {
+    // Voll oder gestört: für diese Sitzung ruhen lassen. Der Bestand selbst ist
+    // davon nicht betroffen, also keine Meldung, nur ein Vermerk.
+    safetyCopy.stopped = true;
+    safetyCopy.status = 'failed';
+    noteStartLog({ copyError: err?.name || 'Error' });
+    dlog('copy:failed', { name: err?.name });
+  } finally {
+    safetyCopy.running = false;
+    if (!finished) {
+      for (const k of dirty) if (!safetyCopy.deleted.has(k)) safetyCopy.dirty.add(k);
+      for (const k of deleted) if (!safetyCopy.dirty.has(k)) safetyCopy.deleted.add(k);
+      if (safetyCopy.status !== 'frozen' && safetyCopy.status !== 'waiting') scheduleSafetyCopy(COPY_BUSY_DELAY_MS);
+    }
+    renderSafetyCopy();
+  }
+}
+
+/** @returns {Promise<boolean>} ob die Kopie jetzt auf Stand ist */
+async function copyPass(dirty, deleted) {
+  const db = await openSafetyCopy({ create: true });
+  if (!db || !safetyCopy.isProtected) { safetyCopy.status = 'waiting'; return false; }
+  const source = await readCopySource();
+  const copy = await readSafetyCopy();
+  if (!source.line || !copy) return false;
+  if (copy.line !== source.line) {
+    if (dataTotal(copyCounts(copy.records))) {
+      safetyCopy.counts = copyCounts(copy.records);
+      if (safetyCopy.status !== 'frozen') {
+        safetyCopy.status = 'frozen';
+        updateBackupReminder().catch(() => {});
+      }
+      return false;
+    }
+    await copyTx(db, 'readwrite', (files, meta) => { files.clear(); meta.clear(); meta.put({ key: DATA_LINE_KEY, id: source.line }); });
+    copy.records = []; copy.files = new Set(); copy.missing = {};
+  }
+  const plan = copyPlan({ main: source.main, copy: copy.records, files: copy.files, dirty, deleted, missing: copy.missing, now: Date.now() });
+  if (plan.remove.length || JSON.stringify(plan.missing) !== JSON.stringify(copy.missing)) {
+    await copyTx(db, 'readwrite', (files, meta) => {
+      for (const key of plan.remove) meta.delete(key);
+      meta.put({ key: COPY_STATE_KEY, missing: plan.missing });
+    });
+  }
+  for (const rec of plan.put) {
+    if (safetyCopy.stopped || wipedElsewhere) return false;
+    const needed = copyFileKeys(rec).filter((k) => !copy.files.has(k));
+    // Eine große Datei nicht mitten in eine Aufnahme hinein lesen.
+    if (needed.length && safetyCopyMustWait()) return false;
+    const fileRecs = [];
+    for (const key of needed) {
+      const file = await DB.fileGet(key);
+      if (file) fileRecs.push(file);
+    }
+    if (fileRecs.length < needed.length && rec.type !== 'song') continue; // Datei fehlt schon im Bestand
+    const lost = new Set(needed.filter((k) => !fileRecs.some((f) => f.key === k)));
+    const out = lost.size ? { ...rec, scores: rec.scores.filter((s) => !lost.has(s.fileKey)) } : rec;
+    await copyTx(db, 'readwrite', (files, meta) => {
+      for (const f of fileRecs) files.put(f);
+      meta.put(out);
+    });
+    for (const f of fileRecs) copy.files.add(f.key);
+  }
+  // Dateien, auf die nichts mehr zeigt.
+  const after = await readSafetyCopy();
+  const used = new Set(after.records.flatMap(copyFileKeys));
+  const unused = [...after.files].filter((k) => !used.has(k));
+  if (unused.length) await copyTx(db, 'readwrite', (files) => { for (const k of unused) files.delete(k); });
+  safetyCopy.status = 'ok';
+  safetyCopy.skipped = plan.skipped;
+  safetyCopy.at = new Date();
+  noteStartLog({ copy: after.records.length });
+  return true;
+}
+
+/** Für den Start: Inhalt der Kopie, ohne ihn je aufzuhalten. */
+function peekSafetyCopy() {
+  if (!navigator.storageBuckets) return Promise.resolve(null);
+  return Promise.race([
+    readSafetyCopy().catch((err) => { console.warn('[kopie]', err); return null; }),
+    new Promise((resolve) => setTimeout(resolve, 4000, null)),
+  ]);
+}
+
+/**
+ * Holt die Kopie in den Bestand zurück. Ergänzt nur: Vorhandenes bleibt, auch
+ * wenn inzwischen eine Sicherung eingespielt oder neu begonnen wurde. Danach
+ * lädt die App neu, damit Sprache, Design und Einstellungen überall gelten.
+ */
+async function rescueFromSafetyCopy() {
+  const close = banner(t('copy.running'), { timeout: 0 });
+  try {
+    const db = await openSafetyCopy();
+    const copy = db && await readSafetyCopy();
+    if (!copy) throw new Error('Keine Kopie vorhanden');
+    const { main } = await readCopySource();
+    const plan = rescuePlan(copy.records, main, { freshSettings: !settings.setupDoneAt });
+    for (const rec of plan) {
+      const fileRecs = [];
+      for (const key of copyFileKeys(rec)) {
+        if (!copy.files.has(key)) continue;
+        await copyTx(db, 'readonly', (files) => { files.get(key).onsuccess = (e) => { if (e.target.result) fileRecs.push(e.target.result); }; });
+      }
+      await tx(['files', 'meta'], 'readwrite', (files, meta) => {
+        for (const f of fileRecs) files.put(f);
+        meta.put(rec);
+      });
+    }
+    // Stammt die Kopie aus einer älteren Fassung, stellt der nächste Start sie um.
+    const copied = copy.records.find((r) => r.key === SETTINGS_KEY)?.dataVersion;
+    if (Number.isInteger(copied) && copied < settings.dataVersion && !plan.some((r) => r.key === SETTINGS_KEY)) await saveSettings({ dataVersion: copied });
+    // Erst jetzt gehört die Kopie zu diesem Bestand und läuft wieder mit.
+    dataLoss = null;
+    const id = await ensureDataLine();
+    await copyTx(db, 'readwrite', (files, meta) => { meta.put({ key: DATA_LINE_KEY, id }); });
+    saveDataMemo(await dataCounts());
+    try { sessionStorage.setItem(RESCUED_FLAG, '1'); } catch { /* z.B. privater Modus */ }
+    location.reload();
+    return true;
+  } catch (err) {
+    close();
+    bannerError(t('copy.failed'), 'COPY-RESCUE', err);
+    return false;
+  }
+}
+const RESCUED_FLAG = 'bvg-data-rescued';
+
+/** Welche Datensätze der Kopie im Bestand fehlen. Rein (Selbsttest). */
+function rescuePlan(copy, main, { freshSettings = false } = {}) {
+  const have = new Map(main.map((r) => [r.key, r]));
+  const of = (type) => main.filter((r) => r.type === type);
+  const sameSong = (a, b) => (a.songId && a.songId === b.songId)
+    || normalizeTitle(a.songTitle || '') === normalizeTitle(b.songTitle || '');
+  const out = [];
+  for (const rec of copy) {
+    const mine = have.get(rec.key);
+    if (rec.type === 'settings') {
+      if (!mine || freshSettings) out.push(rec);
+    } else if (rec.type === 'song') {
+      if (!mine) { out.push(rec); continue; }
+      const scores = (rec.scores || []).filter((s) => !(mine.scores || []).some((x) => x.fileKey === s.fileKey || (x.fileName === s.fileName && x.size === s.size)));
+      const lyrics = mine.lyrics || rec.lyrics || null;
+      if (scores.length || lyrics !== (mine.lyrics || null)) out.push({ ...mine, lyrics, scores: [...(mine.scores || []), ...scores] });
+    } else if (mine) {
+      // schon da
+    } else if (rec.type === 'recording') {
+      if (!of('recording').some((x) => sameSong(x, rec) && x.createdAt === rec.createdAt && x.size === rec.size)) out.push(rec);
+    } else if (rec.type === 'loop') {
+      if (!of('loop').some((x) => sameSong(x, rec) && Math.abs(x.start - rec.start) < 0.01 && Math.abs(x.end - rec.end) < 0.01)) out.push(rec);
+    } else if (rec.type === 'note' || rec.type === 'lyricsNote') {
+      // Je Song gibt es nur einen Text: einen abweichenden anhängen.
+      const other = of(rec.type).find((x) => sameSong(x, rec));
+      if (!other) out.push(rec);
+      else if (!(other.text || '').includes((rec.text || '').trim())) out.push({ ...other, text: `${other.text}\n\n${rec.text}` });
+    } else if (rec.type === 'playlist') {
+      const list = (p) => (p.songTitles || []).map(normalizeTitle).join('\n');
+      if (!of('playlist').some((x) => normalizeTitle(x.name || '') === normalizeTitle(rec.name || '') && list(x) === list(rec))) out.push(rec);
+    } else {
+      out.push(rec);
+    }
+  }
+  return out;
+}
+
+/** Kopie restlos entfernen; wirft, wenn etwas übrig bleibt. */
+async function deleteSafetyCopy() {
+  const api = navigator.storageBuckets;
+  if (!api || !(await api.keys()).includes(COPY_BUCKET)) return;
+  clearTimeout(safetyCopy.timer);
+  let emptied = false;
+  try {
+    const db = await openSafetyCopy();
+    if (db) {
+      await copyTx(db, 'readwrite', (files, meta) => { files.clear(); meta.clear(); });
+      emptied = true;
+      db.close();
+    }
+  } catch (err) { console.warn('[kopie] leeren', err); }
+  safetyCopy.db = safetyCopy.idb = safetyCopy.bucket = null;
+  try {
+    await api.delete(COPY_BUCKET);
+  } catch (err) {
+    if (!emptied) throw err; // geleert genügt; der leere Bucket stört nicht
+  }
+}
+
+/** Eine frühere Kopie, die nicht zum heutigen Bestand gehört: zurückholen, löschen oder liegen lassen. */
+async function openSafetyCopySettings() {
+  if (safetyCopy.status !== 'frozen') {
+    await choiceDialog({ title: t('copy.title'), text: `${safetyCopyText()} ${t('copy.explain')}`, options: [{ value: null, label: t('common.understood'), primary: true }], cancelLabel: null });
+    return;
+  }
+  const choice = await choiceDialog({
+    title: t('copy.title'), text: safetyCopyText(),
+    options: [
+      { value: 'rescue', label: t('copy.rescue'), primary: true },
+      { value: 'delete', label: t('copy.delete'), danger: true },
+    ],
+    cancelLabel: t('common.later'),
+  });
+  if (choice === 'rescue') { await rescueFromSafetyCopy(); return; }
+  if (choice !== 'delete') return;
+  const ok = await confirmDialog({ title: t('copy.deleteTitle'), text: t('copy.deleteText'), okLabel: t('common.delete'), danger: true });
+  if (!ok) return;
+  await deleteSafetyCopy();
+  safetyCopy.status = 'off';
+  safetyCopy.counts = null;
+  renderSafetyCopy();
+  updateBackupReminder();
+  scheduleSafetyCopy(0);
+}
+
+function safetyCopyText() {
+  const { status, counts, skipped } = safetyCopy;
+  if (status === 'frozen') return t('copy.frozen').replace('{list}', dataCountsText(counts || {}));
+  if (status === 'failed') return t('copy.statusFailed');
+  if (status === 'waiting') return t('copy.statusWaiting');
+  if (status === 'ok') return t('copy.statusOk') + (skipped ? ` ${t('copy.skipped').replace('{recs}', tPlural(skipped, 'count.recOne', 'count.recMany'))}` : '');
+  return t('copy.statusSoon');
+}
+
+function renderSafetyCopy() {
+  const row = $('#btn-safety-copy');
+  if (!row) return;
+  row.hidden = !navigator.storageBuckets;
+  $('#safety-copy-status').textContent = safetyCopyText();
+}
+
+$('#btn-safety-copy').addEventListener('click', () => {
+  openSafetyCopySettings().catch((err) => bannerError(t('copy.failed'), 'COPY', err));
+});
+
+function initSafetyCopy() {
+  if (!navigator.storageBuckets || storageUnavailable) return;
+  scheduleSafetyCopy(COPY_START_DELAY_MS);
+  // Beim Verlassen gleich nachziehen, vor allem Löschungen.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && (safetyCopy.dirty.size || safetyCopy.deleted.size)) syncSafetyCopy();
+  });
 }
 
 /* ==========================================================================
@@ -2876,6 +3577,21 @@ const songsRenderRuns = latestRuns();
 let songsRenderSignature = null;
 
 /**
+ * Kennung für einen Titel und der Song, der dort schon liegt. Ergeben zwei
+ * verschiedene Titel zufällig denselben Kurzwert, weicht der zweite auf
+ * „…-2“ aus, statt den ersten zu überschreiben. `lookup(key)` liefert den
+ * Song zu einem Schlüssel (Vorgabe: Datenbank).
+ */
+async function songSlot(normTitle, lookup = (key) => DB.metaGet(key)) {
+  const base = hashId(normTitle);
+  for (let n = 1; ; n++) {
+    const id = n === 1 ? base : `${base}-${n}`;
+    const song = await lookup(`song:${id}`);
+    if (!song || (song.normTitle || normalizeTitle(song.title || '')) === normTitle) return { id, song: song || null };
+  }
+}
+
+/**
  * Legt einen Song ganz ohne Aufnahme an — für Liedtexte/Notizen oder eine
  * Setliste, bevor die Stimmen importiert sind. Nutzt dieselbe ID-Herleitung
  * wie der Import (hashId(normTitle)): kommt später ein echter Import mit
@@ -2884,12 +3600,14 @@ let songsRenderSignature = null;
 async function createPlaceholderSong(rawTitle) {
   const title = rawTitle.trim();
   const normTitle = normalizeTitle(title);
-  const existing = await DB.metaGet(`song:${hashId(normTitle)}`).catch(() => null);
+  // Ein Lesefehler bricht hier ab: „nicht lesbar" ist nicht „nicht da", und
+  // ein leerer Song ersetzte sonst den vorhandenen samt Stimmen.
+  const { id, song: existing } = await songSlot(normTitle);
   if (existing) return existing;
   const song = {
-    key: `song:${hashId(normTitle)}`,
+    key: `song:${id}`,
     type: 'song',
-    id: hashId(normTitle),
+    id,
     title,
     normTitle,
     collections: [],
@@ -2915,7 +3633,7 @@ async function renderSongs() {
     songsRenderSignature = null;
     host.textContent = '';
     host.append(el('div', { class: 'card' },
-      el('p', { class: 'small', text: t('msg.songListFailed') })));
+      el('p', { class: 'small', text: t(isDiskFullError(err) ? 'msg.diskFull' : 'msg.songListFailed') })));
     return;
   }
   // Songs ohne Spur zeigen, ob es wenigstens eigene RECs gibt (songStatusBadge).
@@ -3292,6 +4010,18 @@ async function detachSongLinks(song, preloaded = null) {
 }
 
 /**
+ * Frühere Titel eines Songs (normalisiert). Dropbox, Setlisten und ältere
+ * Sicherungen kennen ihn weiter unter dem alten Namen — ohne sie käme er dort
+ * als neuer, zweiter Song zurück.
+ */
+function songAliases(song, normTitle = song.normTitle) {
+  const old = song.normTitle || normalizeTitle(song.title || '');
+  return [...new Set([...(Array.isArray(song.aliases) ? song.aliases : []), old])]
+    .filter((n) => typeof n === 'string' && n && n !== normTitle).slice(-SONG_MAX_ALIASES);
+}
+const SONG_MAX_ALIASES = 20;
+
+/**
  * Benennt einen Song samt seiner titelbasierten Verknüpfungen um. Die ID
  * folgt weiterhin dem normalisierten Titel, damit insbesondere ein späterer
  * Import zu einem umbenannten Platzhalter wieder denselben Song ergänzt.
@@ -3307,40 +4037,68 @@ async function renameSong(song) {
   if (!title || title === song.title) return;
 
   const normTitle = normalizeTitle(title);
-  const id = hashId(normTitle);
-  const key = `song:${id}`;
-  if (key !== song.key && await DB.metaGet(key).catch(() => null)) {
-    banner(t('settings.data.renameSongExists'), { kind: 'error' });
+  let renamed = null;
+  let clash = false;
+  let gone = false;
+  let id, key;
+  try {
+    const slot = await songSlot(normTitle);
+    id = slot.id;
+    key = `song:${id}`;
+    const [links, playlists, routines] = await Promise.all([
+      songLinkRecords(),
+      DB.metaByType('playlist'),
+      DB.metaByType('routine'),
+    ]);
+    const linked = links.filter((record) => record.songId === song.id);
+    for (const record of linked) {
+      record.songId = id;
+      record.songTitle = title;
+    }
+    const oldNorm = song.normTitle || normalizeTitle(song.title);
+    const changedPlaylists = playlists.filter((playlist) =>
+      (playlist.songTitles || []).some((songTitle) => normalizeTitle(songTitle) === oldNorm));
+    for (const playlist of changedPlaylists) {
+      playlist.songTitles = playlist.songTitles.map((songTitle) =>
+        normalizeTitle(songTitle) === oldNorm ? title : songTitle);
+    }
+    // Übe-Programme tragen die Song-Kennung im Schlüssel.
+    const ownRoutines = key === song.key ? [] : routines.filter((r) => r.scope !== 'setlist' && r.targetId === song.id);
+
+    await tx(['meta'], 'readwrite', (store) => {
+      const write = (now) => {
+        renamed = { ...now, key, id, title, normTitle, aliases: songAliases(now, normTitle) };
+        store.put(renamed);
+        for (const record of linked) store.put(record);
+        for (const playlist of changedPlaylists) store.put(playlist);
+        for (const r of ownRoutines) {
+          store.put({ ...r, key: routineKeyFor(r.scope, id), targetId: id });
+          store.delete(r.key);
+        }
+        if (key !== song.key) store.delete(song.key);
+      };
+      // Frisch gelesen: der Song kann seit dem Öffnen des Dialogs Stimmen
+      // bekommen haben, und der neue Titel kann inzwischen vergeben sein.
+      store.get(song.key).onsuccess = (e) => {
+        const now = e.target.result;
+        if (!now) { gone = true; return; }
+        if (key === song.key) { write(now); return; }
+        store.get(key).onsuccess = (e2) => { if (e2.target.result) clash = true; else write(now); };
+      };
+    });
+  } catch (err) {
+    bannerError(t('settings.data.renameSongFailed'), 'SONG-RENAME', err);
     return;
   }
-
-  const [links, playlists] = await Promise.all([
-    songLinkRecords(),
-    DB.metaByType('playlist'),
-  ]);
-  const linked = links.filter((record) => record.songId === song.id);
-  for (const record of linked) {
-    record.songId = id;
-    record.songTitle = title;
+  if (clash || gone) {
+    banner(t(clash ? 'settings.data.renameSongExists' : 'msg.songGone'), { kind: 'error' });
+    return;
   }
-  const oldNorm = song.normTitle || normalizeTitle(song.title);
-  const changedPlaylists = playlists.filter((playlist) =>
-    (playlist.songTitles || []).some((songTitle) => normalizeTitle(songTitle) === oldNorm));
-  for (const playlist of changedPlaylists) {
-    playlist.songTitles = playlist.songTitles.map((songTitle) =>
-      normalizeTitle(songTitle) === oldNorm ? title : songTitle);
-  }
-
-  const renamed = { ...song, key, id, title, normTitle };
-  await tx(['meta'], 'readwrite', (store) => {
-    store.put(renamed);
-    for (const record of linked) store.put(record);
-    for (const playlist of changedPlaylists) store.put(playlist);
-    if (key !== song.key) store.delete(song.key);
-  });
+  if (routine && routine.scope !== 'setlist' && routine.targetId === song.id) routine.targetId = id;
   dropSongCache();
   if (playerSong?.id === song.id) {
     playerSong = renamed;
+    if (Audio.song) Audio.song = renamed;
     $('#player-title').textContent = displayTitle(renamed);
     // Adresse und die offenen Listen tragen noch die alte Kennung.
     if (location.hash === `#song/${song.id}`) history.replaceState(history.state, '', `#song/${id}`);
@@ -3377,8 +4135,14 @@ async function songLinkRecords() {
  */
 async function attachSimilarSongData(requests) {
   const records = await songLinkRecords();
+  const routines = await DB.metaByType('routine');
   const toUpdate = [];
   for (const { fromId, toId, toTitle } of requests) {
+    for (const r of routines) {
+      const key = routineKeyFor(r.scope, toId);
+      if (r.scope === 'setlist' || r.targetId !== fromId || routines.some((x) => x.key === key)) continue;
+      await DB.metaPut({ ...r, key, targetId: toId });
+    }
     for (const rec of records.filter((r) => r.songId === fromId)) {
       rec.songId = toId;
       rec.songTitle = toTitle;
@@ -3389,43 +4153,61 @@ async function attachSimilarSongData(requests) {
   return toUpdate.length;
 }
 
-async function deleteTrack(song, track) {
-  // Mit der letzten Stimme verschwindet der ganze Song (siehe unten).
-  const last = song.tracks.length === 1;
+/** Den Song so, wie er jetzt gespeichert ist; bei Lesefehler Meldung und undefined, null = nicht mehr da. */
+async function readSongNow(song) {
+  try {
+    return await DB.metaGet(song.key) || null;
+  } catch (err) {
+    bannerError(t('msg.songReadFailed'), 'SONG-READ', err);
+    return undefined;
+  }
+}
+
+async function deleteTrack(shown, shownTrack) {
+  // Die Liste kann älter sein als die Datenbank (Import, anderes Fenster).
+  const song = await readSongNow(shown);
+  if (song === undefined) return;
+  const track = song?.tracks.find((tr) => tr.fileKey === shownTrack.fileKey);
+  if (!track) { await refreshAfterDelete(); return; }
+  // Mit der letzten Stimme verschwindet der ganze Song.
+  if (song.tracks.length === 1) {
+    await deleteSong(song, { text: t('dlg.deleteLastVoiceText').replace('{voice}', trackName(track)) });
+    return;
+  }
   const ok = await confirmDialog({
-    title: t(last ? 'dlg.deleteSongTitle' : 'dlg.deleteVoiceTitle'),
-    text: t(last ? 'dlg.deleteLastVoiceText' : 'dlg.deleteVoiceText')
+    title: t('dlg.deleteVoiceTitle'),
+    text: t('dlg.deleteVoiceText')
       .replace('{voice}', trackName(track)).replace('{song}', song.title)
       .replace('{size}', fmtBytes(track.size || 0)),
     okLabel: t('common.delete'), danger: true,
   });
   if (!ok) return;
 
-  // Erst den Datensatz, dann die Datei(en): bricht mittendrin etwas ab
-  // (Tab-Absturz, Stromausfall), bleibt so höchstens eine verwaiste, aber
-  // harmlose Datei übrig — nie ein Song, der auf eine schon gelöschte Datei
-  // zeigt und beim nächsten Abspielversuch scheitert.
-  song.tracks = song.tracks.filter((t) => t !== track);
-  if (song.tracks.length) {
-    await DB.metaPut(song);
-    await DB.fileDelete(track.fileKey);
-  } else {
-    // Ohne Aufnahme ist der Song leer — dann ganz entfernen.
-    await detachSongLinks(song);
-    await DB.metaDelete(song.key);
-    await DB.fileDelete([track.fileKey, ...(song.scores || []).map((s) => s.fileKey)]);
-  }
+  // Datensatz und Datei in einer Transaktion, der Datensatz frisch gelesen.
+  await tx(['files', 'meta'], 'readwrite', (files, meta) => {
+    meta.get(song.key).onsuccess = (e) => {
+      const now = e.target.result;
+      if (!now?.tracks?.some((tr) => tr.fileKey === track.fileKey)) return;
+      meta.put({ ...now, tracks: now.tracks.filter((tr) => tr.fileKey !== track.fileKey) });
+      files.delete(track.fileKey);
+    };
+  });
+  dropSongCache();
+  await refreshOpenSong();
   await refreshAfterDelete();
-  banner(t(last ? 'msg.songDeleted' : 'msg.voiceDeleted'), { kind: 'ok' });
+  banner(t('msg.voiceDeleted'), { kind: 'ok' });
 }
 
-async function deleteSong(song) {
+async function deleteSong(shown, { text = t('dlg.deleteSongText') } = {}) {
   const ok = await confirmDialog({
     title: t('dlg.deleteSongTitle'),
-    text: t('dlg.deleteSongText').replace('{song}', song.title),
+    text: text.replace('{song}', shown.title),
     okLabel: t('common.delete'), danger: true,
   });
   if (!ok) return;
+  const song = await readSongNow(shown);
+  if (song === undefined) return;
+  if (!song) { await refreshAfterDelete(); return; }
 
   // Datensatz und Dateien atomar (siehe DB.deleteMetaAndFiles).
   const keys = [...song.tracks.map((t) => t.fileKey), ...(song.scores || []).map((s) => s.fileKey)];
@@ -3433,7 +4215,7 @@ async function deleteSong(song) {
   await DB.deleteMetaAndFiles(song.key, keys);
   // Platzhalter (ohne Aufnahme) zählen nicht: kommt der Song später in die
   // Dropbox, soll der Abgleich ihn melden.
-  if (song.tracks.length) await rememberDeletedForSync([song.normTitle || normalizeTitle(song.title)]);
+  if (song.tracks.length) await rememberDeletedForSync(syncTitles(song));
   if (playerSong && playerSong.id === song.id) closePlayer();
   await refreshAfterDelete();
   banner(t('msg.songDeleted'), { kind: 'ok' });
@@ -3472,8 +4254,7 @@ $('#btn-drop-audio').addEventListener('click', async () => {
         ...(song.scores || []).map((x) => x.fileKey),
       ]);
     }
-    await rememberDeletedForSync(songs.filter((song) => song.tracks.length)
-      .map((song) => song.normTitle || normalizeTitle(song.title)));
+    await rememberDeletedForSync(songs.filter((song) => song.tracks.length).flatMap(syncTitles));
     if (playerSong) closePlayer();
     banner(t('msg.songsRemovedFreed').replace('{songs}', tPlural(songs.length, 'common.songOne', 'common.songMany')).replace('{size}', fmtBytes(bytes)), { kind: 'ok' });
     await refreshAfterDelete();
@@ -3590,6 +4371,7 @@ async function renderSettings() {
   await renderStorage();
   renderBackupAge();
   renderAutoBackupUi();
+  renderSafetyCopy();
   renderDropboxSetting();
   await renderExportCount();
   await renderStorageManager();
@@ -5510,6 +6292,11 @@ async function rememberDeletedForSync(normTitles) {
   await saveSettings({ dropboxIgnoredSongs: list.slice(-DROPBOX_SYNC_MAX_IGNORED) });
 }
 
+/** Alle Titel, unter denen der Abgleich einen Song kennen kann. */
+function syncTitles(song) {
+  return [song.normTitle || normalizeTitle(song.title), ...(song.aliases || [])];
+}
+
 async function forgetDeletedForSync(normTitles) {
   const current = settings.dropboxIgnoredSongs || [];
   if (!normTitles.length || !current.some((n) => normTitles.includes(n))) return;
@@ -5559,9 +6346,15 @@ $('#btn-wipe').addEventListener('click', async () => {
     playerLyricsNote = null;
     playerSong = null;
     renderPendingTake();
+    // Die Schutzkopie zuerst: Bliebe sie übrig, böte die App das Gelöschte
+    // gleich wieder zum Zurückholen an.
+    safetyCopy.stopped = true;
+    tellOtherWindows({ type: 'copy-stop' });
+    await deleteSafetyCopy();
     await DB.wipe();
     clearDebugLog();
     clearErrorLog();
+    clearDataTraces();
     try { sessionStorage.removeItem(COMPAT_UPDATE_FLAG); } catch { /* z.B. privater Modus */ }
     settings = { ...DEFAULT_SETTINGS };
     lastReport = null;
@@ -5587,6 +6380,9 @@ try {
   if ('BroadcastChannel' in window) {
     dataChannel = new BroadcastChannel('chorapp-data');
     dataChannel.onmessage = (e) => {
+      if (e.data?.type === 'settings') { onSettingsFromOtherWindow(e.data.patch); return; }
+      if (e.data?.type === 'copy-stop') { safetyCopy.stopped = true; return; }
+      if (e.data?.type === 'data') { onDataFromOtherWindow(e.data.types); return; }
       if (e.data?.type !== 'wiped') return;
       wipedElsewhere = true; // ohne Rückfrage neu laden, auch mitten in einer Aufnahme
       dataGeneration++;      // laufende Schreibvorgänge verwerfen
@@ -5594,6 +6390,51 @@ try {
     };
   }
 } catch { /* nicht unterstützt */ }
+
+function tellOtherWindows(message) {
+  try { dataChannel?.postMessage(message); } catch { /* Kanal zu */ }
+}
+
+function onSettingsFromOtherWindow(patch) {
+  if (!isPlainObject(patch) || settingsLoadFailed) return;
+  settings = { ...settings, ...patch };
+  applySettingsSideEffects(patch);
+  if (currentView === 'settings') renderSettings().catch((err) => console.warn('[settings] Fenster', err));
+}
+
+// Songs und Notizen, die ein anderes Fenster gerade geändert hat: die eigenen
+// Zwischenspeicher verwerfen und nachladen, was sichtbar ist.
+function onDataFromOtherWindow(types) {
+  if (!Array.isArray(types)) return;
+  if (types.includes('song')) dropSongCache();
+  if (types.includes('note')) dropNoteCache();
+  if (types.includes('lyricsNote')) dropLyricsNoteCache();
+  if (currentView === 'songs') renderSongs();
+  if (currentView === 'playlists') renderPlaylists();
+  refreshOpenSong(types).catch((err) => console.warn('[player] Fenster', err));
+}
+
+const SHARED_TYPES = new Set(['song', 'note', 'lyricsNote', 'loop', 'recording', 'recChain', 'playlist']);
+let otherWindowTypes = new Set();
+let otherWindowTimer = null;
+
+/** Nach jedem Schreibzugriff, siehe watchWrites(). Darf nie werfen und nichts aufhalten. */
+function onDataChanged(changes) {
+  for (const c of changes) {
+    const type = c.store === 'meta' && (c.type || String(c.key ?? '').split(':')[0]);
+    if (type && SHARED_TYPES.has(type)) otherWindowTypes.add(type);
+  }
+  if (changes.some((c) => c.store === 'meta' && c.key !== DATA_LINE_KEY)) updateDataMemoSoon();
+  noteCopyChanges(changes);
+  // Gebündelt: ein Import schreibt in vielen kleinen Schritten.
+  if (otherWindowTypes.size && !otherWindowTimer) {
+    otherWindowTimer = setTimeout(() => {
+      otherWindowTimer = null;
+      tellOtherWindows({ type: 'data', types: [...otherWindowTypes] });
+      otherWindowTypes = new Set();
+    }, 500);
+  }
+}
 
 /* ==========================================================================
    AUDIO — Wiedergabe über ein natives <audio>-Element
@@ -7152,6 +7993,7 @@ async function commitTrackMutation(fileKey, mutate) {
   return withDb((db) => new Promise((resolve, reject) => {
     const t = db.transaction('meta', 'readwrite');
     const store = t.objectStore('meta');
+    const written = watchWrites([store]);
     const idx = store.index('type');
     let outcome = null;
     const req = idx.getAll(IDBKeyRange.only('song'));
@@ -7165,9 +8007,8 @@ async function commitTrackMutation(fileKey, mutate) {
       }
     };
     req.onerror = () => reject(req.error);
-    t.oncomplete = () => resolve(outcome);
-    t.onerror = () => reject(t.error);
-    t.onabort = () => reject(t.error || new Error('Transaktion abgebrochen'));
+    t.oncomplete = () => { written(); resolve(outcome); };
+    rejectWithCause(t, reject);
   })).then((outcome) => { if (outcome) dropSongCache(); return outcome; });
 }
 
@@ -9253,6 +10094,13 @@ function markDropboxExtras(song) {
 async function analyzeAgainstLibrary(songs, { source = null } = {}) {
   const existing = await DB.metaByType('song');
   const byNorm = new Map(existing.map((s) => [s.normTitle, s]));
+  // Umbenannte Songs auch unter dem früheren Titel erkennen — außer die Quelle
+  // führt daneben schon ihren heutigen Titel: dann sind es zwei Songs.
+  const inScan = new Set(songs.map((s) => s.normTitle));
+  for (const s of existing) {
+    if (inScan.has(s.normTitle)) continue;
+    for (const alias of s.aliases || []) if (!byNorm.has(alias)) byNorm.set(alias, s);
+  }
 
   // Zusätzlich nach Kerntitel gruppieren: „Blaue Augen neu" ist ein anderer
   // Song als „Blaue Augen", aber der Nutzer soll sehen, dass eine ähnliche
@@ -10486,7 +11334,7 @@ async function runImport() {
     dlog('import:run:abort', { name: err?.name, message: err?.message, songsImported: report.songsImported, done, doneBytes });
     // Safari meldet vollen Speicher teils nur als UnknownError — dann per
     // Schätzung gegenprüfen, damit der Bericht die richtige Ursache nennt.
-    let quotaLike = err && err.name === 'QuotaExceededError';
+    let quotaLike = isDiskFullError(err);
     if (!quotaLike && err?.importFlush && navigator.storage?.estimate) {
       const est = await navigator.storage.estimate().catch(() => null);
       if (est?.quota && est.usage / est.quota > 0.9) quotaLike = true;
@@ -10634,6 +11482,26 @@ function openImportView() {
   renderImportReport();
   renderImportStats();
   enterSubview($('#import-view'), $('#import-back'));
+  warnSeparateStorage().catch((err) => console.warn('[import] Hinweis', err));
+}
+
+/**
+ * Auf dem iPhone hat die installierte App ihren eigenen Speicher. Wer vor dem
+ * Installieren importiert, findet dort später nichts davon. Einmal je Gerät.
+ */
+async function warnSeparateStorage() {
+  if (!isIOSDevice || isStandalone() || settings.separateStorageSeen || storageUnavailable) return;
+  const hasData = dataTotal(await dataCounts()) > 0;
+  await saveSettings({ separateStorageSeen: true });
+  const ok = await confirmDialog({
+    title: t('ios.separateTitle'),
+    text: `${t('ios.separateStorage')} ${t(hasData ? 'ios.separateMove' : 'ios.separateFirst')}`,
+    okLabel: t(hasData ? 'backup.backupNow' : 'ios.separateShow'),
+    cancelLabel: t('ios.separateStay'),
+  });
+  if (!ok) return;
+  if (hasData) await quickBackup();
+  else openOnboarding();
 }
 
 function closeImportView() {
@@ -11397,7 +12265,10 @@ $('#folder-input').addEventListener('change', async (e) => {
 });
 
 $('#sheet-close').addEventListener('click', closeSheet);
-$('#sheet-import').addEventListener('click', () => runImport());
+$('#sheet-import').addEventListener('click', async () => {
+  await runImport();
+  await refreshOpenSong();
+});
 
 $('#sheet-presets').addEventListener('click', (e) => {
   const btn = e.target.closest('.preset');
@@ -11847,13 +12718,28 @@ function showBrokenNotice(track) {
  * Keine Stimme lässt sich mehr abspielen — dann sind die Dateien hinter den
  * Datensätzen verschwunden. Ein zweiter Import allein hilft nicht: dort gelten
  * gleich große Dateien als „bereits vorhanden" und werden übersprungen. Also
- * erst den Song entfernen (Loops, Notizen und Playlisten bleiben), danach
+ * neu laden, und nur wenn das nicht hilft, den Song entfernen (Loops, Notizen und Playlisten bleiben), danach
  * direkt zum Import.
  */
 async function repairBrokenSong(song) {
-  await deleteSong(song);
-  if (!(await DB.metaGet(song.key).catch(() => null))) showView('import');
+  const now = await readSongNow(song);
+  if (now === undefined) return;
+  if (!now) { await openPlayer(song.id); return; }
+  // Erst nachsehen, ob es überhaupt noch stimmt: Der Song kann inzwischen neu
+  // importiert sein, oder das Lesen klappt beim zweiten Mal.
+  const known = new Set(song.tracks.map((tr) => tr.fileKey));
+  const replaced = now.tracks.some((tr) => !known.has(tr.fileKey));
+  const readable = !replaced && repairTried !== song.key
+    && (await Promise.all(now.tracks.map((tr) => DB.fileGet(tr.fileKey).then((r) => !!(r?.data?.byteLength || r?.blob?.size), () => true)))).some(Boolean);
+  if (replaced || readable) {
+    repairTried = song.key;
+    await openPlayer(song.id);
+    return;
+  }
+  await deleteSong(now);
+  if (await readSongNow(now) === null) showView('import');
 }
+let repairTried = null;
 
 /**
  * Sichtbarer Ausschnitt der Suchleiste: normal die ganze Aufnahme; bei einem
@@ -12281,6 +13167,65 @@ async function openPlayer(songId) {
 }
 
 /**
+ * Gleicht den offenen Song mit der Datenbank ab — nach einem Import, nach dem
+ * Löschen einer Stimme oder wenn ein anderes Fenster ihn geändert hat. Ohne das
+ * zeigte der Player auf Dateien, die es nicht mehr gibt. Der Datensatz wird
+ * sofort ersetzt, der Ton erst, wenn gerade nichts läuft (reloadOpenTrack).
+ */
+async function refreshOpenSong(types = null) {
+  const song = playerSong;
+  if (!song) return;
+  let now;
+  try { now = await DB.metaGet(song.key); } catch (err) { console.warn('[player] Song nachladen', err); return; }
+  if (playerSong !== song || !now) return;
+  const before = song.tracks || [];
+  const current = before.find((tr) => tr.fileKey === playerVoice);
+  for (const tr of now.tracks || []) {
+    if (before.some((x) => x.broken && x.fileKey === tr.fileKey)) tr.broken = true;
+  }
+  const scoreKeys = (s) => (s.scores || []).map((x) => x.fileKey).join();
+  const newScores = scoreKeys(song) !== scoreKeys(now);
+  // Dasselbe Objekt behalten: laufende Abläufe erkennen den Song daran wieder.
+  for (const k of Object.keys(song)) if (!(k in now)) delete song[k];
+  Object.assign(song, now);
+  if (!song.tracks.some((tr) => tr.broken)) resetBrokenNotice();
+  if (current && !song.tracks.some((tr) => tr.fileKey === playerVoice)) {
+    const next = song.tracks.find((tr) => tr.voice === current.voice && tr.fileName === current.fileName)
+      || song.tracks.find((tr) => tr.voice === current.voice) || preferredTrack(song);
+    playerVoice = next?.fileKey || null;
+  }
+  renderVoiceSelect();
+  if (newScores) renderPlayerExtras();
+  const has = (...names) => !types || names.some((n) => types.includes(n));
+  await Promise.all([
+    has('loop') && loadSongLoops(), has('recording', 'recChain') && loadSongRecordings(),
+    has('note') && loadSongNote(), has('lyricsNote', 'song') && loadSongLyricsNote(),
+  ]);
+  await reloadOpenTrack();
+}
+
+let reloadTrackTimer = null;
+const RELOAD_TRACK_RETRY_MS = 3000;
+
+async function reloadOpenTrack() {
+  clearTimeout(reloadTrackTimer);
+  const song = playerSong;
+  if (!song) return;
+  const hadTrack = Audio.currentSourceKind === 'track' && !!Audio.currentKey;
+  const track = song.tracks.find((tr) => tr.fileKey === playerVoice) || preferredTrack(song);
+  if (hadTrack ? Audio.currentKey === track?.fileKey : !track || Audio.loading.size) return;
+  if (Audio.playing || audioPreview || recorderBusy() || Audio.loading.size) {
+    reloadTrackTimer = setTimeout(() => {
+      if (playerSong === song) reloadOpenTrack().catch((err) => console.warn('[player] nachladen', err));
+    }, RELOAD_TRACK_RETRY_MS);
+    return;
+  }
+  // Der bisherige Platzhalter hat jetzt Stimmen (oder keine mehr): neu aufbauen.
+  if (!hadTrack || !track) { await openPlayer(song.id); return; }
+  await selectTrack(track);
+}
+
+/**
  * Erklärung oben im Player für einen Platzhalter-Song ohne Aufnahme. Einmal
  * weggeklickt, merkt sich das dauerhaft in den Einstellungen (siehe
  * settings.placeholderHintDismissed) und erscheint nicht wieder.
@@ -12302,7 +13247,9 @@ function showPlaceholderHint() {
   box.append(
     el('div', { style: 'display:flex; align-items:flex-start; gap:10px' },
       el('p', { class: 'grow', style: 'margin:0', text: t('player.placeholderHint') }),
-      closeBtn));
+      closeBtn),
+    el('button', { class: 'btn', type: 'button', style: 'margin-top:10px', text: t('player.repair'),
+      onclick: () => showView('import') }));
   box.hidden = false;
 }
 
@@ -12334,7 +13281,17 @@ function showReplacedNotice(song) {
         onclick: async () => {
           box.hidden = true;
           delete song.replacedNotice;
-          await DB.metaPut(song);
+          // Nur den Hinweis entfernen, nicht den ganzen Song zurückschreiben:
+          // er kann seit dem Öffnen neue Stimmen haben oder gelöscht sein.
+          await tx('meta', 'readwrite', (meta) => {
+            meta.get(song.key).onsuccess = (e) => {
+              const now = e.target.result;
+              if (!now?.replacedNotice) return;
+              delete now.replacedNotice;
+              meta.put(now);
+            };
+          }).catch((err) => logAppError('SONG-NOTICE', err));
+          dropSongCache();
         },
       }));
     box.hidden = false;
@@ -14004,7 +14961,7 @@ async function storeTake(take, fileRec, recording) {
     // Der Entwurf belegt noch einmal denselben Platz. Einmal neu versuchen und
     // ihn in derselben Transaktion löschen: Scheitert auch das, bleibt er
     // erhalten und wird beim nächsten Start angeboten.
-    if (!take.draft || !/quota/i.test(`${err?.name} ${err?.message}`)) throw err;
+    if (!take.draft || !isDiskFullError(err)) throw err;
     const { id } = take.draft;
     await tx(['files', 'meta'], 'readwrite', (files, meta) => {
       meta.delete(recDraftRange(id)); meta.delete(`recDraft:${id}`);
@@ -15146,6 +16103,7 @@ async function onTakeSaveClick() {
       renderPendingTake();
     }
     banner(t('rec.saved'), { kind: 'ok' });
+    renewAutoBackupPermission();
     if (savingHost === 'recorder') {
       if (recorderOpen && recHost === 'recorder') history.back();
       if (playerSong?.id === song.id) await loadSongRecordings();
@@ -16298,7 +17256,7 @@ async function exportRecording(recording, anchorBtn) {
  * metaWithAudioParts()), nie einen String über alle Audiodaten.
  */
 async function buildRecChainPackageParts(chain, members, onProgress, missing = []) {
-  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"recChain","recordings":[`];
+  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"dataVersion":${DATA_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"recChain","recordings":[`];
   let first = true, done = 0, used = 0;
   const ids = [];
   for (const r of members) {
@@ -17801,11 +18759,11 @@ function canonicalMarkdown(text) {
    Eine Komponente für beide Arten (`lyricsNote`/`note`). Bearbeitet wird
    WYSIWYG in einem contenteditable; gespeichert wird erst mit ✓ — es gibt
    kein Autospeichern mehr. Als Absturzschutz liegt während der Bearbeitung
-   ein Entwurf im Meta-Datensatz `editorDraft` (ohne `type`: so sammeln ihn
+   ein Entwurf je Song und Art unter `editorDraft:<Art>:<Song>` (ohne `type`: so sammeln ihn
    weder Sicherung noch Song-Paket noch Export ein, die alle über
    metaByType() lesen). Escape und die Zurück-Geste laufen wie ✕. */
 
-const EDITOR_DRAFT_KEY = 'editorDraft';
+const EDITOR_DRAFT_KEY = 'editorDraft'; // allein: der eine Entwurf älterer Fassungen
 const EDITOR_DRAFT_DELAY = 1000;
 
 const mdEditorLayer = $('#md-editor');
@@ -17836,14 +18794,57 @@ function mdEditorUpdateToolbar() {
   }
 }
 
-/** Liefert den Entwurf, falls er zu dieser Art und diesem Song gehört. */
-async function readEditorDraft(kind, song) {
-  const draft = await DB.metaGet(EDITOR_DRAFT_KEY).catch(() => null);
-  return draft && draft.kind === kind && draft.songId === song.id && typeof draft.text === 'string' ? draft : null;
+async function allEditorDrafts() {
+  let drafts = [];
+  await tx('meta', 'readonly', (meta) => {
+    meta.getAll(IDBKeyRange.bound(EDITOR_DRAFT_KEY, `${EDITOR_DRAFT_KEY}:\uffff`)).onsuccess = (e) => { drafts = e.target.result; };
+  });
+  return drafts.filter((d) => typeof d.text === 'string')
+    .sort((x, y) => String(y.updatedAt || '').localeCompare(String(x.updatedAt || '')));
 }
 
-function deleteEditorDraft() {
-  return DB.metaDelete(EDITOR_DRAFT_KEY).catch((err) => console.warn('[editor] Entwurf löschen', err));
+/** Gehört der Entwurf zu diesem Song? Nach dem Umbenennen zählt der frühere Titel. */
+function isDraftOf(draft, song) {
+  return draft.songId === song.id || findSongByTitle([song], draft.songTitle || '') === song;
+}
+
+/** Liefert den jüngsten Entwurf zu dieser Art und diesem Song. */
+async function readEditorDraft(kind, song) {
+  const drafts = await allEditorDrafts().catch(() => []);
+  return drafts.find((d) => d.kind === kind && isDraftOf(d, song)) || null;
+}
+
+function editorDraftKey(kind, song) {
+  return `${EDITOR_DRAFT_KEY}:${kind}:${song.id}`;
+}
+
+function deleteEditorDraft(kind, song) {
+  return allEditorDrafts()
+    .then((drafts) => Promise.all(drafts.filter((d) => d.kind === kind && isDraftOf(d, song)).map((d) => DB.metaDelete(d.key))))
+    .catch((err) => console.warn('[editor] Entwurf löschen', err));
+}
+
+/** Beim Start: an einen ungespeicherten Text erinnern, sonst fände ihn nur, wer genau ihn wieder öffnet. */
+async function hintEditorDrafts() {
+  const drafts = await allEditorDrafts();
+  if (!drafts.length) return;
+  const [songs, notes, lyrics] = await Promise.all(['song', 'note', 'lyricsNote'].map((type) => DB.metaByType(type)));
+  for (const draft of drafts) {
+    const song = songs.find((s) => isDraftOf(draft, s));
+    if (!song || (draft.kind !== 'note' && draft.kind !== 'lyricsNote')) continue;
+    const stored = (draft.kind === 'note' ? notes : lyrics).find((n) => n.songId === song.id)?.text || '';
+    if (draft.text === canonicalMarkdown(stored)) continue;
+    banner(t(draft.kind === 'note' ? 'editor.draftNote' : 'editor.draftLyrics').replace('{song}', song.title), {
+      timeout: 0,
+      action: { label: t('editor.draftOpen'), onClick: async () => {
+        await openPlayer(song.id);
+        if (playerSong?.id !== song.id) return;
+        setPlayerTab(draft.kind === 'note' ? 'notes' : 'lyrics');
+        if (draft.kind === 'note') editPlayerNote(); else await editPlayerLyrics();
+      } },
+    });
+    return; // einer genügt, der nächste kommt beim nächsten Start
+  }
 }
 
 /** Entwurf sofort schreiben (bzw. wegräumen, wenn nichts geändert ist). */
@@ -17854,12 +18855,12 @@ function writeEditorDraft() {
   if (!session) return;
   const text = mdEditorText();
   if (text === session.baseline) {
-    if (session.draftStored) { session.draftStored = false; deleteEditorDraft(); }
+    if (session.draftStored) { session.draftStored = false; deleteEditorDraft(session.kind, session.song); }
     return;
   }
   session.draftStored = true;
   DB.metaPut({
-    key: EDITOR_DRAFT_KEY, kind: session.kind, songId: session.song.id, songTitle: session.song.title,
+    key: editorDraftKey(session.kind, session.song), kind: session.kind, songId: session.song.id, songTitle: session.song.title,
     text, baseText: session.stored, updatedAt: new Date().toISOString(),
   }).catch((err) => console.warn('[editor] Entwurf sichern', err));
 }
@@ -17897,7 +18898,7 @@ async function openMarkdownEditor({ kind, song, stored, text = null, ignoreDraft
         okLabel: t('editor.restoreOk'), cancelLabel: t('editor.restoreDiscard'),
       });
       if (restore) { startText = draft.text; fromDraft = true; }
-      else await deleteEditorDraft();
+      else await deleteEditorDraft(kind, song);
     }
   }
   if (mdEditorSession) return;
@@ -17947,7 +18948,7 @@ function closeMarkdownEditor({ fromPop = false } = {}) {
   clearTimeout(mdEditorDraftTimer);
   mdEditorDraftTimer = null;
   mdEditorSession = null;
-  if (session.draftStored) deleteEditorDraft();
+  if (session.draftStored) deleteEditorDraft(session.kind, session.song);
   if (mdEditorSelectionInside()) document.getSelection().removeAllRanges();
   mdEditorLayer.hidden = true;
   closeModal(mdEditorLayer);
@@ -17988,6 +18989,7 @@ async function saveMarkdownEditor() {
     session.saving = false;
   }
   if (mdEditorSession === session) closeMarkdownEditor();
+  renewAutoBackupPermission();
 }
 
 /** Zurück-Geste bei offenem Editor: wie ✕. → true, wenn sie hier behandelt wurde. */
@@ -19018,8 +20020,8 @@ const PRINTABLE_OLD_RULE = '='.repeat(40);
 /**
  * Baut aus den ausgewählten Einträgen gültiges, lesbares Markdown: Kennung,
  * Überschrift, Datum, dann je Song „## Titel“ und darunter der Text (der
- * ist schon im Liedtext-Format; eine eigene Zeile „## …“ kann er nicht
- * enthalten, der Serializer maskiert „#“ am Zeilenanfang).
+ * ist schon im Liedtext-Format). Der Editor maskiert „#“ am Zeilenanfang;
+ * bei älteren Texten geschieht das hier, sonst begänne dort ein neuer Song.
  */
 function printableToMarkdown(kind, heading, items) {
   const lines = [
@@ -19030,7 +20032,7 @@ function printableToMarkdown(kind, heading, items) {
     '',
   ];
   for (const item of items) {
-    lines.push(`## ${String(item.songTitle).replace(/\s+/g, ' ').trim()}`, '', String(item.text).trimEnd(), '');
+    lines.push(`## ${String(item.songTitle).replace(/\s+/g, ' ').trim()}`, '', String(item.text).trimEnd().replace(/^##(?=[ \t])/gm, '\\##'), '');
   }
   return lines.join('\n');
 }
@@ -19080,20 +20082,24 @@ const PRINTABLE_IMPORT_MAX_ITEMS = 10000;
  * (printableToMarkdown) und das ältere Klartextformat mit „=====“-Linien
  * (dessen Texte sind reiner Text und werden deshalb maskiert). Exporte aus
  * älteren App-Versionen ohne maschinenlesbare Kopfzeile bleiben kompatibel.
+ * Steht ein Titel mehrfach da, kommen seine Texte untereinander. Unlesbare
+ * Einträge kosten nur sich selbst; ihre Titel landen in `skipped`.
  * → [{ songTitle, text }] im Liedtext-Format; wirft WRONG_KIND,
  * INVALID_FORMAT oder TOO_MANY_ITEMS.
  */
-function parsePrintableText(text, expectedKind) {
+function parsePrintableText(text, expectedKind, skipped = []) {
   const normalized = String(text).replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
   const lines = normalized.split('\n');
   const items = [];
-  const seenTitles = new Set();
+  const byTitle = new Map();
   const addItem = (songTitle, entryText) => {
-    if (!songTitle || !entryText.trim()) throw new Error('INVALID_FORMAT');
     const normalizedTitle = normalizeTitle(songTitle);
-    if (seenTitles.has(normalizedTitle)) throw new Error('INVALID_FORMAT');
-    seenTitles.add(normalizedTitle);
-    items.push({ songTitle, text: entryText });
+    if (!normalizedTitle || songTitle.length > BACKUP_MAX_TITLE_LEN || !entryText.trim()) { skipped.push(songTitle || '?'); return; }
+    const same = byTitle.get(normalizedTitle);
+    if (same) { same.text += `\n\n${entryText}`; return; }
+    const item = { songTitle, text: entryText };
+    byTitle.set(normalizedTitle, item);
+    items.push(item);
     if (items.length > PRINTABLE_IMPORT_MAX_ITEMS) throw new Error('TOO_MANY_ITEMS');
   };
 
@@ -19126,7 +20132,7 @@ function parsePrintableText(text, expectedKind) {
 
   for (let i = 0; i < lines.length;) {
     if (lines[i] !== PRINTABLE_OLD_RULE) { i++; continue; }
-    if (i + 2 >= lines.length || lines[i + 2] !== PRINTABLE_OLD_RULE) throw new Error('INVALID_FORMAT');
+    if (i + 2 >= lines.length || lines[i + 2] !== PRINTABLE_OLD_RULE) { skipped.push(lines[i + 1]?.trim() || '?'); i++; continue; }
     const songTitle = lines[i + 1].trim();
     i += 3;
     const content = [];
@@ -19139,11 +20145,14 @@ function parsePrintableText(text, expectedKind) {
 
 async function importPrintableFile(kind, file) {
   if (!file || file.size > PRINTABLE_IMPORT_MAX_BYTES) throw new Error('FILE_TOO_LARGE');
-  const items = parsePrintableText(await file.text(), kind);
+  const skipped = [];
+  const items = parsePrintableText(await file.text(), kind, skipped);
+  const skippedText = skipped.length
+    ? ` ${t('settings.data.importSkipped').replace('{list}', skipped.slice(0, 5).map((x) => `„${x.slice(0, 60)}“`).join(', ') + (skipped.length > 5 ? ' …' : ''))}` : '';
   const label = kind === 'note' ? t('settings.data.importNotesLabel') : t('settings.data.importLyricsLabel');
   const ok = await confirmDialog({
     title: t('settings.data.importConfirmTitle'),
-    text: printableImportText('settings.data.importConfirmText', kind, items.length, label),
+    text: printableImportText('settings.data.importConfirmText', kind, items.length, label) + skippedText,
     okLabel: t('settings.data.importAction'),
   });
   if (!ok) return;
@@ -19392,10 +20401,12 @@ function playlistToText(pl) {
   return [`# ${pl.name}`, ...pl.songTitles.map((title, i) => `${i + 1}. ${title}`)].join('\n') + '\n';
 }
 
-/** Ordnet einen Titel einem Song zu — über den normalisierten Titel (4.5). */
+/** Ordnet einen Titel einem Song zu — über den normalisierten Titel (4.5), sonst über einen früheren (siehe songAliases). */
 function findSongByTitle(songs, title) {
   const norm = normalizeTitle(title);
-  return songs.find((s) => s.normTitle === norm) || null;
+  if (!norm) return null;
+  return songs.find((s) => s.normTitle === norm)
+    || songs.find((s) => Array.isArray(s.aliases) && s.aliases.includes(norm)) || null;
 }
 
 async function savePlaylist(pl) {
@@ -21696,12 +22707,13 @@ async function buildBackupParts(opts, onProgress, { sink = null, dry = false, ex
     onProgress?.(doneBytes);
   };
 
-  await emit(`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(dry ? '' : (exportedAt || new Date().toISOString()))}`);
+  await emit(`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"dataVersion":${DATA_VERSION},"exportedAt":${JSON.stringify(dry ? '' : (exportedAt || new Date().toISOString()))}`);
   await emit(`,"songs":${JSON.stringify(songs
     .sort((a, b) => collator.compare(a.title, b.title))
     .map((s) => ({
       title: s.title, voices: s.tracks.map((t) => t.voice),
       artist: s.artist || null, lyrics: s.lyrics || null,
+      ...(s.aliases?.length ? { aliases: s.aliases } : {}),
     })))}`);
 
   if (opts.settings) {
@@ -21973,7 +22985,16 @@ $('#btn-backup-export').addEventListener('click', async () => {
   const result = await showBackupOptionsDialog();
   if (!result) return;
   const { estimatedBytes, ...opts } = result;
+  await createManualBackup(opts, estimatedBytes);
+});
 
+/** „Jetzt sichern“: ohne Rückfrage alles, was sich nicht neu importieren lässt. */
+async function quickBackup() {
+  const est = await backupSizeEstimate();
+  await createManualBackup({ ...AUTO_BACKUP_DEFAULT_SCOPE, recordings: est.recCount > 0 }, est.textBytes + est.recAudioBytes);
+}
+
+async function createManualBackup(opts, estimatedBytes) {
   const showProgress = estimatedBytes > BACKUP_PROGRESS_THRESHOLD;
   const progress = showProgress ? showBackupProgressDialog(estimatedBytes) : null;
   const heavy = opts.songAudio || opts.recordings;
@@ -21994,9 +23015,20 @@ $('#btn-backup-export').addEventListener('click', async () => {
       try { await navigator.share({ files: [file], title: t('backup.shareTitle') }); shared = true; }
       catch (err) { if (err?.name === 'AbortError') return; }
     }
-    if (!shared) downloadBlob(new Blob(blobParts, { type: 'application/json' }), fileName);
+    const at = new Date().toISOString();
+    if (!shared) {
+      // Ob ein Download ankommt, erfährt die App nicht. Nur eine Sicherung, die
+      // es wirklich gibt, soll die Erinnerung stillen.
+      downloadBlob(new Blob(blobParts, { type: 'application/json' }), fileName);
+      const arrived = await confirmDialog({
+        title: t('backup.arrivedTitle'),
+        text: t('backup.arrivedText').replace('{file}', fileName),
+        okLabel: t('backup.arrivedYes'), cancelLabel: t('backup.arrivedNo'),
+      });
+      if (!arrived) { banner(t('backup.arrivedHelp'), { timeout: 12000 }); return; }
+    }
 
-    await saveSettings({ lastBackupAt: new Date().toISOString() });
+    await saveSettings({ lastBackupAt: at });
     renderBackupAge();
     updateBackupReminder();
     const parts = [];
@@ -22013,7 +23045,7 @@ $('#btn-backup-export').addEventListener('click', async () => {
     closeBanner?.();
     bannerError(t('backup.createFailed'), 'BACKUP-EXPORT', err);
   }
-});
+}
 
 $('#btn-backup-import').addEventListener('click', () => {
   startBackupRestore().catch((err) => bannerError(t('backup.restoreIncomplete'), 'BACKUP-RESTORE', err));
@@ -22252,7 +23284,7 @@ async function autoBackupDirHandle() {
 
 function autoBackupErrorKind(err) {
   if (err?.name === 'NotFoundError') return 'notFound';
-  if (err?.name === 'QuotaExceededError') return 'quota';
+  if (isDiskFullError(err)) return 'quota';
   if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') return 'permission';
   return 'failed';
 }
@@ -22432,6 +23464,29 @@ async function autoBackupPass(reason) {
     if (outcome === 'written' || before !== `${autoBackup.needsPermission}|${autoBackup.lastError}`) {
       updateBackupReminder().catch(() => {});
     }
+  }
+}
+
+/**
+ * Gleich nach einem bewussten „Speichern“ die Ordner-Erlaubnis erneuern: Auf
+ * Android verfällt sie bei fast jedem App-Start, und fragen darf die App nur
+ * nach einem Fingertipp. Höchstens einmal je Sitzung, und nie im Weg.
+ */
+let autoBackupAsked = false;
+async function renewAutoBackupPermission() {
+  if (autoBackupAsked || !settings.autoBackupEnabled || !autoBackupSupported()) return;
+  try {
+    const dir = await autoBackupDirHandle();
+    if (!dir || await dir.queryPermission({ mode: 'readwrite' }) !== 'prompt') return;
+    if (navigator.userActivation && !navigator.userActivation.isActive) return;
+    autoBackupAsked = true;
+    if (await dir.requestPermission({ mode: 'readwrite' }) !== 'granted') return;
+    autoBackup.needsPermission = false;
+    renderAutoBackupUi();
+    updateBackupReminder();
+    await runAutoBackup('start');
+  } catch (err) {
+    console.warn('[auto-backup] Erlaubnis', err?.name);
   }
 }
 
@@ -22677,20 +23732,48 @@ async function startBackupRestore() {
  */
 async function startFirstRun() {
   try {
-    const [songs, recordings] = await Promise.all([DB.metaByType('song'), DB.metaByType('recording')]);
-    if (!songs.length && !recordings.length) {
-      const restore = await confirmDialog({
+    if (dataLoss) await offerDataLossRestore();
+    else if (!dataTotal(await dataCounts())) {
+      const choice = await choiceDialog({
         title: t('welcome.title'),
-        text: t('welcome.text'),
-        okLabel: t('welcome.restore'),
-        cancelLabel: t('welcome.fresh'),
+        text: `${t('welcome.text')}${isIOSDevice && isStandalone() ? ` ${t('welcome.textIos')}` : ''}`,
+        options: [
+          { value: 'fresh', label: t('welcome.fresh'), primary: true },
+          { value: 'restore', label: t('welcome.restore') },
+        ],
+        cancelLabel: null,
       });
-      if (restore) await startBackupRestore();
+      if (choice === 'restore') await startBackupRestore();
     }
   } catch (err) {
     logAppError('WILLKOMMEN', err);
   }
-  openOnboarding();
+  if (!settings.setupDoneAt) openOnboarding();
+}
+
+/** Der Browser hat die Daten gelöscht: sagen, was weg ist, und den Weg zurück anbieten. */
+async function offerDataLossRestore() {
+  const { memo, copy } = dataLoss;
+  const list = dataCountsText(memo);
+  const text = [
+    t('loss.text'),
+    list ? t('loss.before').replace('{list}', list) : '',
+    memo.backupAt ? t('loss.backup').replace('{date}', new Date(memo.backupAt).toLocaleDateString(currentLocale(), { dateStyle: 'medium' })) : '',
+    copy ? t('loss.copy').replace('{list}', dataCountsText(copy)) : '',
+    t('loss.songs'),
+  ].filter(Boolean).join(' ');
+  const choice = await choiceDialog({
+    title: t('loss.title'), text,
+    options: [
+      copy && { value: 'copy', label: t('copy.rescue'), primary: true },
+      { value: 'restore', label: t('welcome.restore'), primary: !copy },
+      { value: 'fresh', label: t('loss.fresh') },
+    ].filter(Boolean),
+    cancelLabel: t('common.later'),
+  });
+  // Danach lädt die App neu; bei einem Fehler bleibt alles, wie es ist.
+  if (choice === 'copy') { await rescueFromSafetyCopy(); return; }
+  if (choice === 'fresh' || (choice === 'restore' && await startBackupRestore())) await settleDataLoss();
 }
 
 function initAutoBackup() {
@@ -22774,7 +23857,7 @@ async function buildSongPackageParts(song, opts, onProgress) {
   const report = (rawSize) => { doneBytes += rawSize || 0; onProgress?.(audioTotal > 0 ? Math.min(1, doneBytes / audioTotal) : 1); };
 
   const counts = { loops: 0, notes: 0, lyricsNotes: 0, recordings: 0, tracks: 0, scores: 0, routines: 0 };
-  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"song"`];
+  const parts = [`{"format":${JSON.stringify(BACKUP_FORMAT)},"version":${BACKUP_FORMAT_VERSION},"dataVersion":${DATA_VERSION},"exportedAt":${JSON.stringify(new Date().toISOString())},"package":"song"`];
   parts.push(`,"songs":${JSON.stringify([{
     title: song.title, voices: (song.tracks || []).map((tr) => tr.voice),
     artist: song.artist || null, lyrics: song.lyrics || null,
@@ -23000,7 +24083,7 @@ function sanitizeRecAnchor(anchor) {
  * kaputter Eintrag wird übersprungen, nicht die ganze Sicherung verworfen",
  * und das soll so bleiben (siehe AP-01-Notiz zu Alles-oder-nichts-Rollback).
  */
-function validateBackupSkeleton(data) {
+function validateBackupSkeleton(data, pkg = null) {
   if (!data || typeof data !== 'object') {
     throw new Error('Diese Sicherung hat kein gültiges Grundgerüst.');
   }
@@ -23018,8 +24101,19 @@ function validateBackupSkeleton(data) {
   checkArray('lyricsNotes', BACKUP_MAX_LYRICS_NOTES);
   checkArray('recordings', BACKUP_MAX_RECORDINGS);
   checkArray('recChains', BACKUP_MAX_REC_CHAINS);
-  checkArray('songAudio', BACKUP_MAX_SONGS);
+  // Die Rückfrage eines Song-Pakets nennt nur einen Song, also darf auch nur
+  // einer dazukommen.
+  checkArray('songs', pkg === 'song' ? 1 : BACKUP_MAX_SONGS);
+  checkArray('songAudio', pkg === 'song' ? 1 : BACKUP_MAX_SONGS);
+  checkArray('routines', BACKUP_MAX_SONGS + BACKUP_MAX_PLAYLISTS);
 
+}
+
+/** Frühere Titel aus einer Sicherung; keine, die hier schon ein Song trägt. */
+function backupAliases(raw, songs) {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((n) => typeof n === 'string' && n.length <= BACKUP_MAX_TITLE_LEN).map(normalizeTitle))]
+    .filter((n) => n && !songs.some((s) => s.normTitle === n || s.aliases?.includes(n))).slice(-SONG_MAX_ALIASES);
 }
 
 /**
@@ -23184,13 +24278,17 @@ async function restoreBackup(...args) {
 }
 
 async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = false } = {}) {
-  validateBackupSkeleton(data);
+  validateBackupSkeleton(data, pkg);
+  migrateBackup(data);
   const {
     resolveAudioBlob = async (v, mimeType) => base64ToBlob(v, mimeType),
     resolveAudioSize = async (v) => base64Size(v.length, v.slice(-2)),
   } = audio;
   const listOf = (v) => (Array.isArray(v) ? v.filter(isPlainObject) : []);
-  const songs = await DB.metaByType('song').catch(() => []);
+  // Ohne Auffangen: gälte „nicht lesbar" als „leer", ersetzten die Einträge der
+  // Datei vorhandene Songs samt Stimmen.
+  const songs = await DB.metaByType('song');
+  const songByKey = async (key) => songs.find((s) => s.key === key) || null;
   const songsInDb = new Set(songs.map((s) => s.key)); // Fehlt einer davon später, wurde er zwischendurch gelöscht.
   const loops = listOf(data.loops);
   const playlists = listOf(data.playlists);
@@ -23203,7 +24301,13 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   const songAudioWithTracks = songAudioIn.filter((x) => Array.isArray(x?.tracks) && x.tracks.length).length;
   const ownScoresIn = songAudioIn.reduce((n, x) => n + (Array.isArray(x?.scores) ? x.scores.filter((sc) => sc?.own === true).length : 0), 0);
   const songMetaIn = Array.isArray(data.songs) ? data.songs : [];
-  const matched = loops.filter((l) => findSongByTitle(songs, l.songTitle ?? '')).length;
+  const foundIn = [
+    [songMetaIn.length, 'common.songOne', 'common.songMany'], [recordingsIn.length, 'count.recOne', 'count.recMany'],
+    [loops.length, 'count.loopOne', 'count.loopMany'], [notes.length, 'count.noteOne', 'count.noteMany'],
+    [lyricsNotes.length, 'count.lyricsOne', 'count.lyricsMany'], [playlists.length, 'count.playlistOne', 'count.playlistMany'],
+    [ownScoresIn, 'backup.createdOwnScoresOne', 'backup.createdOwnScoresMany'],
+  ].filter(([n]) => n).map(([n, one, many]) => tPlural(n, one, many));
+  if (songAudioWithTracks) foundIn.push(t('backup.restoreConfirmAudio').replace('{songs}', tPlural(songAudioWithTracks, 'common.songOne', 'common.songMany')));
 
   // Nur noch Zusammenführen — „Alles ersetzen" ist als Datenverlust-Falle
   // entfernt: wer wirklich bei null anfangen will, löscht vorher von Hand
@@ -23230,15 +24334,14 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     okLabel: t('rec.chain.importOk'),
   } : {
     title: t('backup.restoreConfirmTitle'),
-    text: t('backup.restoreConfirmFound').replace('{loops}', tPlural(loops.length, 'count.loopOne', 'count.loopMany')).replace('{notes}', tPlural(notes.length, 'count.noteOne', 'count.noteMany'))
-        .replace('{lyrics}', tPlural(lyricsNotes.length, 'count.lyricsOne', 'count.lyricsMany'))
-        .replace('{playlists}', tPlural(playlists.length, 'count.playlistOne', 'count.playlistMany'))
-        .replace('{recs}', recordingsIn.length ? t('backup.restoreConfirmRecs').replace('{recs}', tPlural(recordingsIn.length, 'count.recOne', 'count.recMany')) : '')
-        .replace('{audio}', (songAudioWithTracks ? t('backup.restoreConfirmAudio').replace('{songs}', tPlural(songAudioWithTracks, 'common.songOne', 'common.songMany')) : '')
-          + (!songAudioWithTracks && ownScoresIn ? t('backup.restoreConfirmOwnScores').replace('{scores}', tPlural(ownScoresIn, 'backup.createdOwnScoresOne', 'backup.createdOwnScoresMany')) : ''))
-        + ' '
-        + t('backup.restoreConfirmMatched').replace('{matched}', matched).replace('{unmatched}', loops.length - matched)
-        + (isPlainObject(data.practice) ? ` ${t('backup.restoreConfirmPractice')}` : ''),
+    text: [
+      foundIn.length ? t('backup.restoreConfirmFound').replace('{list}', foundIn.join(', ')) : '',
+      // Ohne Ton in der Datei ist das der wichtigste Satz: Sonst wirkt das
+      // Gerät nach dem Einspielen kaputt.
+      songMetaIn.length && !songAudioWithTracks ? t('backup.restoreConfirmNoAudio') : '',
+      isPlainObject(data.practice) ? t('backup.restoreConfirmPractice') : '',
+      t('backup.restoreConfirmKeep'),
+    ].filter(Boolean).join(' '),
     okLabel: t('common.merge'),
   });
   if (!ok) return false;
@@ -23346,8 +24449,9 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       const existingSong = findSongByTitle(songs, title);
       // Der Datensatz entsteht nur im Speicher — das Schreiben übernimmt der
       // Batch, damit bei einem Abbruch kein leerer Song zurückbleibt.
+      const { id } = existingSong || await songSlot(normTitle, songByKey);
       const song = existingSong || {
-        key: `song:${hashId(normTitle)}`, type: 'song', id: hashId(normTitle),
+        key: `song:${id}`, type: 'song', id,
         title, normTitle,
         artist: typeof s.artist === 'string' ? s.artist : undefined,
         collections: [], tracks: [], scores: [],
@@ -23451,19 +24555,22 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
         const lyricsOk = typeof meta.lyrics === 'string' && meta.lyrics && meta.lyrics.length <= BACKUP_MAX_TEXT_LEN;
         let changed = false;
         if (!known.lyrics && lyricsOk) { known.lyrics = meta.lyrics; changed = true; }
-        if (!known.artist && typeof meta.artist === 'string' && meta.artist) { known.artist = meta.artist; changed = true; }
+        if (!known.artist && typeof meta.artist === 'string' && meta.artist && meta.artist.length <= BACKUP_MAX_TITLE_LEN) { known.artist = meta.artist; changed = true; }
         if (changed) { filledSongs.push(known); lyricsFilled++; }
         continue;
       }
       const title = meta.title.trim();
       const normTitle = normalizeTitle(title);
+      const { id } = await songSlot(normTitle, songByKey);
       const song = {
-        key: `song:${hashId(normTitle)}`, type: 'song', id: hashId(normTitle),
+        key: `song:${id}`, type: 'song', id,
         title, normTitle, collections: [], tracks: [], scores: [],
         lyrics: typeof meta.lyrics === 'string' && meta.lyrics.length <= BACKUP_MAX_TEXT_LEN ? meta.lyrics : null,
         importedAt: new Date().toISOString(),
       };
-      if (typeof meta.artist === 'string') song.artist = meta.artist;
+      if (typeof meta.artist === 'string' && meta.artist.length <= BACKUP_MAX_TITLE_LEN) song.artist = meta.artist;
+      const aliases = backupAliases(meta.aliases, songs);
+      if (aliases.length) song.aliases = aliases;
       if (song.lyrics) lyricsFilled++;
       metadataSongs.push(song);
       songs.push(song);
@@ -23518,7 +24625,8 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
       songTitle: l.songTitle || '',      // bleibt erhalten, auch ohne Song
       name: l.name || 'Abschnitt',
       start: l.start, end: l.end,
-      createdAt: new Date().toISOString(),
+      // Zeitpunkt der Sicherung, nicht jetzt: der Loop ist ja gesichert.
+      createdAt: isoOrNow(data.exportedAt),
     });
     freshLoops++;
   }
@@ -23734,15 +24842,15 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   }
 
 
+  // Alles, was hier jetzt liegt, steht in der eingespielten Datei.
+  if (freshDevice && !pkg && !truncated && !Number.isNaN(Date.parse(data.exportedAt)) && !settings.lastBackupAt) {
+    await saveSettings({ lastBackupAt: data.exportedAt });
+  }
   await renderPlaylists();
   await renderSettings();
   if (truncated) banner(t('backup.restoreTruncated'), { kind: 'error', timeout: 0 });
-  if (playerSong) {
-    // Der offene Song kann Stimmen, Noten oder Liedtext bekommen haben.
-    const current = await DB.metaGet(playerSong.key).catch(() => null);
-    if (current) Object.assign(playerSong, { tracks: current.tracks, scores: current.scores, lyrics: current.lyrics });
-  }
-  if (playerSong) { await loadSongNote(); await loadSongLyricsNote(); }
+  // Der offene Song kann Stimmen, Noten oder Liedtext bekommen haben.
+  await refreshOpenSong();
   if (pkg === 'song') {
     // `relinked`: Loops, Notizen und RECs, die beim Löschen des Songs nur vom
     // Song gelöst wurden (detachSongLinks), hängen jetzt wieder an ihm — sie
@@ -23750,7 +24858,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     const parts = songPackageParts({
       lyrics: lyricsFilled > 0, loops: addedLoops, notes: addedNotes, lyricsNotes: addedLyricsNotes,
       recordings: addedRecordings, tracks: tracksRestored, scores: scoresRestored,
-    });
+    }) || (songsTouched.size && !relinked ? t('song.import.partsNone') : '');
     const message = parts
       ? t('song.import.done').replace('{song}', songTitleIn).replace('{parts}', parts)
         + (songsSkipped ? t('song.import.audioKept') : '') + (relinked ? t('song.import.relinked') : '')
@@ -23772,13 +24880,14 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   const nRecs = (n) => tPlural(n, 'count.recOne', 'count.recMany');
   const nSongs = (n) => tPlural(n, 'common.songOne', 'common.songMany');
   const nScores = (n) => tPlural(n, 'count.scoreOne', 'count.scoreMany');
-  banner(t('backup.restoreMain')
-      .replace('{loops}', nLoops(addedLoops))
-      .replace('{notes}', nNotes(addedNotes))
-      .replace('{playlists}', tPlural(addedPl, 'count.playlistOne', 'count.playlistMany'))
-    + (addedLyricsNotes ? t('backup.restoreLyrics').replace('{lyrics}', nLyrics(addedLyricsNotes)) : '')
-    + (addedRecordings ? t('backup.restoreRecs').replace('{recs}', nRecs(addedRecordings)) : '')
-    + (addedChains ? t('backup.restoreChains').replace('{chains}', tPlural(addedChains, 'rec.chain.countOne', 'rec.chain.countMany')) : '')
+  const addedList = [
+    [addedRecordings, nRecs], [addedLoops, nLoops], [addedNotes, nNotes], [addedLyricsNotes, nLyrics],
+    [addedPl, (n) => tPlural(n, 'count.playlistOne', 'count.playlistMany')],
+    [addedChains, (n) => tPlural(n, 'rec.chain.countOne', 'rec.chain.countMany')],
+  ].filter(([n]) => n).map(([n, text]) => text(n)).join(', ');
+  const needImport = songMetaIn.length > 0 && !songAudioWithTracks && songs.some((s) => !s.tracks?.length);
+  const nothingNew = !addedList && !songsTouched.size && !tracksRestored && !scoresRestored && !practiceRestored.tools && !practiceRestored.progress;
+  banner((addedList ? t('backup.restoreMain').replace('{list}', addedList) : nothingNew ? t('backup.restoreNothing') : '')
     + (songsTouched.size ? t('backup.restoreSongs').replace('{songs}', nSongs(songsTouched.size)) : '')
     + (tracksRestored ? t('backup.restoreTracks').replace('{tracks}', tPlural(tracksRestored, 'count.trackOne', 'count.trackMany')) : '')
     + (scoresRestored ? t('backup.restoreScores').replace('{scores}', nScores(scoresRestored)) : '')
@@ -23793,8 +24902,9 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     + (discardedRecordings ? t('backup.restoreDiscardedRecs').replace('{recs}', nRecs(discardedRecordings)) : '')
     + (discardedTracks ? t('backup.restoreDiscardedTracks')
         .replace('{tracks}', tPlural(discardedTracks, 'count.trackOne', 'count.trackMany')) : '')
-    + (discardedScores ? t('backup.restoreDiscardedScores').replace('{scores}', nScores(discardedScores)) : ''),
-    { kind: 'ok' });
+    + (discardedScores ? t('backup.restoreDiscardedScores').replace('{scores}', nScores(discardedScores)) : '')
+    + (needImport ? ` ${t('backup.restoreImportSongs')}` : ''),
+    { kind: 'ok', ...(needImport ? { timeout: 0, action: { label: t('player.repair'), onClick: () => showView('import') } } : {}) });
   return true;
 }
 
@@ -23920,6 +25030,18 @@ function backupReminderDue({ days, workCount, recCount }) {
 async function updateBackupReminder() {
   const box = $('#backup-reminder');
 
+  if (safetyCopy.status === 'frozen' && !safetyCopy.dismissed) {
+    box.textContent = '';
+    box.append(
+      el('p', { style: 'margin:0 0 10px', text: safetyCopyText() }),
+      el('div', { style: 'display:flex; flex-wrap:wrap; gap:8px' },
+        el('button', { class: 'btn', type: 'button', text: t('copy.rescue'), onclick: () => rescueFromSafetyCopy() }),
+        el('button', { class: 'btn', type: 'button', text: t('common.later'),
+          onclick: () => { safetyCopy.dismissed = true; updateBackupReminder(); } })));
+    box.hidden = false;
+    return;
+  }
+
   // Hängt die automatische Sicherung (Erlaubnis fehlt, Ordner weg, Speicher
   // voll), sagt die Songs-Seite das — sonst wiegte sie sich in Sicherheit.
   const autoProblem = settings.autoBackupEnabled && autoBackupSupported()
@@ -23974,19 +25096,19 @@ async function updateBackupReminder() {
       text: days === null
         ? t('backup.reminderUnsaved').replace('{count}', tPlural(workCount, 'count.ownItemOne', 'count.ownItemMany'))
         : tPlural(days, 'backup.reminderDaysOne', 'backup.reminderDaysMany') }),
-    el('div', { style: 'display:flex; gap:8px' },
-      // Wo es geht, gleich die automatische Sicherung anbieten — dann kommt
-      // diese Erinnerung gar nicht erst wieder.
+    el('div', { style: 'display:flex; flex-wrap:wrap; gap:8px' },
+      el('button', { class: 'btn', type: 'button', text: t('backup.backupNow'),
+        onclick: () => {
+          box.hidden = true;
+          quickBackup().catch((err) => bannerError(t('backup.createFailed'), 'BACKUP-EXPORT', err));
+        } }),
       autoBackupSupported() && !settings.autoBackupEnabled
         ? el('button', { class: 'btn', type: 'button', text: t('autoBackup.setupTitle'),
           onclick: () => {
             box.hidden = true;
             setupAutoBackup().catch((err) => bannerError(t('autoBackup.failed'), 'AUTO-BACKUP', err));
           } })
-        : el('button', { class: 'btn', type: 'button', text: t('backup.backupNow'),
-          // Öffnet direkt den Sicherungs-Dialog — kein Umweg über die
-          // (zugeklappte) Einstellungs-Karte.
-          onclick: () => { box.hidden = true; $('#btn-backup-export').click(); } }),
+        : null,
       el('button', { class: 'btn', type: 'button', text: t('common.later'),
         onclick: () => { reminderDismissed = true; box.hidden = true; } })));
   box.hidden = false;
@@ -23996,9 +25118,10 @@ async function updateBackupReminder() {
    KOMPATIBILITÄTSHINWEIS — die App ist noch in Entwicklung; das Datenformat
    von Notizen/Liedtexten/Loops/RECs kann sich bis zur finalen Version noch
    ändern, sodass eine Übernahme beim Update nicht garantiert ist. Der
-   Hinweis erscheint bei der ersten Nutzung, nach einer Aktualisierung, die
+   Hinweis erscheint nach einer Aktualisierung, die
    das gespeicherte Datenformat ändert (DATA_VERSION, siehe unten), sowie nach
-   3, 7 und 30 Tagen — Tages-Schwellen je nur einmal
+   3, 7 und 30 Tagen — nicht gleich beim ersten Start, da gibt es noch nichts
+   zu verlieren — Tages-Schwellen je nur einmal
    (siehe settings.compatWarningsShown).
 
    Früher kam er nach JEDER Aktualisierung — bei mehreren Releases am Tag
@@ -24029,6 +25152,18 @@ const DATA_MIGRATIONS = {
   // 2: async () => { … },
 };
 
+/**
+ * Dasselbe für den Inhalt einer Sicherung, `(data) => void`, je Zielversion:
+ * Sie kann aus einer Fassung vor der Umstellung stammen. Zu jeder Umstellung
+ * oben, die ein gesichertes Feld betrifft, gehört hier eine.
+ */
+const BACKUP_MIGRATIONS = {};
+
+function migrateBackup(data) {
+  const from = Number.isInteger(data.dataVersion) ? data.dataVersion : 1;
+  for (let v = from + 1; v <= DATA_VERSION; v++) BACKUP_MIGRATIONS[v]?.(data);
+}
+
 /** @returns {Promise<boolean>} ob sich das Datenformat seit dem letzten Start geändert hat */
 async function runDataMigrations() {
   if (settingsLoadFailed) return false;
@@ -24046,6 +25181,14 @@ async function runDataMigrations() {
     dlog('data:newer-than-app', { seen, app: DATA_VERSION });
     return false;
   }
+  // Nur ein Fenster stellt um; ein zweites wartet und findet es dann erledigt vor.
+  if (navigator.locks?.request) return navigator.locks.request('chorapp-umstellung', () => migrateData());
+  return migrateData();
+}
+
+async function migrateData() {
+  const stored = await DB.metaGet(SETTINGS_KEY);
+  const seen = Number.isInteger(stored?.dataVersion) ? stored.dataVersion : DATA_VERSION;
   for (let v = seen + 1; v <= DATA_VERSION; v++) {
     const migrate = DATA_MIGRATIONS[v];
     if (migrate) {
@@ -24082,8 +25225,7 @@ function showCompatWarningDialog() {
 
 async function checkCompatWarning() {
   if (!settings.firstUseAt) {
-    await saveSettings({ firstUseAt: new Date().toISOString(), compatWarningsShown: [0] });
-    showCompatWarningDialog();
+    await saveSettings({ firstUseAt: new Date().toISOString(), compatWarningsShown: [] });
     return;
   }
 
@@ -24346,6 +25488,10 @@ function runSelfTests() {
     }
     try { parsePrintableText(md, 'note'); failed.push('Markdown-Export: falsche Art müsste abgelehnt werden'); }
     catch (err) { if (err.message !== 'WRONG_KIND') failed.push('Markdown-Export: falsche Art nicht eindeutig erkannt'); }
+    const skipped = [];
+    const messy = parsePrintableText(printableToMarkdown('note', 'N', [
+      { songTitle: 'A', text: 'eins\n## zwei' }, { songTitle: 'a', text: 'drei' }, { songTitle: 'Leer', text: ' ' }]), 'note', skipped);
+    if (JSON.stringify(messy) !== '[{"songTitle":"A","text":"eins\\n\\\\## zwei\\n\\ndrei"}]' || skipped.join() !== 'Leer') failed.push(`parsePrintableText: ${JSON.stringify(messy)} / ${skipped}`);
     const foreign = parsePrintableText('# Meine Notizen\n\nVorspann\n\n## Song X\nText *x*\n\n### Unterpunkt\n## Song Y\n\n- a\n', 'note');
     if (foreign.length !== 2 || foreign[0].text !== 'Text *x*\n\n### Unterpunkt' || foreign[1].text !== '- a') {
       failed.push('Fremde Markdown-Datei müsste nach „## Titel“ gelesen werden');
@@ -25269,6 +26415,62 @@ function runSelfTests() {
     const songs = [{ title: 'Blaue Augen', normTitle: normalizeTitle('Blaue Augen') }, { title: 'Andere', normTitle: normalizeTitle('Andere') }];
     if (filterSongsByQuery(songs, 'blaue AUGEN').length !== 1) failed.push('filterSongsByQuery müsste Groß-/Kleinschreibung ignorieren');
     if (filterSongsByQuery(songs, '').length !== songs.length) failed.push('filterSongsByQuery mit leerer Suche müsste alles liefern');
+  }
+
+  checks++;
+  {
+    const fehler = (name, message, cause) => ({ name, message, cause });
+    for (const e of [fehler('QuotaExceededError', ''), fehler('DataError', 'Failed to write blobs.'), fehler('UnknownError', 'IO error: x.log: FILE_ERROR_NO_SPACE'),
+      fehler('UnknownError', 'Encountered full disk while opening backing store'), fehler('Error', 'x', fehler('QuotaExceededError', ''))]) {
+      if (!isDiskFullError(e)) failed.push(`isDiskFullError: „${e.name} ${e.message}“ nicht erkannt`);
+    }
+    for (const e of [null, undefined, fehler('InvalidStateError', 'connection is closing'), fehler('AbortError', '')]) {
+      if (isDiskFullError(e)) failed.push(`isDiskFullError: „${e?.name}“ fälschlich als voller Speicher erkannt`);
+    }
+  }
+
+  checks++;
+  {
+    const memo = sanitizeDataMemo({ songs: 3, recs: 'x', loops: -1, notes: 2, titel: 'nein', backupAt: 'kein Datum' });
+    if (JSON.stringify(memo) !== '{"songs":3,"recs":0,"loops":0,"notes":2,"lyrics":0,"playlists":0,"backupAt":null}') failed.push(`sanitizeDataMemo: ${JSON.stringify(memo)}`);
+    for (const [args, expected] of [
+      [{ memo, counts: {}, hasLine: false }, true],                    // geräumt
+      [{ memo, counts: {}, hasLine: true }, false],                    // von Hand alles gelöscht
+      [{ memo: null, counts: {}, hasLine: false }, false],             // neu installiert
+      [{ memo: null, counts: {}, hasLine: true, dbLoss: 'total' }, true], // beschädigt
+      [{ memo, counts: { loops: 1 }, hasLine: false }, false],         // Bestand aus der Zeit vor der Kennung
+    ]) if (isDataLoss(args) !== expected) failed.push(`isDataLoss(${JSON.stringify(args)}) müsste ${expected} sein`);
+  }
+
+  checks++;
+  {
+    const lied = { key: 'song:a', type: 'song', title: 'A', tracks: [{ fileKey: 't' }], scores: [{ fileKey: 'eigen', own: true, size: 5 }, { fileKey: 'chor', size: 5 }] };
+    const rec = (n, size) => ({ key: `recording:${n}`, type: 'recording', fileKey: `f${n}`, size, createdAt: `2026-01-0${n}` });
+    const klein = copyRecords([lied, rec(1, 40), rec(2, 40), rec(3, 200)], 90, 100);
+    if (klein.records.map((r) => r.key).join() !== 'song:a,recording:2,recording:1' || klein.skipped !== 1) failed.push(`copyRecords: ${klein.records.map((r) => r.key)} / ${klein.skipped}`);
+    if (klein.records[0].tracks.length || klein.records[0].scores.length !== 1) failed.push('copyRecords: nur eigene Noten, keine Stimmen');
+    const now = 1e12;
+    const plan = (x) => copyPlan({ main: [], copy: [rec(1, 1), rec(2, 1), rec(3, 1)], files: new Set(), now, deleted: new Set(['recording:1']), missing: { 'recording:2': now - 31 * 864e5 }, ...x });
+    // Leerer Bestand: nur bewusst Gelöschtes und lange Fehlendes verschwindet.
+    if (plan().remove.join() !== 'recording:1,recording:2' || plan().missing['recording:3'] !== now) failed.push(`copyPlan: ${JSON.stringify(plan())}`);
+    const gleich = copyPlan({ main: [rec(1, 1)], copy: [rec(1, 1)], files: new Set(['f1']), now });
+    if (gleich.put.length || gleich.remove.length) failed.push('copyPlan: ohne Änderung ist nichts zu tun');
+    const note = (key, text) => ({ key, type: 'note', songTitle: 'A', text });
+    const zurueck = rescuePlan([note('note:1', 'alt'), rec(1, 1), { key: 'settings', type: 'settings', x: 1 }], [note('note:2', 'neu'), { key: 'settings', type: 'settings' }]);
+    if (JSON.stringify(zurueck.map((r) => [r.key, r.text])) !== '[["note:2","neu\\n\\nalt"],["recording:1",null]]') failed.push(`rescuePlan: ${JSON.stringify(zurueck)}`);
+  }
+
+  // Umbenannter Song: unter dem früheren Titel weiter auffindbar, der genaue
+  // Titel eines anderen Songs geht aber vor.
+  checks++;
+  {
+    const renamed = { title: 'Neu', normTitle: 'neu', aliases: songAliases({ normTitle: 'alt', aliases: ['aelter'] }, 'neu') };
+    if (renamed.aliases.join() !== 'aelter,alt') failed.push(`songAliases: frühere Titel fehlen (${renamed.aliases})`);
+    if (songAliases(renamed, 'alt').join() !== 'aelter,neu') failed.push('songAliases: der heutige Titel ist kein früherer');
+    if (findSongByTitle([renamed], 'Alt') !== renamed) failed.push('findSongByTitle: früherer Titel nicht erkannt');
+    const exact = { title: 'Alt', normTitle: 'alt' };
+    if (findSongByTitle([renamed, exact], 'Alt') !== exact) failed.push('findSongByTitle: der genaue Titel muss vorgehen');
+    if (backupAliases(['Alt', 'Frei', 5], [renamed]).join() !== 'frei') failed.push('backupAliases: vergebene Titel dürfen nicht übernommen werden');
   }
 
   checks++;
@@ -30449,6 +31651,7 @@ function renderOnbInstall() {
   if (isIOSDevice) {
     host.append(el('div', { class: 'onb-note',
       text: t('onb.installIosNote') }));
+    host.append(el('div', { class: 'onb-note onb-note--warn', text: t('ios.separateStorage') }));
   }
 }
 
@@ -31675,12 +32878,17 @@ async function boot() {
       storageUnavailable = true;
       logAppError('DB-UNAVAILABLE', err);
       banner(t('msg.storageUnavailable'), { kind: 'error', timeout: 0 });
+    } else if (isDiskFullError(err)) {
+      // Den Hinweis zeigt gleich showSettingsLoadFailed(), ein Banner genügt.
+      logAppError('DB-OPEN', err);
+      diskFullAtStart = true;
     } else {
       bannerError(t('msg.dbOpenFailed'), 'DB-OPEN', err);
     }
   }
 
   await loadSettings();
+  if (!storageUnavailable && !settingsLoadFailed) await checkDataLine();
   dataFormatChanged = await runDataMigrations().catch((err) => {
     console.error('[data-migration]', err);
     return false;
@@ -31735,6 +32943,10 @@ async function boot() {
       sessionStorage.removeItem(WIPED_FLAG);
       banner(t('msg.allDataDeleted'), { kind: 'ok' });
     }
+    if (sessionStorage.getItem(RESCUED_FLAG) === '1') {
+      sessionStorage.removeItem(RESCUED_FLAG);
+      banner(`${t('copy.done')} ${t('backup.restoreImportSongs')}`, { kind: 'ok', timeout: 0, action: { label: t('player.repair'), onClick: () => showView('import') } });
+    }
   } catch { /* z.B. privater Modus */ }
 
   if (storageUnavailable) {
@@ -31747,7 +32959,7 @@ async function boot() {
     // auf den Lesefehler samt Hintergrund-Neuversuch.
     requestPersistence();
     showSettingsLoadFailed();
-  } else if (!settings.setupDoneAt) {
+  } else if (!settings.setupDoneAt || dataLoss) {
     // Die Ersteinrichtung fragt die dauerhafte Speicherung selbst — mit
     // Fingertipp, was manche Browser voraussetzen. Der Kompatibilitätshinweis
     // kommt hier erst nach dem Schließen (closeOnboarding), damit er nicht
@@ -31763,8 +32975,10 @@ async function boot() {
 
   if (!storageUnavailable && !settingsLoadFailed && settings.setupDoneAt) {
     offerRecDrafts().catch((err) => logAppError('REC-DRAFT', err));
+    hintEditorDrafts().catch((err) => console.warn('[editor] Entwürfe', err));
   }
   initAutoBackup();
+  initSafetyCopy();
   maybeAskDarkMode();
   syncThemeStart();
   registerServiceWorker();
