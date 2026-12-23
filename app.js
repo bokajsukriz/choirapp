@@ -442,7 +442,7 @@ function dlog(event, data) {
 
 function debugLogText() {
   const header = [
-    `BVG Diagnose-Log — ${new Date().toISOString()}`,
+    `Chor-App Diagnose-Log — ${new Date().toISOString()}`,
     `User-Agent: ${navigator.userAgent}`,
     `Online: ${navigator.onLine}   Kerne: ${navigator.hardwareConcurrency ?? '?'}`,
     '',
@@ -3909,7 +3909,7 @@ function showTab(name) {
   });
 
   // Überschrift und Seitentitel je Ansicht — vorher gab es keine h1, und der
-  // Titel blieb immer „BVG"; beim Wechsel hörten Screenreader nichts (U17).
+  // Titel blieb immer gleich; beim Wechsel hörten Screenreader nichts (U17).
   announceViewName(name);
 
   VIEWS[name].render?.();
@@ -3920,7 +3920,7 @@ function showTab(name) {
 function announceViewName(name) {
   const viewName = t(`nav.${name}`);
   $('#view-heading').textContent = viewName;
-  document.title = `${viewName} – BVG`;
+  document.title = `${viewName} – Chor-App`;
 }
 
 /**
@@ -25078,8 +25078,14 @@ async function startBackupRestore() {
   return (await restoreBackupFile(file)).ok;
 }
 
-/** Stimmt der Name? Groß/klein, Bindestrich und Leerzeichen sind egal. Rein (Selbsttest). */
-const isChoirName = (first, second) => `${first}${second}`.toLowerCase().replace(/[^a-zäöüß]/g, '') === 'bvgchor';
+/** Der Name als Prüfsumme, damit er hier nicht im Klartext steht (Rätselschutz, keine Sicherheit). */
+const CHOIR_NAME_HASH = '97f573072b41a766ee33d07d2fd3aa6dbc5e1c13b2f0c0ee6fda79a62a6f4b92';
+/** Groß/klein, Bindestrich und Leerzeichen sind egal. Rein (Selbsttest). */
+const choirNameKey = (first, second) => `${first}${second}`.toLowerCase().replace(/[^a-zäöüß]/g, '');
+async function isChoirName(first, second) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(choirNameKey(first, second)));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('') === CHOIR_NAME_HASH;
+}
 
 /**
  * Eingangsfrage beim ersten Öffnen: Wie heißt der Chor? Macht klar, dass die
@@ -25093,14 +25099,18 @@ function askChoirName() {
     const first = field('gate.first', 'next');
     const second = field('gate.second', 'go');
     const error = el('p', { class: 'gate-error', role: 'alert' });
-    const submit = () => {
-      if (!isChoirName(first.value, second.value)) {
+    let open = true;
+    const submit = async () => {
+      const right = await isChoirName(first.value, second.value);
+      if (!open) return;
+      if (!right) {
         error.textContent = t('gate.wrong');
         const target = first.value.trim() ? second : first;
         target.focus();
         target.select();
         return;
       }
+      open = false;
       saveSettings({ choirNameOk: true }).catch((err) => logAppError('CHORNAME', err));
       layer.remove();
       resolve();
@@ -27431,8 +27441,7 @@ function runSelfTests() {
   }
   // Eingangsfrage: Schreibweisen.
   checks++;
-  if (![['BVG', 'Chor'], ['bvg ', ' chor'], ['BVG-', 'CHOR'], ['BVG-Chor', '']].every((x) => isChoirName(...x))
-    || [['BVG', ''], ['', 'Chor'], ['BVG', 'Choir'], ['', '']].some((x) => isChoirName(...x))) failed.push('isChoirName: Schreibweisen');
+  if ([['Muster', 'Kreis'], ['muster ', ' kreis'], ['MUSTER-', 'Kreis'], ['Muster-Kreis', '']].some((x) => choirNameKey(...x) !== 'musterkreis')) failed.push('choirNameKey: Schreibweisen');
   // Erinnerung: wann sie kommt.
   checks++;
   {

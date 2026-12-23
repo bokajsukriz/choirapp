@@ -1,7 +1,7 @@
-# BVG — Chor-Übe-App
+# Chor-Übe-App
 
 Installierbare, rein lokale Progressive-Web-App zum Üben mit den
-Übe-Aufnahmen des Chores BVG. Kein Backend, kein Konto, keine Telemetrie —
+Übe-Aufnahmen eines Chores. Kein Backend, kein Konto, keine Telemetrie —
 Inhalte (Songs, Aufnahmen, Notizen, Einstellungen) verlassen nie das Gerät.
 Nutzt man die optionale Liedsuche („Online suchen“ im Menü des Songs), gehen Songtitel und ggf.
 Interpret an den gewählten externen Dienst — siehe
