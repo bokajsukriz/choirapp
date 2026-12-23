@@ -1,7 +1,7 @@
 {
-  "name": "BVG",
-  "short_name": "BVG",
-  "description": "Übe-Aufnahmen des Chores BVG offline auf dem Handy.",
+  "name": "Chor-App",
+  "short_name": "Chor-App",
+  "description": "Übe-Aufnahmen offline auf dem Handy.",
   "lang": "de",
   "dir": "ltr",
   "start_url": "./",

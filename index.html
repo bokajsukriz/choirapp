@@ -16,7 +16,7 @@
      und (Vorsichtshalber) Blob-Vorschauen. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob: 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; frame-src 'self' blob:; connect-src 'self' wss://uhr.ptb.de https://lrclib.net https://*.workers.dev; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none';">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>BVG</title>
+<title>Chor-App</title>
 
 <!-- Alle Pfade relativ: die App liegt unter einem Unterpfad (…github.io/<repo>/). -->
 <link rel="manifest" href="./manifest.json">
@@ -25,11 +25,12 @@
 <meta name="theme-color" content="#fff7ec">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="BVG">
+<meta name="apple-mobile-web-app-title" content="Chor-App">
 <meta name="color-scheme" content="light">
 <!-- Vor dem ersten Bild: dunkel oder hell? Siehe theme-start.css. -->
 <link rel="stylesheet" href="./theme-start.css">
-<meta name="description" content="Übe-Aufnahmen des Chores BVG offline auf dem Handy.">
+<meta name="robots" content="noindex">
+<meta name="description" content="Übe-Aufnahmen offline auf dem Handy.">
 
 <style>
 /* ==========================================================================
@@ -3771,6 +3772,13 @@ input[type="checkbox"] {
   color: var(--text);
   margin-bottom: 16px;
 }
+
+/* Eingangsfrage (askChoirName): verdeckt die App ganz. */
+.gate { background: var(--bg); }
+.gate-fields { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.gate-fields input[type="text"] { flex: 1; min-width: 0; margin: 0; text-align: center; font-size: 1.1rem; }
+.dialog .gate-error { color: var(--warn-fg); margin-bottom: 14px; }
+.gate-error:empty { display: none; }
 
 /* Checkbox-Listen in Dialogen (Backup-Auswahl, Notizen/Liedtexte-Auswahl):
    ohne flex:1 blieb der Titel zwischen Checkbox und (oft leerem) Größen-Feld

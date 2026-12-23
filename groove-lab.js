@@ -1,5 +1,5 @@
 /* ==========================================================================
-   CHOR GROOVE LAB — verstecktes Easter Egg der BVG-App.
+   CHOR GROOVE LAB — verstecktes Easter Egg der App.
    Sieben Tipps auf den Songtitel im Player öffnen einen kleinen, komplett
    lokalen Beat-/Synth-Spielplatz (Web Audio API; Schlagzeug bei Bedarf aus
    den Samples in samples/drums, ohne sie klingt alles per Synthese). Vollbild wie die übrigen Vollbild-Ansichten der App — kein Dialog-

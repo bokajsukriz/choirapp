@@ -12,7 +12,7 @@
 // schreibt SHELL_HASHES (unten) neu, sobald sich eine Shell-Datei geändert hat.
 // Aus der Nummer leitet sich der Cache-Name ab; ein neuer Name = frischer
 // Shell-Cache.
-const SW_VERSION = 'v614';
+const SW_VERSION = 'v615';
 const CACHE_NAME = `chor-app-shell-${SW_VERSION}`;
 // Samples (echte Instrumente in „Einsatz finden“, Klavier für Übungen und
 // piano.html, ./samples/*.mp3): eigener
@@ -90,10 +90,10 @@ const SHELL = [...SHELL_REQUIRED, ...SHELL_OPTIONAL];
 // kommen aus dem alten Cache statt aus dem Netz, und eine Datei, die nicht zu
 // dieser Fassung gehört (halb ausgeliefertes Update), wird nie gespeichert.
 const SHELL_HASHES = {
-  './index.html': 'd0b16d8f54979aaa',
-  './app.js': '374ed996b8e7d9ec',
+  './index.html': '6544c15f4a898471',
+  './app.js': '12cb95eaeda842dc',
   './lightshow.js': '784eed251e939a14',
-  './strings.js': '4df03a92414ee29e',
+  './strings.js': '646b1b1598c69bce',
   './zip-reader.js': '44e4f97d27c4ac27',
   './signalsmith-stretch.js': '252cd583024331f7',
   './boot-guard.js': '878c921b0431f2dd',
@@ -102,13 +102,13 @@ const SHELL_HASHES = {
   './harmony.js': '6f0a1fc4cdffaa16',
   './piano-samples.js': 'b00529594e50062c',
   './ueben.css': '7b96cb4a755f8ea5',
-  './groove-lab.js': 'b596b3d59f5538a7',
+  './groove-lab.js': '12c0e25ca363d11f',
   './uebe-lab.html': '6f857078f1b5f3b4',
   './metronom.html': 'e44974dba021f98f',
   './einsingen.html': 'b3445e1c0aa45515',
   './piano.html': '82f75832da3e5a0f',
   './licks.html': 'f786d2037fcc723c',
-  './manifest.json': '35ea709e06094538',
+  './manifest.json': '0c5fc5c16d2740cd',
   './icon-192.png': 'ccda2e2f1fb93219',
   './icon-512.png': '634e9186b804bd63',
   './fonts/bricolage-grotesque-latin.woff2': '854bb88e2fbf6024',

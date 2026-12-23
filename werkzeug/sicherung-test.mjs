@@ -133,6 +133,34 @@ const laeufe = {
       const vorher = (await bestand()).recs[0].at(-1), { text } = await sichern({ recordings: true }); await __t.DB.metaDelete('recording:g'); await einspielen(text); return (await bestand()).recs[0]?.at(-1) === vorher;
     }), true, 'Große Datei kommt verändert zurück');
   },
+  // Sicherung von früher: Stimmen mit Zusatz in Klammern stehen dort falsch.
+  async alteStimmen() {
+    const p = await geraet();
+    gleich(await p.evaluate(async () => {
+      const b64 = async (n) => { const b = new Uint8Array(await ton(n).arrayBuffer()); let s = ''; for (const x of b) s += String.fromCharCode(x); return btoa(s); };
+      const [a, b, c] = await Promise.all([b64(3), b64(4), b64(5)]);
+      const text = JSON.stringify({ format: 'chor-app-backup', version: 1, songs: [{ title: 'Kanon', voices: ['FULL', 'OTHER'] }],
+        songAudio: [{ title: 'Kanon', tracks: [{ voice: 'FULL', fileName: 'Kanon ALT (mit Zusatz).wav', mimeType: 'audio/wav', audioBase64: a }, { voice: 'OTHER', fileName: 'Kanon BASS (mit Zusatz).wav', mimeType: 'audio/wav', audioBase64: b }] }],
+        recordings: [{ name: 'R', songTitle: 'Kanon', audioBase64: c, mimeType: 'audio/wav', duration: 1, createdAt: '2026-01-02T10:00:00.000Z', anchor: { voice: 'FULL', pos: 0, rate: 1 } }] });
+      await einspielen(text); await einspielen(text);
+      return [(await __t.DB.metaByType('song'))[0].tracks.map((x) => x.voice).sort(), (await __t.DB.metaByType('recording')).map((x) => x.anchor?.voice)];
+    }), [['ALT', 'BASS'], ['ALT']], 'Alte Stimmen aus einer Sicherung');
+  },
+  // Eigene Sounds des Groove Labs: gleiche Kennung, gleicher Ton, nichts doppelt.
+  async eigeneSounds() {
+    const [p, q] = await Promise.all([geraet(), geraet()]);
+    const sounds = (seite) => seite.evaluate(async () => Promise.all((await __t.DB.metaByType('labSample')).sort((a, b) => a.key.localeCompare(b.key)).map(async (r) => { const f = await __t.DB.fileGet(r.key); return [r.key, r.data, f.mime, [...new Uint8Array(await crypto.subtle.digest('SHA-256', f.data))].join()]; })));
+    const sig = await p.evaluate(async () => {
+      for (const n of [1, 2]) { const b = ton(n + 2), key = `labSample:s${n}`; await __t.DB.putFileAndMeta({ ...(await __t.fileRecord(key, b, 'x')), mime: 'audio/wav' }, { key, type: 'labSample', data: { id: `s${n}`, name: `Klatsch ${n}`, kind: 'hit', trim: [0, 1] }, updatedAt: 5 }); }
+      return sichern({ recordings: true });
+    });
+    const vorher = await sounds(p);
+    await q.evaluate((text) => einspielen(text), sig.text); await q.evaluate((text) => einspielen(text), sig.text);
+    gleich([vorher.length, await sounds(q)], [2, vorher], 'Eigene Sounds kommen nicht unverändert zurück');
+    const kaputt = JSON.stringify({ format: 'chor-app-backup', version: 1, labSounds: [null, { data: { id: '../x' }, audioBase64: 'AAAA' }, { data: { id: 's9' }, audioBase64: btoa('kein Ton') }, { data: 5 }] });
+    await q.evaluate((text) => einspielen(text), kaputt);
+    gleich((await sounds(q)).length, 2, 'Beschädigte Sounds werden übernommen');
+  },
   // Das Handy ist voll: Dateien lassen sich vorübergehend nicht lesen.
   async nichtLesbar() {
     const p = await geraet(), alt = await p.evaluate(async () => {
@@ -153,8 +181,8 @@ const laeufe = {
     }, [alt.text, kaputt]);
     const [a, b, c] = await Promise.all([geraet(), geraet(), geraet()]);
     await Promise.all([
-      (async () => { const [ab, n, text] = await lauf(a, 'n === 2'); gleich([ab, n, /Nicht gelesen|verworfen/.test(text)], [false, 6, false], `Einzelner Lesefehler wird wiederholt (${text})`); })(),
-      (async () => { const [ab, n, text] = await lauf(b, 'n === 2 || n === 3'); gleich([ab, n, /Nicht gelesen: 1 Datei\./.test(text), /beschädigt/.test(text)], [false, 5, true, false], `Eine Datei nicht lesbar (${text})`); })(),
+      (async () => { const [ab, n, text] = await lauf(a, 'n === 2'); gleich([ab, n, /Gerade nicht lesbar|verworfen/.test(text)], [false, 6, false], `Einzelner Lesefehler wird wiederholt (${text})`); })(),
+      (async () => { const [ab, n, text] = await lauf(b, 'n === 2 || n === 3'); gleich([ab, n, /Gerade nicht lesbar: 1 Datei\./.test(text), /beschädigt/.test(text)], [false, 5, true, false], `Eine Datei nicht lesbar (${text})`); })(),
       (async () => {
         const [ab, n] = await lauf(c, 'n > 2'); gleich([ab, n], [true, 2], 'Dauerhaft nicht lesbar: Abbruch, Gelesenes bleibt');
         const [ab2, n2] = await lauf(c, 'false'); gleich([ab2, n2, await c.evaluate(() => bestand())], [false, 6, await p.evaluate(() => bestand())], 'Danach noch einmal einspielen: vollständig, nichts doppelt');
