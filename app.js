@@ -23359,6 +23359,7 @@ const BACKUP_MAX_SONGS               = 5000;
 // dieselbe Grenze schon beim Hinzufügen ein.
 const BACKUP_MAX_TRACKS_PER_SONG     = 100;
 const BACKUP_MAX_SCORES_PER_SONG     = 100;
+const BACKUP_MAX_LAB_SOUNDS = 500;
 const BACKUP_MAX_RECORDINGS          = 20000;
 const BACKUP_MAX_REC_CHAINS          = 2000;
 const BACKUP_MAX_CHAIN_RECS          = 200;   // Teile je REC-Paket
@@ -23728,7 +23729,10 @@ async function backupSizeEstimate() {
   // .length zählt UTF-16-Einheiten, keine Bytes — bei Umlauten/ß (2 Byte in
   // UTF-8) unterschätzt das sonst die tatsächliche Dateigröße.
   const textBytes = new TextEncoder().encode(JSON.stringify({ loops, notes, lyricsNotes, playlists, routines })).length + 500;
-  const recAudioBytes = recordings.reduce((n, r) => n + (r.size || 0), 0) * 1.34;
+  const sounds = await DB.metaByType('labSample');
+  let soundBytes = 0;
+  for (const x of sounds) soundBytes += (await DB.fileGet(x.key).catch(() => null))?.size || 0;
+  const recAudioBytes = (recordings.reduce((n, r) => n + (r.size || 0), 0) + soundBytes) * 1.34;
   // Noten (Notenblätter) hängen an derselben Auswahl wie die Song-Audiodateien
   // (siehe buildBackupParts) — zählen deshalb hier mit rein.
   const songAudioBytes = songs.reduce((n, s) =>
@@ -23740,7 +23744,7 @@ async function backupSizeEstimate() {
     n + (s.scores || []).reduce((m, sc) => m + (sc.own ? (sc.size || 0) : 0), 0), 0) * 1.34;
   return {
     textBytes: textBytes + ownScoreBytes,
-    recAudioBytes, recCount: recordings.length,
+    recAudioBytes, recCount: recordings.length, soundCount: sounds.length,
     songAudioBytes, songCount: songs.length,
     trackCount: songs.reduce((n, s) => n + s.tracks.length, 0),
   };
@@ -24110,6 +24114,24 @@ async function buildBackupParts(opts, onProgress, { sink = null, dry = false, ex
     }
     await emit(']');
     counts.recordings = n;
+    // Eigene Sounds des Groove Labs: ebenfalls selbst aufgenommen, nirgends sonst.
+    const sounds = (await DB.metaByType('labSample')).filter((x) => isPlainObject(x.data));
+    if (sounds.length) {
+      let used = 0;
+      await emit(',"labSounds":[');
+      for (const x of sounds) {
+        let base64 = `${x.key}:${x.updatedAt || 0}`, mimeType = '';
+        if (!dry) {
+          mimeType = (await DB.fileGet(x.key).catch(() => null))?.mime || 'audio/webm';
+          base64 = await storedFileBase64(x.key, mimeType, `Groove Lab · ${x.data.name || '?'}`, missing);
+          if (!base64) continue;
+        }
+        if (used++) await emit(',');
+        await emit(...metaWithAudioParts({ data: x.data, mimeType }, base64));
+      }
+      await emit(']');
+      counts.labSounds = used;
+    }
     const chains = (await DB.metaByType('recChain').catch(() => []))
       .filter((c) => Array.isArray(c.recIds) && c.recIds.length >= 2)
       .map((c) => ({ name: c.name, createdAt: c.createdAt, recs: c.recIds }));
@@ -24154,7 +24176,7 @@ async function showBackupOptionsDialog({ auto = false, initial = null } = {}) {
   const est = await backupSizeEstimate();
   // Die automatische Sicherung nimmt RECs auch dann mit, wenn es noch keine
   // gibt — die erste Aufnahme soll ja gleich mitgesichert werden.
-  const recDefault = auto || est.recCount > 0;
+  const recDefault = auto || est.recCount + est.soundCount > 0;
   const opts = initial ? { ...initial } : {
     loops: true, notes: true, lyricsNotes: true, playlists: true, settings: true, practice: true,
     recordings: recDefault,
@@ -24206,7 +24228,7 @@ async function showBackupOptionsDialog({ auto = false, initial = null } = {}) {
 
     const checkboxRows = [
       ['songAudio', t('backup.scopeSongAudio'), t('backup.scopeSongAudioHint').replace('{tracks}', tPlural(est.trackCount, 'count.trackOne', 'count.trackMany')), est.songAudioBytes],
-      ['recordings', t('backup.scopeRecordings').replace('{recordings}', tPlural(est.recCount, 'count.recordingOne', 'count.recordingMany')), null, est.recAudioBytes],
+      ['recordings', t('backup.scopeRecordings').replace('{recordings}', tPlural(est.recCount, 'count.recordingOne', 'count.recordingMany')), est.soundCount ? t('backup.scopeSoundsHint').replace('{sounds}', tPlural(est.soundCount, 'count.soundOne', 'count.soundMany')) : null, est.recAudioBytes],
       ['loops', t('backup.scopeLoops'), null, null],
       ['notes', t('backup.scopeNotes'), null, null],
       ['lyricsNotes', t('backup.scopeLyrics'), null, null],
@@ -24332,7 +24354,7 @@ $('#btn-backup-export').addEventListener('click', async () => {
 /** „Jetzt sichern“: ohne Rückfrage alles, was sich nicht neu importieren lässt. */
 async function quickBackup() {
   const est = await backupSizeEstimate();
-  await createManualBackup({ ...AUTO_BACKUP_DEFAULT_SCOPE, recordings: est.recCount > 0 }, est.textBytes + est.recAudioBytes);
+  await createManualBackup({ ...AUTO_BACKUP_DEFAULT_SCOPE, recordings: est.recCount + est.soundCount > 0 }, est.textBytes + est.recAudioBytes);
 }
 
 async function createManualBackup(opts, estimatedBytes) {
@@ -24373,6 +24395,7 @@ async function createManualBackup(opts, estimatedBytes) {
     if (opts.notes) parts.push(tPlural(counts.notes, 'count.noteOne', 'count.noteMany'));
     if (opts.playlists) parts.push(tPlural(counts.playlists, 'count.playlistOne', 'count.playlistMany'));
     if (opts.recordings) parts.push(tPlural(counts.recordings, 'count.recOne', 'count.recMany'));
+    if (counts.labSounds) parts.push(tPlural(counts.labSounds, 'count.soundOne', 'count.soundMany'));
     if (opts.songAudio) parts.push(t('backup.createdSongAudio').replace('{tracks}', tPlural(counts.songAudioTracks, 'count.trackOne', 'count.trackMany')));
     else if (counts.songScores) parts.push(tPlural(counts.songScores, 'backup.createdOwnScoresOne', 'backup.createdOwnScoresMany'));
     banner(t('backup.created').replace('{size}', fmtBytes(file.size)).replace('{parts}', parts.join(', ')), { kind: 'ok' });
@@ -25524,6 +25547,7 @@ function validateBackupSkeleton(data, pkg = null) {
   checkArray('lyricsNotes', BACKUP_MAX_LYRICS_NOTES);
   checkArray('recordings', BACKUP_MAX_RECORDINGS);
   checkArray('recChains', BACKUP_MAX_REC_CHAINS);
+  checkArray('labSounds', BACKUP_MAX_LAB_SOUNDS);
   // Die Rückfrage eines Song-Pakets nennt nur einen Song, also darf auch nur
   // einer dazukommen.
   checkArray('songs', pkg === 'song' ? 1 : BACKUP_MAX_SONGS);
@@ -25748,6 +25772,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   const lyricsNotes = listOf(data.lyricsNotes);
   const recordingsIn = Array.isArray(data.recordings) ? data.recordings : [];
   const recChainsIn = Array.isArray(data.recChains) ? data.recChains : [];
+  const labSoundsIn = pkg ? [] : listOf(data.labSounds);
   const songAudioIn = Array.isArray(data.songAudio) ? data.songAudio : [];
   // Einträge nur mit eigenen Noten-PDFs (ohne Spuren) zählen nicht als „Audio“.
   const songAudioWithTracks = songAudioIn.filter((x) => Array.isArray(x?.tracks) && x.tracks.length).length;
@@ -25758,6 +25783,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     [loops.length, 'count.loopOne', 'count.loopMany'], [notes.length, 'count.noteOne', 'count.noteMany'],
     [lyricsNotes.length, 'count.lyricsOne', 'count.lyricsMany'], [playlists.length, 'count.playlistOne', 'count.playlistMany'],
     [ownScoresIn, 'backup.createdOwnScoresOne', 'backup.createdOwnScoresMany'],
+    [labSoundsIn.length, 'count.soundOne', 'count.soundMany'],
   ].filter(([n]) => n).map(([n, one, many]) => tPlural(n, one, many));
   if (songAudioWithTracks) foundIn.push(t('backup.restoreConfirmAudio').replace('{songs}', tPlural(songAudioWithTracks, 'common.songOne', 'common.songMany')));
 
@@ -25800,7 +25826,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   onStart?.();
 
   const freshDevice = !songs.length
-    && !(await Promise.all(['loop', 'playlist', 'note', 'lyricsNote', 'recording'].map((type) => DB.metaByType(type)))).some((list) => list.length);
+    && !(await Promise.all(['loop', 'playlist', 'note', 'lyricsNote', 'recording', 'labSample'].map((type) => DB.metaByType(type)))).some((list) => list.length);
 
   // Jeder im Lauf vergebene fileKey wird hier vermerkt — bricht der Vorgang
   // unterwegs ab (siehe catch weiter unten), wird geprüft, welche davon
@@ -25827,6 +25853,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   let addedNotes = 0, skippedNotes = 0;
   let addedLyricsNotes = 0, skippedLyricsNotes = 0;
   let addedRecordings = 0, skippedRecordings = 0, addedChains = 0;
+  let addedSounds = 0, discardedSounds = 0;
   let lyricsFilled = 0;
   let practiceRestored = { tools: 0, progress: false };
   let relinked = 0; // vorhandene oder neue Einträge, die wieder an ihrem Song hängen
@@ -26272,6 +26299,20 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     if (playerSong) await loadSongRecordings();
   }
 
+  // Eigene Sounds des Groove Labs: Kits und Raster verweisen über die Kennung
+  // auf sie, deshalb behalten sie sie. Vorhandene bleiben, wie sie sind.
+  for (const x of labSoundsIn) {
+    const id = x.data?.id;
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,24}$/.test(id) || !x.audioBase64 || JSON.stringify(x.data).length > 4000) { discardedSounds++; continue; }
+    const key = `labSample:${id}`;
+    if (await DB.metaGet(key)) continue;
+    const mime = audioMime(x.mimeType, 'audio/webm');
+    const blob = await mediaBlob(x, mime, 'audio');
+    if (!blob) { if (blob === null) discardedSounds++; continue; }
+    await DB.putFileAndMeta({ ...(await fileRecord(key, blob, String(x.data.name || 'Sound'))), mime }, { key, type: 'labSample', data: jsonClone(x.data), updatedAt: Date.now() });
+    addedSounds++;
+  }
+
   await restoreSongFiles(false);
   if (pkg && unread) throw unreadError;
   // Was oben noch keinen Song hatte, kann durch die Songdateien einen haben.
@@ -26355,11 +26396,12 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
   const addedList = [
     [addedRecordings, nRecs], [addedLoops, nLoops], [addedNotes, nNotes], [addedLyricsNotes, nLyrics],
     [addedPl, (n) => tPlural(n, 'count.playlistOne', 'count.playlistMany')],
+    [addedSounds, (n) => tPlural(n, 'count.soundOne', 'count.soundMany')],
     [addedChains, (n) => tPlural(n, 'rec.chain.countOne', 'rec.chain.countMany')],
   ].filter(([n]) => n).map(([n, text]) => text(n)).join(', ');
   const needImport = songMetaIn.length > 0 && !songAudioWithTracks && songs.some((s) => !s.tracks?.length);
   const nothingNew = !addedList && !songsTouched.size && !tracksRestored && !scoresRestored && !practiceRestored.tools && !practiceRestored.progress;
-  const discarded = discardedSongAudio + discardedRecordings + discardedTracks + discardedScores;
+  const discarded = discardedSongAudio + discardedRecordings + discardedTracks + discardedScores + discardedSounds;
   if (unread) logAppError('BACKUP-UNREAD', unreadError);
   onDone((unread ? `${t('backup.restoreUnread').replace('{files}', tPlural(unread, 'count.fileOne', 'count.fileMany'))} ` : '')
     + (addedList ? t('backup.restoreMain').replace('{list}', addedList) : nothingNew ? t('backup.restoreNothing') : '')
@@ -26375,6 +26417,7 @@ async function restoreBackupNow(data, audio = {}, { pkg = null, truncated = fals
     + (discardedSongAudio ? t('backup.restoreDiscardedSongs')
         .replace('{entries}', tPlural(discardedSongAudio, 'count.songEntryOne', 'count.songEntryMany')) : '')
     + (discardedRecordings ? t('backup.restoreDiscardedRecs').replace('{recs}', nRecs(discardedRecordings)) : '')
+    + (discardedSounds ? t('backup.restoreDiscardedSounds').replace('{sounds}', tPlural(discardedSounds, 'count.soundOne', 'count.soundMany')) : '')
     + (discardedTracks ? t('backup.restoreDiscardedTracks')
         .replace('{tracks}', tPlural(discardedTracks, 'count.trackOne', 'count.trackMany')) : '')
     + (discardedScores ? t('backup.restoreDiscardedScores').replace('{scores}', nScores(discardedScores)) : '')
@@ -26553,8 +26596,8 @@ async function updateBackupReminder() {
   if (reminderDismissed) { box.hidden = true; return; }
 
   const days = daysSince(settings.lastBackupAt);
-  const [loops, notes, lyrics, recordings] = await Promise.all(
-    ['loop', 'note', 'lyricsNote', 'recording'].map((type) => DB.metaByType(type).catch(() => [])));
+  const [loops, notes, lyrics, recordings, sounds] = await Promise.all(
+    ['loop', 'note', 'lyricsNote', 'recording', 'labSample'].map((type) => DB.metaByType(type).catch(() => [])));
   // Liegt der Zeitpunkt in der Zukunft, stand die Uhr falsch: wie nie gesichert.
   const lastAt = Date.parse(settings.lastBackupAt || '');
   const lastMs = lastAt <= Date.now() ? lastAt : NaN;
@@ -26567,7 +26610,7 @@ async function updateBackupReminder() {
   const unsaved = (r) => !Number.isFinite(lastMs) || changedAt(r) > lastMs;
   const hasText = (note) => !!(note.text || '').trim();
   const recCount = recordings.filter(unsaved).length;
-  const work = [...recordings, ...loops, ...notes.filter(hasText), ...lyrics.filter(hasText)].filter(unsaved);
+  const work = [...recordings, ...sounds, ...loops, ...notes.filter(hasText), ...lyrics.filter(hasText)].filter(unsaved);
   const workCount = work.length;
   const calm = calmBackups();
   const oldest = Math.min(...work.map(changedAt).filter(Number.isFinite), Date.now());

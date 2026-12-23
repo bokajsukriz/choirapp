@@ -184,8 +184,8 @@ befüllt).
   Liedtexten, sonst nach 7 Tagen, am Tag einer Sicherung nie; im geschützten Speicher
   immer erst nach 7 Tagen. „Jetzt sichern“
   (`quickBackup()`) sichert ohne Rückfrage alles, was sich nicht neu
-  importieren lässt; eigene Sounds des Groove Labs (`labSample`) sind in
-  keiner Sicherung enthalten. Nach einem Download fragt die App, ob die Datei da ist —
+  importieren lässt. Eigene Sounds des Groove Labs
+  (`labSounds`) gehen mit den RECs mit und behalten ihre Kennung. Nach einem Download fragt die App, ob die Datei da ist —
   erst dann gilt sie als Sicherung.
 
 ## Externe Liedsuche

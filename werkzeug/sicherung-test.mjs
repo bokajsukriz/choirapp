@@ -146,6 +146,21 @@ const laeufe = {
       return [(await __t.DB.metaByType('song'))[0].tracks.map((x) => x.voice).sort(), (await __t.DB.metaByType('recording')).map((x) => x.anchor?.voice)];
     }), [['ALT', 'BASS'], ['ALT']], 'Alte Stimmen aus einer Sicherung');
   },
+  // Eigene Sounds des Groove Labs: gleiche Kennung, gleicher Ton, nichts doppelt.
+  async eigeneSounds() {
+    const [p, q] = await Promise.all([geraet(), geraet()]);
+    const sounds = (seite) => seite.evaluate(async () => Promise.all((await __t.DB.metaByType('labSample')).sort((a, b) => a.key.localeCompare(b.key)).map(async (r) => { const f = await __t.DB.fileGet(r.key); return [r.key, r.data, f.mime, [...new Uint8Array(await crypto.subtle.digest('SHA-256', f.data))].join()]; })));
+    const sig = await p.evaluate(async () => {
+      for (const n of [1, 2]) { const b = ton(n + 2), key = `labSample:s${n}`; await __t.DB.putFileAndMeta({ ...(await __t.fileRecord(key, b, 'x')), mime: 'audio/wav' }, { key, type: 'labSample', data: { id: `s${n}`, name: `Klatsch ${n}`, kind: 'hit', trim: [0, 1] }, updatedAt: 5 }); }
+      return sichern({ recordings: true });
+    });
+    const vorher = await sounds(p);
+    await q.evaluate((text) => einspielen(text), sig.text); await q.evaluate((text) => einspielen(text), sig.text);
+    gleich([vorher.length, await sounds(q)], [2, vorher], 'Eigene Sounds kommen nicht unverändert zurück');
+    const kaputt = JSON.stringify({ format: 'chor-app-backup', version: 1, labSounds: [null, { data: { id: '../x' }, audioBase64: 'AAAA' }, { data: { id: 's9' }, audioBase64: btoa('kein Ton') }, { data: 5 }] });
+    await q.evaluate((text) => einspielen(text), kaputt);
+    gleich((await sounds(q)).length, 2, 'Beschädigte Sounds werden übernommen');
+  },
   // Das Handy ist voll: Dateien lassen sich vorübergehend nicht lesen.
   async nichtLesbar() {
     const p = await geraet(), alt = await p.evaluate(async () => {
