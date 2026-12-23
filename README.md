@@ -31,13 +31,13 @@ Alles bleibt auf dem Gerät:
   Tagesaggregate der letzten 180 Tage, die letzten Aufgaben je Bereich für
   Stufenvorschläge, Gewichtungen der Intervall-Übungen).
 - **Groove Lab, Sampler:** eigene Aufnahmen liegen als `labSample:<id>` in
-  `files` (Blob des MediaRecorders, unverändert) und als meta-Typ `labSample`
+  `files` (Format des MediaRecorders, unverändert) und als meta-Typ `labSample`
   (Name, Art, Schnitt, Tonhöhe …). Details im Abschnitt „Groove Lab: Samples
   und Sampler“.
 - **`localStorage`** — Fehlerprotokoll (`bvg-error-log`) und Diagnose-Log
   (`bvg-debug-log`), je bis zu einer festen Anzahl Einträge, dazu Merkhilfe und
   Startprotokoll (siehe „Datenverlust erkennen“).
-- **Geschützter Speicher** (nur Chromium, auf Knopfdruck) — eigener Storage Bucket
+- **Geschützter Speicher** (nur Chromium) — eigener Storage Bucket
   `chor-daten`; nach dem Umzug liegt `chor-app` dort statt in der
   Hauptdatenbank, siehe „Datenumzug“.
 - **Schutzkopie** (nur Chromium) — eigener Storage Bucket `chor-kopie` mit der
@@ -147,6 +147,10 @@ befüllt).
   nur wenn es Ungesichertes gibt — mit einem Hinweis auf der Songs-Seite
   (`#backup-reminder`, „Erlauben und sichern“) und in der Statuszeile; ebenso
   bei verschwundenem Ordner oder vollem Speicher.
+- **Eingangsfrage:** Beim ersten Öffnen fragt `askChoirName()` nach dem Namen
+  des Chors, bevor die Ersteinrichtung beginnt. Das zeigt, dass die App intern
+  ist; ein Zugriffsschutz ist es nicht. Wer die App schon eingerichtet hat,
+  wird nicht gefragt.
 - **Wiederherstellen** (`startBackupRestore()`): wo möglich zuerst die Wahl
   „Ordner wählen“ (die neueste lesbare Sicherung darin, auch von Hand
   abgelegte `chor-app-sicherung.json` bzw. ältere `chor-app-backup-*.json`;
@@ -177,9 +181,11 @@ befüllt).
   die alte Datei ersetzt statt Datumsdateien zu sammeln. Die Erinnerung auf
   der Songs-Seite (`backupReminderDue()`) zählt nur, was seit der letzten
   Sicherung neu ist: sofort ab einer Aufnahme oder drei Loops/Notizen/
-  Liedtexten, sonst nach 7 Tagen, am Tag einer Sicherung nie. „Jetzt sichern“
+  Liedtexten, sonst nach 7 Tagen, am Tag einer Sicherung nie; im geschützten Speicher
+  immer erst nach 7 Tagen. „Jetzt sichern“
   (`quickBackup()`) sichert ohne Rückfrage alles, was sich nicht neu
-  importieren lässt. Nach einem Download fragt die App, ob die Datei da ist —
+  importieren lässt; eigene Sounds des Groove Labs (`labSample`) sind in
+  keiner Sicherung enthalten. Nach einem Download fragt die App, ob die Datei da ist —
   erst dann gilt sie als Sicherung.
 
 ## Externe Liedsuche
@@ -803,7 +809,7 @@ Spielfläche; nicht in Workshop und de:construct): eigene Aufnahmen als Pads. Di
 Bibliothek filtert Schläge · Töne · Phrasen und zeigt, wo ein Sound verwendet wird;
 nach einer neuen Aufnahme „Danach verwenden als“ Pad · im Groove · nur speichern.
 
-- *Datenhaltung:* Audio unverändert als Blob (Format des Geräts, wie die
+- *Datenhaltung:* Audio unverändert (Format des Geräts, wie die
   REC-Aufnahmen) im IndexedDB-Store `files` unter `labSample:<id>`, Metadaten
   (`sanitizeSampleMeta`) als meta-Typ `labSample`. Der Lab-Zustand hält nur
   Verweise: `sampler` (Kits à 8 Pads, gewähltes Kit) und `sampleLanes`
