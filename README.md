@@ -254,6 +254,10 @@ Liedtext aus dem Import (`song.lyrics`), stehen in einer kleinen
   nie mehrdeutige Sternchenfolgen.
 - Zeilen `- Text` (lesend auch `* Text`, `• Text`) bilden eine Aufzählung,
   `N. Text` eine nummerierte Liste mit der Startzahl der ersten Zeile.
+  Folgen zwei nummerierte Listen ohne Zeile dazwischen aufeinander, beginnt
+  die zweite mit `N. <u></u>Text`: Das leere Tag-Paar ist unsichtbar und
+  trennt sie (`MD_OL_BREAK`). Die Zahl allein trennt nicht — `1.`/`1.`/`1.`
+  bleibt eine Liste.
   Keine Verschachtelung, keine Überschriften/Links/Code.
 - Jede Zeile bleibt eine Zeile, Leerzeilen bleiben stehen (Strophen) —
   bewusst anders als CommonMark-Absätze. Text ohne Auszeichnung sieht aus

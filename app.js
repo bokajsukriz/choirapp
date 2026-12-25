@@ -19651,7 +19651,8 @@ function releaseScoreURLs() {
 
    Inline: **fett**, *kursiv* (lesend auch _kursiv_), <u>unterstrichen</u>, <s>durchgestrichen</s>.
    Blöcke: „- Text“ (lesend auch „* Text“, „• Text“) als Aufzählung,
-   „N. Text“ als nummerierte Liste mit Startzahl. Jede Zeile bleibt eine
+   „N. Text“ als nummerierte Liste mit Startzahl; „N. <u></u>Text“ beginnt
+   direkt nach einer nummerierten Liste eine neue. Jede Zeile bleibt eine
    Zeile, Leerzeilen bleiben stehen (Strophen) — bewusst keine
    CommonMark-Absätze. Markierungen gelten nur innerhalb einer Zeile; ein
    Öffner muss vor, ein Schließer nach einem Nicht-Leerzeichen stehen
@@ -19676,6 +19677,11 @@ const MD_S = 8;
 const MD_ESCAPABLE_RE = /[!-/:-@[-`{-~•]/;
 const MD_UL_RE = /^[-*•] (.*)$/;
 const MD_OL_RE = /^(\d{1,9})\. (.*)$/;
+/* Trennt zwei nummerierte Listen ohne Zeile dazwischen: steht am Anfang des
+   ersten Punkts der zweiten. Die Zahl allein taugt dafür nicht („1. 1. 1.“ und
+   „2. 7.“ sind seit jeher eine Liste). Das leere Tag-Paar ist unsichtbar, auch
+   in App-Versionen, die es nicht als Trenner kennen. */
+const MD_OL_BREAK = '<u></u>';
 const MD_WS_RE = /\s/;
 const mdIsWs = (c) => c === undefined || MD_WS_RE.test(c);
 
@@ -19788,8 +19794,9 @@ function parseMarkdown(text) {
       if (last?.type === 'ul') last.items.push(runs);
       else blocks.push({ type: 'ul', items: [runs] });
     } else if ((m = MD_OL_RE.exec(line))) {
-      const runs = parseMdInline(m[2]);
-      if (last?.type === 'ol') last.items.push(runs);
+      const isBreak = m[2].startsWith(MD_OL_BREAK);
+      const runs = parseMdInline(isBreak ? m[2].slice(MD_OL_BREAK.length) : m[2]);
+      if (last?.type === 'ol' && !isBreak) last.items.push(runs);
       else blocks.push({ type: 'ol', start: Number(m[1]), items: [runs] });
     } else {
       blocks.push({ type: 'p', runs: parseMdInline(line) });
@@ -19975,7 +19982,8 @@ function serializeMdEditor(root) {
     if (tag === 'ul' || tag === 'ol') {
       const saved = list;
       endBlock();
-      list = { tag, el: node, start: tag === 'ol' ? (parseInt(node.getAttribute('start'), 10) || 1) : 1 };
+      const start = tag === 'ol' ? parseInt(node.getAttribute('start'), 10) : 1;
+      list = { tag, el: node, start: start >= 0 ? start : 1 };
       for (const child of node.childNodes) walk(child, nf);
       endBlock();
       list = saved;
@@ -19988,15 +19996,21 @@ function serializeMdEditor(root) {
   };
   for (const child of root.childNodes) walk(child, 0);
 
+  // Zwei <ol> direkt hintereinander brauchen einen Trenner, sonst läsen sie
+  // sich als eine Liste. Verschachtelte zählen nicht: die gibt es im Format nicht.
+  const startsNewOl = (prev, next) => prev?.tag === 'ol' && prev.el !== next.el
+    && !prev.el.contains(next.el) && !next.el.contains(prev.el);
   const out = [];
+  let prevList = null;
   for (const line of lines) {
     const body = mdSerializeChars(line.chars);
     if (!line.list) out.push(mdEscapeLineStart(body));
     else if (line.list.tag === 'ul') out.push(`- ${body}`);
     else {
       line.list.count = line.list.count === undefined ? line.list.start : line.list.count + 1;
-      out.push(`${line.list.count}. ${body}`);
+      out.push(`${line.list.count}. ${startsNewOl(prevList, line.list) ? MD_OL_BREAK : ''}${body}`);
     }
+    prevList = line.list;
   }
   return out.join('\n');
 }
@@ -26918,6 +26932,9 @@ function runSelfTests() {
       '**fett *fett-kursiv* fett** *k* **_kf_** *k* <u>u **ub** u</u>',
       '**_x_**_y_ **a_b_**_c_ _a_**b**_c_\\*\\**d*',
       '- eins\n- **zwei**\n\n2. Start bei zwei\n3. weiter',
+      '1. a\n2. b\n1. <u></u>c\n2. d',
+      '3. a\n4. <u></u><u>b</u>\n7. <u></u>\n0. <u></u>**c**\n\n1. d\n- e\n1. f',
+      '1. a\n2. \\<u>\\</u>b',
       '\\- kein Punkt\n1\\. keine Liste\n\\# keine Überschrift\n\\• auch nicht',
       '5 \\* 3 = 15, f\\*\\*\\*, a\\_b\\_c, C:\\\\Pfad, \\<u>kein Tag\\</u>',
       '<script>alert(1)</script> <img src=x onerror=alert(2)>',
@@ -26933,8 +26950,11 @@ function runSelfTests() {
     }
     host.replaceChildren(renderMarkdown('2. b\n3. c'));
     if (host.querySelector('ol')?.getAttribute('start') !== '2') failed.push('renderMarkdown: <ol start> fehlt');
+    // Zwei nummerierte Listen direkt hintereinander bleiben zwei, samt Startzahl.
+    host.replaceChildren(renderMarkdown('1. a\n2. b\n5. <u></u>c'));
+    if (host.innerHTML !== '<ol><li>a</li><li>b</li></ol><ol start="5"><li>c</li></ol>') failed.push(`renderMarkdown: Listen nicht getrennt: ${host.innerHTML}`);
     // Andere Schreibweisen lesen sich gleich und werden kanonisch geschrieben.
-    const variants = [['_k_ * p', '*k* \\* p'], ['*k **kf** k*', '*k* **_kf_** *k*'], ['***fk***', '**_fk_**'], ['* a\n• b', '- a\n- b'], ['4. a\n9. b', '4. a\n5. b'], ['**x **', '\\*\\*x \\*\\*']];
+    const variants = [['_k_ * p', '*k* \\* p'], ['*k **kf** k*', '*k* **_kf_** *k*'], ['***fk***', '**_fk_**'], ['* a\n• b', '- a\n- b'], ['4. a\n9. b', '4. a\n5. b'], ['1. a\n1. b\n1. c', '1. a\n2. b\n3. c'], ['1. <u></u>a\n2. b', '1. a\n2. b'], ['**x **', '\\*\\*x \\*\\*']];
     for (const [src, want] of variants) {
       if (canonicalMarkdown(src) !== want) failed.push(`canonicalMarkdown(${JSON.stringify(src)}) = ${JSON.stringify(canonicalMarkdown(src))}`);
     }
@@ -26949,6 +26969,9 @@ function runSelfTests() {
       ['<b>a <span style="font-weight:normal">b</span> c</b>', '**a** b **c**'],
       ['<b> fett </b>x', ' **fett** x'],
       ['<ol start="3"><li>a</li><li><br></li></ol><ul><li><i>b</i></li></ul>', '3. a\n4. \n- *b*'],
+      ['<ol><li>a</li><li>b</li></ol><ol start="4"><li>c</li><li>d</li></ol>', '1. a\n2. b\n4. <u></u>c\n5. d'],
+      ['<ol><li>a</li></ol><div><br></div><ol start="0"><li>b</li></ol>', '1. a\n\n0. b'],
+      ['<ol><li>a<ol><li>b</li></ol></li><li>c</li></ol>', '1. a\n1. b\n2. c'],
       ['<div><font color="red">rot</font> <a href="#">Link</a></div><table><tr><td>Zelle</td></tr></table>', 'rot Link\nZelle'],
       ['<br>', ''],
       ['- <b>x</b>', '\\- **x**'],
@@ -26995,6 +27018,7 @@ function runSelfTests() {
       ['<b style="font-weight:normal" id="docs-internal-guid-1"><p><span style="font-weight:700">Refrain</span></p>\n  <p>la <i>la</i></p></b>', '**Refrain**\nla *la*'],
       ['<div>eins</div>\n<div><br></div>\n<div>zwei <a href="https://x">drei</a><img src="x"></div>', 'eins\n\nzwei drei'],
       ['<ul>\n <li>A</li>\n <li><u>B</u></li>\n</ul>', '- A\n- <u>B</u>'],
+      ['<ol>\n <li>A</li>\n</ol>\n<ol start="3">\n <li>B</li>\n</ol>', '1. A\n3. <u></u>B'],
       ['<strike>a</strike><del>b</del><span style="text-decoration:line-through">c</span>', '<s>abc</s>'],
       ['<p>Zeile\nmit   Umbruch im Quelltext</p>', 'Zeile mit Umbruch im Quelltext'],
       ['<pre>a\nb</pre>', 'a\nb'],
@@ -27024,7 +27048,7 @@ function runSelfTests() {
   checks++;
   {
     const items = [
-      { songTitle: 'Lied A', text: '**fett**\n\n- Punkt\n\\## keine Überschrift\n2. ab zwei' },
+      { songTitle: 'Lied A', text: '**fett**\n\n- Punkt\n\\## keine Überschrift\n2. ab zwei\n5. <u></u>zweite Liste' },
       { songTitle: 'Lied B', text: '\nmit Leerzeile vorn' },
     ];
     const md = printableToMarkdown('lyricsNote', 'Eigene Liedtexte', items);
